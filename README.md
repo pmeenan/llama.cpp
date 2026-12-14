@@ -1,4 +1,6 @@
-# llama.cpp
+# (fast)llama.cpp
+
+> **This is the `fast` branch of a fork.** It is being updated with the performance work of the llmp project while individual patches are upstreamed. It is in planning: no llmp code has been ported yet. See [docs/fast/README.md](docs/fast/README.md). Everything below is upstream's README.
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 

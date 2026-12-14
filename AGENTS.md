@@ -1,3 +1,74 @@
+<!-- BEGIN fast-fork block. Fork-only. Everything after the END marker is upstream's AGENTS.md, kept intact so upstream merges stay clean (D-007). -->
+
+# fast-llama.cpp - llama.cpp with llmp's performance work
+
+This is the `fast` branch of a llama.cpp fork (`pmeenan/llama.cpp`). It carries the performance work of the llmp project (`~/src/llmp`) into llama.cpp: faster CUDA kernels, scheduling and attention for the formats llama.cpp already runs, then the encodings, architectures and cache/prediction features that llmp has and llama.cpp lacks. Individual patches go upstream separately, driven by the owner. "fast-llama.cpp" is a working name. Almost all code is written by AI agents working from the project documentation, directed and reviewed by a human.
+
+**Read this block first, then pull docs on demand via the doc map - don't read everything up front.** It is long-term project memory and the rulebook for agents on this branch.
+
+**Precedence.** Where this block and upstream's text below disagree (for example, who may commit), this block wins on `fast`. Upstream's text still governs code style for every line written here, and everything about pull requests, issues and comments on ggml-org/llama.cpp.
+
+## Load-bearing constraints (change deliberately, never silently)
+
+Changing one means making the case in [docs/fast/decisions.md](docs/fast/decisions.md) and updating the affected docs. Until then, these govern.
+
+- **llmp is the source, this branch is the target.** The fork holds all of llmp's performance work, ported from llmp's head; upstream pull requests carry individual patches and are a separate track the owner drives. (D-001, D-010)
+- **Five phases, in order.** 1: faster paths for the formats and encodings llama.cpp already supports, so every GGUF it runs today uses them. 2: the encodings llmp has and llama.cpp lacks (EXL3 and others), loaded natively from safetensors. 3: the architectures llmp has and llama.cpp lacks, in GGUF. 4: cache and prediction features. 5: other backends. (D-002, D-011)
+- **Two gates: speed and quality.** Speed is measured three ways (upstream `master`, the fork, llmp), prefill and decode separately, in interleaved A/B runs: a perf slice lands only if no measured cell regresses beyond the predeclared gate bound (correctness or quality fixes that cost speed require explicit owner sign-off), and a phase closes only at or within the stated tolerance of llmp, with any gap explained. Quality is measured with perplexity or an equivalent and must hold. llmp's recorded numbers are not measurements of this fork. (D-003, D-014)
+- **llama.cpp's structure stays.** No engine rewrite, no new binary, no CUTLASS, no change to server request scheduling; llmp's paging and serving core and diffusion models are not ported. (D-012, D-013, D-016)
+- **CUDA first, selected by capability.** Other backends get a ported feature where it supports them, and the rest in phase 5. Host-side logic takes no CUDA types. Kernels are gated on queried device features, never on a GPU model. (D-004, D-015)
+- **Agents commit reviewed slices; nobody pushes.** Build, independent agent review, then the main agent commits one slice. No push, tag, history rewrite or `gh` action without the owner's explicit request. Upstream comes in by merge, never rebase, and only when the owner asks. (D-005, D-008)
+- **MIT on port.** The owner's llmp code becomes MIT here. Third-party-derived code keeps its copyright line and notice, and every slice records its origin. (D-006)
+- **Fork-owned paths are a fixed short list** (below). Nothing fork-specific goes into upstream's part of this file or into upstream's docs. (D-007)
+
+## Fork-owned paths
+
+| Path | What lives there |
+| --- | --- |
+| this block | Rulebook and doc map |
+| `CLAUDE.md` | One line that imports this file |
+| `README.md` (title and banner only) | Pointer to the fork's summary |
+| `docs/fast/` | Vision, plan, architecture, decisions, features, rough edges, workflow |
+| `scripts/fast/` | Fork-only harness and measurement scripts (added in M0) |
+
+Everything else is llama.cpp's own layout. Update this table if a slice adds a fork-only path.
+
+## Doc map - pull what the task needs, not everything
+
+Always read (it's short): [docs/fast/workflow.md](docs/fast/workflow.md) - the build -> review -> commit loop, the quality and performance gates, hosts.
+
+| Doc | Read when the task needs |
+| --- | --- |
+| [docs/fast/plan.md](docs/fast/plan.md) | What to work on, milestone scope, exit criteria - what "done" means |
+| [docs/fast/vision.md](docs/fast/vision.md) | Why the fork exists, who it's for, success criteria, non-goals |
+| [docs/fast/features.md](docs/fast/features.md) | The scope ledger: confirmed items with their llmp sources, proposed additions, open questions |
+| [docs/fast/port-ledger.md](docs/fast/port-ledger.md) | Item by item: each llmp patch, encoding and architecture, how it stands against the fork, and what became of it. Update it in every porting slice |
+| [docs/fast/architecture.md](docs/fast/architecture.md) | What the fork adds to llama.cpp's structure; facts about both codebases |
+| [docs/fast/decisions.md](docs/fast/decisions.md) | Settled choices (D-NNN). Scan headings; read only the entries your task touches |
+| [docs/fast/rough-edges.md](docs/fast/rough-edges.md) | Findings log (RE-NNN). Grep before adding a finding or debugging weirdness |
+| `~/src/llmp/AGENTS.md` and its doc map | Anything about llmp itself: its kernels, measurements, upstream notes (`docs/upstream/ggml.md`), hosts (`docs/environment.md`) |
+
+## Rules for fork agents
+
+1. **Log decisions sparingly.** [decisions.md](docs/fast/decisions.md) is for choices that are expensive to reverse or that a future agent might silently undo. A few entries per milestone, not per task.
+2. **Log findings that cost you** in [rough-edges.md](docs/fast/rough-edges.md): a CUDA, driver, ggml or tooling quirk that burned real time and will bite again.
+3. **Measure what a decision hangs on.** Get a real number on the real target. Never present an estimate, or a number from llmp's docs, as a measurement of this fork.
+4. **Fix the docs the change makes wrong** - plan status, the status paragraph below, an affected doc - in the same slice. Nothing more is owed.
+5. **Never commit unreviewed work; never push.** The main agent commits a slice only after a separate fresh-context agent has reviewed the whole diff and the checks, the quality gate and the performance gate have passed: one commit per slice, on `fast`. Subagents and reviewers never commit. No agent pushes, tags, amends, rebases, merges upstream, or opens or comments on a PR or issue unless the owner explicitly asks for that action in the conversation. (D-005)
+6. **Upstream's code style applies to every line** (below), and reviewers run upstream's `skills/code-review`. The same code may go upstream.
+7. **Port with provenance.** A slice names the llmp files and the llmp commit it ports and the license of anything third-party in it, and the port ledger records it. Never invent a license permission; unclear origins go to the owner. (D-006, D-010, D-016)
+8. **Heavy work on the workstation runs under `hostlock shared`; all Spark work runs through `spark-job`** (`--gpu` for timing, `--gpu-functional` for GPU tests, `--shared` for builds). Timing needs a quiet GPU. (D-009)
+9. **Keep this block lean.** It loads into every conversation. Detail belongs in `docs/fast/`.
+10. **Scratch files stay out of the tree.** Raw logs, traces and model files never go into git.
+
+## Current status
+
+Milestone **M0 (plan the plan)**. The owner's feature triage was held on 2026-12-14 (D-008 to D-016) and the port inventory is done ([port-ledger.md](docs/fast/port-ledger.md)). Still to do before any port: the three-way harness, the quality gate, the baseline and attribution spikes, and the architecture draft. See [docs/fast/plan.md](docs/fast/plan.md). No llmp code has been ported; the branch is upstream `master` (b13278) plus this scaffold. Keep this paragraph short and current when plan.md milestone status changes (rule 4).
+
+<!-- END fast-fork block -->
+
+---
+
 # Instructions for llama.cpp
 
 AI-generated code is allowed. The user is 100% responsible for every line, however it was produced. Codebase guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
