@@ -15,7 +15,7 @@ Almost all code is written by AI agents working from the project documentation, 
 
 ## Status
 
-**Planning (M0). No llmp code has been ported yet.** The branch is upstream `master` plus these planning documents. There are no measured results for this fork; do not expect it to be faster than upstream today.
+**Phase 1, CUDA.** The [baseline and gates](measurements.md) are in place. The first candidate is a vector attention optimization. See the [port ledger](port-ledger.md) for results.
 
 ## Start here
 

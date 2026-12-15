@@ -27,10 +27,10 @@ Paths in the notes are relative to `~/src/llmp` unless they name a llama.cpp fil
 | MXFP4 / NVFP4 / FP8 paths for the types ggml already has | confirmed | ggml has `MXFP4`, `NVFP4`, `F8_E4M3` and its own kernels for them. llmp's fast GEMMs here are built on CUTLASS, which the fork does not take (D-012): rewrite without it or skip, per open question 12. Patch 0015 adds MXFP8 activations |
 | Attention kernels | confirmed | Patched ggml `fattn` MMA variants (head dims 128/192/256/512, grouped-query variants, quantized KV, MLA), a FlashAttention-2 port for prefill (`src/kernels/ggml/fa2_*`, BSD-3-Clause origin, D-006), absorbed-MLA split-KV decode (+8% on GLM), sparse attention, GPU-built masks |
 | MoE kernels | confirmed | Compact expert-major MMQ, expert column groups (patch 0016), routed GLU pairs, launch chaining on the routing kernels. llama.cpp already has `topk-moe`, `moe-weighted-reduction`, `mmid`. llmp's CUTLASS grouped GEMM is excluded by D-012 |
-| Scheduling and dispatch | confirmed | In llmp: CUDA graphs captured per shape, programmatic dependent launch across kernels, a direct step driver, fusions (norm+RoPE, GLU, residual+norm, gate/up pairs), shared Q8 activation prep. These live in llmp's engine, not in kernels, and land as changes to llama.cpp's own mechanisms (D-013). The riskiest item in the project: open question 1 |
+| Scheduling and dispatch | confirmed | In llmp: CUDA graphs captured per shape, programmatic dependent launch across kernels, a direct step driver, fusions (norm+RoPE, GLU, residual+norm, gate/up pairs), shared Q8 activation prep. These live in llmp's engine, not in kernels, and land as changes to llama.cpp's own mechanisms (D-013). See [the architecture draft](architecture.md#phase-1-integration) |
 | Prefill-specific paths | confirmed | Row-band templates (vector at <=16 rows, matrix above), large prefill chunks (4,096 / 8,192 rows) |
 | Kernels that batch concurrent requests | confirmed | Joined one-row products across requests (llmp recorded +31% at 2 and +70% at 4 concurrent requests on a Qwen GGUF), multi-request attention. Depends on how `llama-server` batches slots |
-| Sampling and host-side speedups | confirmed | In scope as "all of the performance optimizations"; the owner did not assign a phase. Device-side greedy choice, faster argmax, split sampler. llama.cpp already has backend sampling; check overlap first |
+| Sampling and host-side speedups | confirmed | Evaluate during P1d. Device-side greedy choice, faster argmax, split sampler. llama.cpp already has backend sampling; check overlap first |
 
 ## Phase 2 - cache and prediction features
 
@@ -71,9 +71,9 @@ Kept here so future agents do not re-propose or port these by mistake.
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Quality measurement (perplexity or equivalent) | confirmed | D-014, added by the owner. Quality must be maintained, not only speed. Metric, data and bounds: open question 14 |
-| Three-way A/B harness: upstream `master`, the fork, llmp | confirmed | D-014. Start from llmp's `tools/fast_abba.py` and `tools/parity_gate.py`; today they run llmp against a pinned `llama-server` Docker image, not a local build. Lives in `scripts/fast/`, outside `tools/` (D-013) |
-| Benchmark matrix | confirmed | D-014. Models x quants x GPUs x {prefill, decode} x context length x concurrency. A small set rerun every slice (fork before vs. after); a wider three-way set at baseline, after upstream merges, and at phase close. Contents: open question 5 |
+| Quality measurement (perplexity or equivalent) | confirmed | D-014, added by the owner. Quality must be maintained, not only speed. See [quality](measurements.md#quality) |
+| Three-way A/B harness: upstream `master`, the fork, llmp | confirmed | D-014. Use llmp's `tools/fast_abba.py` and `tools/parity_gate.py` with local builds via [bench.py](../../scripts/fast/bench.py) (D-013) |
+| Benchmark matrix | confirmed | D-014. Models x quants x GPUs x {prefill, decode} x context length x concurrency. A small set rerun every slice (fork before vs. after); a wider three-way set at baseline, after upstream merges, and at phase close. See [speed](measurements.md#speed) |
 | Output-equivalence gate against upstream `master` | confirmed | D-014. `test-backend-ops` for touched ops plus a logit or perplexity comparison on real weights |
 | Results kept in git | confirmed | D-014. Aggregate numbers and their provenance under `docs/fast/`; raw logs stay out |
 | Port ledger | confirmed | D-016. [port-ledger.md](port-ledger.md): llmp item -> origin and license, fork commit, measured result, upstream PR status. First version is the M0 inventory |
@@ -89,22 +89,22 @@ Numbers are never reused, so references elsewhere stay valid. Riskiest first wit
 
 ### Open
 
-1. **How much of llmp's advantage is engine, not kernel, and how does that part land in llama.cpp?** llmp's graphs per shape, launch chaining, step driver and planner-chosen fusions have no file to copy, and llama.cpp's engine is not rewritten to match (D-013). llama.cpp has its own graph compute, CUDA graph support and fusion table. If most of the gap is dispatch, phase 1 is mostly design work inside llama.cpp's scheduler, not kernel ports. *Answered by:* the M0 baseline and attribution spike in [plan.md](plan.md).
-2. **Where does ported kernel code live, and how is it selected?** llmp's own CUDA is about 95K lines over ggml types plus 45K in its own decoder family, against about 58K for all of `ggml-cuda`. Putting it inside the existing `mmq` / `mmvq` / `fattn` files keeps it upstreamable but exposes it to every upstream change; a separate directory called from ggml-cuda's dispatch merges cleanly. Start with the existing files and dispatch. One option if the measured gains justify separate kernel families is a hybrid: small surgical patches (P1b) go in the existing `ggml-cuda` files, while large standalone kernel families (`q4k_q80_int8_mma.cu`, `vecq.cu`, `fa2_*`) live in a dedicated directory (e.g., `ggml/src/ggml-cuda/fast/`) wired through small dispatch hooks. Selection is by capability either way (D-015). *Answered by:* the M0 architecture draft for the first slice. Revisit placement after two or three ports show the actual conflict cost.
-5. **What are the parity tolerance and the benchmark matrix?** D-003 says "within a stated tolerance of llmp"; the number is not stated yet. llmp's own standard is a predeclared 1% equivalence bound on repeated ABBA runs. The matrix must cover both short and long prefill and decode context lengths so attention and L2-tiling changes are exercised. *Answered by:* the M0 baseline run, which shows the noise floor per host.
 12. **Without CUTLASS, which GEMMs are rewritten and which are skipped?** (Raised by D-012; narrowed by D-017 to types ggml already has: NVFP4 dense and grouped MoE, MXFP4, F8_E4M3.) The fork head already has kernels for these types; the baseline shows the gap to llmp on those cells and so what a rewrite is worth. *Answered by:* the M0 baseline, then a decision per kernel.
-13. **How are non-MIT notices carried?** The FlashAttention-2 port is BSD-3-Clause (D-006). The agent's suggestion: the notice text under `licenses/`, as upstream does for its own third-party code, and the origin's copyright line on each derived file. *Answered by:* the owner, before the first slice that ports such a file.
-14. **What exactly is the quality gate?** (Raised by D-014.) Two-tier design against upstream `master` on the same GGUF file: fast per-slice (`test-backend-ops` plus logit/NLL comparison on a small fixed prompt set, including a long-context prompt when attention changes) and full phase-close (`llama-perplexity`). Still to decide: the exact prompt set and bounds. *Answered by:* the M0 toolchain task.
-16. **Two carried patches need an owner call** ([port-ledger.md](port-ledger.md)). Patch 0022 fixes F16 accumulation error in flash attention at long context and costs a few percent of speed in llmp: D-014 says quality must hold, D-003 says a correctness/quality fix that costs speed needs owner sign-off. Patch 0027 makes batched and single-row MMVQ results match; it is not a speed patch and only matters if phase 2 wants bit-exact speculative verify. *Answered by:* the owner; 0022 is better decided after the quality gate can measure the error on the fork.
 
 ### Answered
 
+1. **How do engine gains land?** Separate kernel and host time with [paired traces](measurements.md#attribution). Keep launch ordering, CUDA graphs and fusion in the [existing backend](architecture.md#phase-1-integration).
+2. **Where do kernels live?** Start in the existing ggml-cuda files and dispatch. Revisit placement only if independently useful families justify it. See [architecture.md](architecture.md#phase-1-integration).
 3. **How do the new encodings reach llama.cpp?** Moot: new encodings and native safetensors loading were dropped (D-017, superseding D-011).
 4. **How does `fast` stay in sync with upstream?** Merge, never rebase; an agent runs the merge when the owner asks (D-008).
-6. **Is CUTLASS acceptable as a build dependency?** No (D-012). The notices half of the question continues as 13.
+5. **Performance gate.** See the [matrix and bounds](measurements.md#speed), including the repeat rule and parity test.
+6. **Is CUTLASS acceptable as a build dependency?** No (D-012). For notices see 13.
 7. **What does "segmented KV cache" refer to?** Shared-prefix reuse: prefix keys plus turn-boundary checkpoints (D-016).
 8. **How does this project share the Sparks with llmp work?** The same `spark-job` queue and admission classes (D-009).
 9. **Which llmp revision is the reference?** llmp's head; each slice records the commit (D-010).
 10. **What is the design of the native safetensors loader?** Closed as moot: native safetensors loading was dropped (D-017).
 11. **Does the architecture phase include architectures that exist only as safetensors?** Closed as moot: new architectures and safetensors loading were dropped (D-017).
+13. **Third-party notices.** Keep copyright in each derived file and the full notice under `licenses/` (owner, 2026-12-15).
+14. **Quality.** Compare mean negative log likelihood per [fixed case](measurements.md#quality) and score the full corpus at phase close.
 15. **Which model families beyond LLMs does the architecture phase include?** Closed as moot: new architectures were dropped (D-017).
+16. **Patches 0022 and 0027.** Measure both during phase 1. Ask the owner before accepting any slowdown (owner, 2026-12-15).

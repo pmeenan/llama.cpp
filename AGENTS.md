@@ -63,7 +63,7 @@ Always read (it's short): [docs/fast/workflow.md](docs/fast/workflow.md) - the b
 
 ## Current status
 
-Milestone **M0 (plan the plan)**. The owner's feature triage was held on 2026-12-14 (D-008 to D-017) and the port inventory is done ([port-ledger.md](docs/fast/port-ledger.md)). Still to do before any port: the three-way harness, the quality gate, the baseline and attribution spikes, and the architecture draft. See [docs/fast/plan.md](docs/fast/plan.md). No llmp code has been ported; the branch is upstream `master` (b13278) plus this scaffold. Keep this paragraph short and current when plan.md milestone status changes (rule 4).
+**P1a (CUDA)** is in progress. The [baseline and gates](docs/fast/measurements.md) are in place. Test the vector attention skip first and record outcomes in the [port ledger](docs/fast/port-ledger.md). Each phase 1 optimization also needs the owner's requested independent Gemini 4 Neon review with medium reasoning after regular review passes. See [workflow.md](docs/fast/workflow.md) and [plan.md](docs/fast/plan.md).
 
 <!-- END fast-fork block -->
 

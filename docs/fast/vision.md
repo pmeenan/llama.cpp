@@ -8,7 +8,7 @@ This project carries that work into llama.cpp, on the `fast` branch of the owner
 
 Two facts shape what "carrying it over" can mean:
 
-- **llmp's speed is not all in its kernels.** Part of it comes from llmp's engine: CUDA graphs captured per shape, launch ordering, a step driver that skips the scheduler, fusions and thresholds chosen by a planner from measured tables. Those do not copy over as files. They need a llama.cpp-shaped equivalent, or they do not translate. How much of the gap they account for is the first open question in [features.md](features.md).
+- **llmp's speed is not all in its kernels.** Part of it comes from llmp's engine: CUDA graphs captured per shape, launch ordering, a step driver that skips the scheduler, fusions and thresholds chosen by a planner from measured tables. Those do not copy over as files. They need a llama.cpp-shaped equivalent, or they do not translate. The [attribution measurements](measurements.md#attribution) guide where to look first.
 - **llmp's recorded gains are not predictions for this fork.** They were measured on llmp's engine, mostly on GB10, against older llama.cpp builds, and upstream has moved since. The fork's own baseline is measured first (D-003).
 
 ## Who it's for
@@ -20,11 +20,11 @@ Two facts shape what "carrying it over" can mean:
 
 ## Success criteria
 
-Drafted by the scaffolding agent from the kickoff brief; the owner confirms or rewrites them in M0. Each is checked by measurement. The numbers marked "set in M0" do not exist yet.
+See [measurements.md](measurements.md) for the phase 1 matrix, methods and bounds.
 
-- **Nothing that works upstream breaks.** Every GGUF that upstream llama.cpp runs on CUDA at the fork's merge base also runs on the fork, with output quality equivalent to upstream's within upstream's own run-to-run variance (comparison method set in M0).
-- **Phase 1 gains are realized, per phase of inference.** On the benchmark matrix (set in M0), the fork does not regress against upstream `master` beyond the predeclared gate bound in any cell (unless an explicit owner-approved correctness or quality fix requires it), for prefill and for decode separately, and is at or within the tolerance (set in M0) of llmp on the same model, quant and GPU. Any remaining gap has a measured explanation.
-- **Quality is maintained.** Every change to numerics is measured with perplexity or an equivalent measurement against upstream `master` on the same GGUF file, and the result holds within a stated bound (D-014; metric and bound set in M0).
+- **Nothing that works upstream breaks.** Every GGUF that upstream llama.cpp runs on CUDA at the fork's merge base also runs on the fork, with output quality within the [per-case bound](measurements.md#quality) against upstream.
+- **Phase 1 gains are realized, per phase of inference.** On the benchmark matrix, the fork does not regress against upstream `master` beyond the predeclared gate bound in any cell (unless an explicit owner-approved correctness or quality fix requires it), for prefill and for decode separately, and is at or within the tolerance of llmp on the same model, quant and GPU. Any remaining gap has a measured explanation.
+- **Quality is maintained.** Every change to numerics is measured with perplexity or an equivalent measurement against upstream `master` on the same GGUF file, and the result holds within a stated bound (D-014).
 - **Phase 2 features win where they run.** Each ported cache or prediction feature shows a measured gain on the workloads it targets and is neutral or off elsewhere. A feature described as lossless does not change output.
 - **The fork stays mergeable.** Upstream `master` keeps being merged into `fast`, and a slice can be lifted into an upstream PR without untangling it from fork-only files.
 - **Phase 3:** the ported optimizations run on WebGPU and Metal on the hardware listed in [workflow.md](workflow.md), each measured against that backend's own upstream baseline.

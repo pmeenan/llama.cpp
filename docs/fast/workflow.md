@@ -8,6 +8,7 @@ This is a single-developer fork that feeds upstream pull requests and may be use
 
 1. **Build.** One agent implements one slice (scope from [plan.md](plan.md)). A slice is one logical change that could stand as one upstream patch. The builder names the llmp source it ports (paths and llmp commit), adds or updates tests for any behaviour change, runs the checks, measures speed and quality (see "Performance gate" and "Quality gate"), and writes a handoff note: what changed, where it came from, what was verified on which host, the numbers, and what was not run and why. The note goes in the agent's final message, for the commit; it does not go into the docs.
 2. **Review.** A separate agent with fresh context reviews the whole uncommitted diff against the handoff note. It is read-only: it hunts real defects (wrong results, memory safety, sizes taken from GGUF or tensor dims without bounds, a dispatch condition wider than what was tested, a fast path gated on one model's dimensions or one GPU SKU, a performance claim the numbers do not back, a missing third-party notice) and runs upstream's [code-review skill](../../skills/code-review/SKILL.md), since the same code may go upstream. Findings are file:line claims ranked by severity. The builder applies any fixes and re-runs the checks those fixes touch; the reviewer then re-checks the fix diff so no code lands unreviewed. A clean review is a valid result and is stated as such.
+   For phase 1 optimizations, after this review passes and the builder is satisfied, get an additional independent review by Gemini 4 Neon with medium reasoning for correctness, clarity and complexity. Resolve findings and review any changes before committing.
 3. **Commit.** When the review is clean and the checks, the quality gate and the performance gate pass, the main agent commits the slice: one commit on `fast`, titled in upstream's style (`cuda : ...`), with a body that says what it contains, the llmp source, and the measured numbers, ending with upstream's `Assisted-by: <assistant name>` trailer. No push.
 
 The owner may waive step 2 for a specific trivial change (a typo, a doc-only status update). Agents never waive it themselves.
@@ -18,7 +19,7 @@ The owner may waive step 2 for a specific trivial change (a typo, a doc-only sta
 - **Don't hand off broken.** `fast` always builds and passes its checks. If a check fails, say so plainly; do not commit.
 - **One stream of work at a time** unless the owner sets up more. Check `git status` first; changes you did not make mean you are iterating on in-flight work.
 - **Upstream merges (D-008).** `fast` takes upstream `master` by merge and is never rebased. An agent runs a merge only when the owner asks; it resolves conflicts, gets an independent review of any non-trivial conflict resolution, re-runs the checks and benchmarks, and commits the merge. The owner pushes.
-- **Provenance and license (D-006, D-010).** Ports come from llmp's head; each slice says which llmp files and which llmp commit it ports, and the port ledger records it (D-016). The owner's llmp code becomes MIT. A third-party-derived part keeps its copyright line and notice. No CUTLASS (D-012). Never invent a license permission; an origin with unclear terms goes to the owner.
+- **Provenance and license (D-006, D-010).** Ports come from llmp's head; each slice says which llmp files and which llmp commit it ports, and the port ledger records it (D-016). The owner's llmp code becomes MIT. Keep the original copyright in third-party-derived files and the full notice under `licenses/`, following upstream. No CUTLASS (D-012). Never invent a license permission; an origin with unclear terms goes to the owner.
 - **Select by capability (D-015).** A ported fast path is gated on queried device features, never on a GPU model or a list of tested GPUs.
 - **Upstream's code style applies to every line**, as written in upstream's part of AGENTS.md. The code may be lifted into an upstream PR later.
 - **Upstream pull requests are the owner's track.** Agents prepare an upstream branch only when asked, cut from upstream `master`, without the fork-owned paths (D-007). Upstream's rules for PRs then apply in full.
@@ -36,7 +37,7 @@ The owner may waive step 2 for a specific trivial change (a typo, a doc-only sta
 
 ## Checks
 
-Provisional until M0 fixes the check set ([plan.md](plan.md)). The tools are upstream's own; see [docs/build.md](../build.md).
+See [measurements.md](measurements.md) for the build, test commands and host settings.
 
 - Build with the CUDA backend enabled.
 - `test-backend-ops` for every op or kernel the slice touches.
@@ -52,7 +53,7 @@ Speed never lands alone. Any slice that changes numerics is measured for quality
 - Because the fork stays strictly on GGUF formats and architectures llama.cpp already runs (D-017), the reference is always upstream `master` on the same file, run in two tiers:
   - **Per-slice (fast):** `test-backend-ops` for touched ops plus a logit or NLL comparison on a small fixed prompt set (including a long-context prompt whenever attention kernels change, since short-context perplexity misses long-context accumulation drift).
   - **Phase-close (full):** `llama-perplexity` on the benchmark corpus.
-- The exact metric, data and bounds are M0 outputs ([features.md](features.md), open question 14). Until they exist, no numerics-changing slice lands.
+- The [quality gate](measurements.md#quality) limits the increase in mean negative log likelihood to 0.001 nats per token in each case.
 
 ## Performance gate (D-003, D-018)
 
@@ -61,7 +62,7 @@ Speed never lands alone. Any slice that changes numerics is measured for quality
 - **For a performance change**, name the target workload and win criterion before the run. Confirm the path actually ran there, for example with a separate profiler trace or an existing dispatch diagnostic. Require a repeatable gain beyond noise on the target. If only an op benchmark resolves the gain, show that the target workload spends time in that op and report the end-to-end result separately. Keep the full per-slice checks either way.
 - An inconclusive result on the gain or regression bound cannot pass. Use the predeclared repeat policy, then park unresolved candidates. Record the evidence or reason for skipping in the [port ledger](port-ledger.md).
 - **To close a phase (and at baseline or after an upstream merge):** run the full three-way comparison - upstream `master`, the fork, and llmp at its head (D-010, D-014) - on the wider matrix. At phase close, also check cumulative regressions against upstream under the same no-regression rule. Require parity or better within tolerance against llmp on comparable cells and explain and track any remaining gaps in plan.md. Baseline and merge runs report gaps without requiring parity.
-- The harness lives in `scripts/fast/` (outside `tools/`, D-013), starting from llmp's `tools/parity_gate.py` (ABBA statistics, verdicts) and `tools/fast_abba.py` (runs llmp against `llama-server`). The tolerance and the benchmark matrix are M0 outputs.
+- The [harness and bounds](measurements.md#speed) use paired blocks and per-cell confidence intervals. Run [bench.py](../../scripts/fast/bench.py) with the pinned llmp tools on `PYTHONPATH`.
 - There is no run-time switch for ported fast paths (D-016): the before and after of a slice are two builds.
 - A bound is written down before the run it governs and is never adjusted after a failure.
 - Aggregate results and their provenance (commits of the fork, upstream and llmp; host; command) go into git under `docs/fast/`. Raw logs do not.

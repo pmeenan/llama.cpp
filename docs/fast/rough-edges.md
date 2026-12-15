@@ -18,4 +18,14 @@ Newest first. RE-numbers are never reused.
 
 ---
 
-*(no findings yet)*
+## RE-002: A fresh prompt can still pay for the previous request  (2026-12-15, status: worked-around)
+
+On b13278 with Qwen3-1.7B Q8_0, alternating 1024- and 4096-token prompts reported zero cached tokens with `cache_prompt=false`. Wall time minus prompt and prediction time still varied with the length of the previous request. On RTX 3080 Ti it reached 120 ms after 4096 tokens and on GB10 it reached 78 ms. Adding `--cache-ram 0` reduced it to under 3 ms on both devices. This matters especially when subtracting a one-token request from a full generation to separate prefill and decode.
+
+Also set `history_rows = 0` in the llmp model config for phase 1. The runtime at `02315a7c5` reported `speculation=false` with `history_rows=15` on Qwen3. History prediction can accelerate repeated text even without a drafter, introducing a phase 2 feature into a plain decode comparison.
+
+## RE-001: Two resident servers bias the identical-build control on GB10  (2026-12-15, status: worked-around)
+
+On spark-b, launch two copies of b13278, warm both and interleave requests in ABBA order. At context lengths 512 and 4096 the second copy decoded Qwen3-1.7B Q8_0 4.64% and 4.51% faster and Gemma 4 E2B Q4_K_M 7.40% and 4.55% faster. There were no code differences. Pinning alone did not remove the bias. The cause is unresolved.
+
+Keep one server resident at a time, pin CPUs, warm each depth on entry to an arm and measure only requests. Absolute decode differences fell below 0.30% on these GB10 controls. Set `LD_LIBRARY_PATH` to the selected bin directory because copied binaries can still have the original build directory in RUNPATH. See [measurements.md](measurements.md#controls).

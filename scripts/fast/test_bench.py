@@ -1,0 +1,100 @@
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import bench
+import quality
+
+
+class TestBenchmark(unittest.TestCase):
+    def test_abba(self):
+        block = [{"tg512": x} for x in (1, 4, 9, 4)]
+        cells = bench.summarize([block] * 4)
+        self.assertAlmostEqual(cells["tg512"]["ratio"], 3)
+        self.assertEqual(bench.verdict(cells, "tg512"), "pass")
+
+    def test_gate(self):
+        target = "tg4096"
+        cells = {target: dict(low=1.02, high=1.04, ratio=1.03), "pp512": dict(low=0.96, high=0.99, ratio=0.97)}
+        self.assertEqual(bench.verdict(cells, target), "inconclusive")
+        cells["pp512"]["high"] = 0.979
+        self.assertEqual(bench.verdict(cells, target), "regression")
+        cells["pp512"] = dict(low=0.994, high=1.002, ratio=0.998)
+        self.assertEqual(bench.verdict(cells, "pp512"), "no gain")
+        self.assertEqual(bench.verdict(cells, None), "pass")
+
+    def test_complete_prompt_and_generation(self):
+        reply = dict(timings=dict(cache_n=0, prompt_n=2, predicted_n=5, prompt_ms=10, predicted_ms=100))
+        prefill = dict(timings=dict(cache_n=0, prompt_n=2, predicted_n=1, prompt_ms=10))
+        with patch.object(bench.fast_abba, "post_json", side_effect=[reply, prefill, prefill, reply, reply]):
+            rates = bench.measure("", False, [1, 2], 5, False)
+            self.assertEqual(rates["pp2"], 200)
+            self.assertEqual(rates["tg2"], 40)
+            with self.assertRaises(ValueError):
+                bench.request("", False, [1, 2], 6)
+            reply["timings"]["cache_n"] = 1
+            with self.assertRaises(ValueError):
+                bench.request("", False, [1, 2], 5)
+
+    def test_invalid_wall_difference(self):
+        with patch.object(bench, "request", side_effect=[(0.5, None), (0.3, None)]):
+            with self.assertRaises(ValueError):
+                bench.measure("", True, [1, 2], 5, True)
+
+    def test_cross_engine(self):
+        with patch.object(bench, "request", side_effect=[(0.5, None), (0.75, None)]) as request:
+            rates = bench.measure("", True, [1, 2], 5, True)
+            self.assertEqual(rates["pp2"], 4)
+            self.assertEqual(rates["tg2"], 16)
+            self.assertNotEqual(request.call_args_list[0].args[2][0], request.call_args_list[1].args[2][0])
+        details = dict(cached_tokens=1)
+        usage = dict(prompt_tokens=2, completion_tokens=5, prompt_tokens_details=details)
+        with patch.object(bench.fast_abba, "post_json", return_value=dict(usage=usage)):
+            with self.assertRaises(ValueError):
+                bench.request("", True, [1, 2], 5)
+            details["cached_tokens"] = 0
+            bench.request("", True, [1, 2], 5)
+
+    def test_concurrent_requests(self):
+        with patch.object(bench, "request", return_value=(1, None)) as request:
+            bench.batch_time("", False, [1000, 8, 9], 5, 2)
+            self.assertEqual(sorted(call.args[2] for call in request.call_args_list), [[1000, 8, 9], [1001, 8, 9]])
+        with patch.object(bench, "batch_time", side_effect=[0.5, 0.75]):
+            rates = bench.measure("", False, [1, 2], 5, False, 2)
+            self.assertEqual(rates["pp2"], 8)
+            self.assertEqual(rates["tg2"], 32)
+
+    def test_wrong_artifact_shard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "m-00001-of-00002.gguf"
+            first.write_bytes(b"one")
+            (root / "m-00002-of-00002.gguf").write_bytes(b"two")
+            sources = [dict(name=first.name, sha256=hashlib.sha256(b"one").hexdigest())]
+            (root / "manifest.json").write_text(json.dumps(dict(source=sources)))
+            with self.assertRaises(ValueError):
+                bench.verify_source(first, root)
+            sources.append(dict(name="m-00002-of-00002.gguf", sha256=hashlib.sha256(b"two").hexdigest()))
+            (root / "manifest.json").write_text(json.dumps(dict(source=sources)))
+            bench.verify_source(first, root)
+            with self.assertRaises(ValueError):
+                bench.verify_source(root / "m-00002-of-00002.gguf", root)
+            transcode = dict(source=sources, transformations=[dict(kind="transcode")])
+            (root / "manifest.json").write_text(json.dumps(transcode))
+            with self.assertRaises(ValueError):
+                bench.verify_source(first, root)
+
+    def test_perplexity(self):
+        header = "calculating perplexity over 4 chunks, n_ctx=512, batch_size=512, n_seq=1\n"
+        output = header + "Final estimate: PPL = 3.1250 +/- 0.2410\n"
+        self.assertEqual(quality.read_result(output, 512, 4), (4, 3.125))
+        for text in (header, output.replace("3.1250", "nan"), output.replace("4 chunks", "3 chunks")):
+            with self.assertRaises(ValueError):
+                quality.read_result(text, 512, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()
