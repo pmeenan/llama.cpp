@@ -66,6 +66,14 @@ python3 -B "$scripts/quality.py" --model "$model" --corpus "$corpus" \
 
 [quality.py](../../scripts/fast/quality.py) compares teacher-forced perplexity over the first four 512-token chunks. Add `--attention` for a full 8192-token chunk when attention changes and `--decode` for one 512-token chunk with microbatch 1 when single-row arithmetic changes. Combining both flags also tests 8192 tokens with microbatch 1, including decode beyond the sliding window. Use `--full` for the entire corpus in 2048-token chunks at phase close. The increase in mean negative log likelihood, `log(PPL_fast / PPL_upstream)`, must be at most 0.001 nats/token **in each case**. This allows about 0.1% relative PPL drift and is above the tool's rounding at baseline. Also check the affected length and arithmetic directly for changes such as long-context accumulation and row invariance.
 
+### Quality improvements
+
+The NLL bound is one-sided. A lower perplexity is allowed even if the outputs differ substantially from upstream. An optimization can qualify on quality alone (D-019).
+
+- Before testing, name the affected workload, quality metric and success criterion. Compare the previous fork, candidate and upstream on the same inputs. Demonstrate a repeatable gain beyond measurement noise in NLL or an equivalent metric. For intermediate arithmetic, measure error against an independent higher-precision reference on representative inputs. Widening a type by itself proves no gain.
+- Confirm dispatch on real weights and keep the per-case NLL checks above. Report any disagreement between the arithmetic and model results. Test bitwise invariance separately when a caller relies on it.
+- Run the same speed checks with `--before` and `--gate` without a speed target. Report all observed decreases and intervals. Unchanged speed requires passing every regression bound with no resolved slowdown. An interval wholly below 1.00 shows a slowdown even inside the 2% bound. Ask the owner before accepting a slowdown for accuracy or correctness, including on 0022 and 0027.
+
 ## Baseline
 
 On 2026-12-15, upstream `a10292098` (b13278) and fork `be008ced5` had identical build inputs. The A/A test used a copy of that Release build. The reference used llmp's locked SDK and native preset for each host. llmp `02315a7c5dabfb58d5e14034b24ae576c97101c3` pinned ggml `90cbf22e`. llama.cpp binaries used GCC 13.3 and CUDA 13.0.88 on GB10 (driver 580.196.07), GCC 13.4 and CUDA 13.1.115 on the RTX 3080 Ti (driver 595.112.07). Both GB10 hosts have the same configuration. Every pair ran on one host.

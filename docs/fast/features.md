@@ -74,7 +74,7 @@ Kept here so future agents do not re-propose or port these by mistake.
 | Quality measurement (perplexity or equivalent) | confirmed | D-014, added by the owner. Quality must be maintained, not only speed. See [quality](measurements.md#quality) |
 | Three-way A/B harness: upstream `master`, the fork, llmp | confirmed | D-014. Use llmp's `tools/fast_abba.py` and `tools/parity_gate.py` with local builds via [bench.py](../../scripts/fast/bench.py) (D-013) |
 | Benchmark matrix | confirmed | D-014. Models x quants x GPUs x {prefill, decode} x context length x concurrency. A small set rerun every slice (fork before vs. after); a wider three-way set at baseline, after upstream merges, and at phase close. See [speed](measurements.md#speed) |
-| Output-equivalence gate against upstream `master` | confirmed | D-014. `test-backend-ops` for touched ops plus a logit or perplexity comparison on real weights |
+| Quality gate against upstream `master` | confirmed | D-014, D-019. `test-backend-ops` for touched ops plus a logit or perplexity comparison on real weights. More accurate results can differ from upstream |
 | Results kept in git | confirmed | D-014. Aggregate numbers and their provenance under `docs/fast/`; raw logs stay out |
 | Port ledger | confirmed | D-016. [port-ledger.md](port-ledger.md): llmp item -> origin and license, fork commit, measured result, upstream PR status. First version is the M0 inventory |
 | Capability-based kernel selection | confirmed | D-015. By queried device features, never by GPU model |

@@ -24,7 +24,7 @@ See [measurements.md](measurements.md) for the phase 1 matrix, methods and bound
 
 - **Nothing that works upstream breaks.** Every GGUF that upstream llama.cpp runs on CUDA at the fork's merge base also runs on the fork, with output quality within the [per-case bound](measurements.md#quality) against upstream.
 - **Phase 1 gains are realized, per phase of inference.** On the benchmark matrix, the fork does not regress against upstream `master` beyond the predeclared gate bound in any cell (unless an explicit owner-approved correctness or quality fix requires it), for prefill and for decode separately, and is at or within the tolerance of llmp on the same model, quant and GPU. Any remaining gap has a measured explanation.
-- **Quality is maintained.** Every change to numerics is measured with perplexity or an equivalent measurement against upstream `master` on the same GGUF file, and the result holds within a stated bound (D-014).
+- **Quality is maintained or improved.** Measure numerical changes against upstream `master` on the same GGUF file. A quality improvement at unchanged speed counts as a win even if the outputs differ (D-014, D-019).
 - **Phase 2 features win where they run.** Each ported cache or prediction feature shows a measured gain on the workloads it targets and is neutral or off elsewhere. A feature described as lossless does not change output.
 - **The fork stays mergeable.** Upstream `master` keeps being merged into `fast`, and a slice can be lifted into an upstream PR without untangling it from fork-only files.
 - **Phase 3:** the ported optimizations run on WebGPU and Metal on the hardware listed in [workflow.md](workflow.md), each measured against that backend's own upstream baseline.

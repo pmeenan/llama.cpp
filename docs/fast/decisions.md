@@ -15,6 +15,16 @@ Decision / Context / Consequences / Reopen if
 
 ---
 
+## D-019: Better quality at unchanged speed is a win  (2026-12-15, status: accepted, clarifies D-014 and D-018)
+
+**Decision.** A demonstrable improvement in quality can justify a change at unchanged performance. Differences from upstream output are acceptable when the new result is better. The speed, quality and review checks still apply. Ask the owner before accepting a speed loss for quality or correctness.
+
+**Context.** The owner explicitly included higher-precision intermediate arithmetic. Agreement with an implementation that accumulates rounding error can penalize the more accurate result.
+
+**Consequences.** Declare the quality target and reference before measurement. Compare on matched inputs, exercise the path on a representative model and check other cases for regressions. A speed change still needs a speed gain. See [quality evidence](measurements.md#quality).
+
+**Reopen if.** A candidate improves one relevant quality metric while degrading another beyond its bound.
+
 ## D-018: Require a demonstrated gain for performance code  (2026-12-15, status: accepted, amends D-003)
 
 **Decision.** A performance slice must exercise the changed path and show a repeatable gain on a predeclared target workload against the previous fork build. Keep the existing no-regression and quality gates. Correctness and quality fixes retain their separate justification and owner approval rule for speed losses.
