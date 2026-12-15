@@ -18,14 +18,14 @@ CC=gcc-13 CXX=g++-13 CUDAHOSTCXX=g++-13 cmake -G Ninja -S "$src" -B "$build" \
     -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_CUDA_GRAPHS=ON \
     -DCMAKE_CUDA_ARCHITECTURES="$arch-real" -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
     -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_UI=OFF
-cmake --build "$build" --parallel "$jobs" --target llama-bench llama-server llama-perplexity test-backend-ops test-fusion
+cmake --build "$build" --parallel "$jobs" --target llama-bench llama-batched-bench llama-server llama-perplexity test-backend-ops test-fusion
 ```
 
 Use llmp's `tools/refbuild export` and `tools/refbuild build` at the recorded SHA with targets `llmp-runtime llmp`. On the Sparks select `spark-native`, on the workstation `native`. Set `LLMP_CUDA_ARCHITECTURES` to 121 or 86 respectively in the reference CMake cache to avoid building unused architectures. Import the same GGUF with `llmp import "$model" --store "$store"` and use the artifact directory it prints. The harness checks the multiset of GGUF source digests and rejects lossy transcodes. The fork itself has no llmp dependency.
 
 ## Speed
 
-The small matrix uses Qwen3-1.7B Q8_0 and Gemma 4 E2B IT Q4_K_M at 1024 and 4096 prompt tokens on GB10 and RTX 3080 Ti. Use one slot, all layers on GPU, flash attention, F16 KV, batch 2048, microbatch 512 and 97 greedy output tokens with EOS ignored. Disable llmp history prediction and the server RAM prompt cache (RE-002). For each applicable llmp optimization select a model and workload that exercise the changed path, verify dispatch and include a relevant fallback or dense control. For the wider matrix also include Qwen3-1.7B at two concurrent requests, Qwen3-8B Q4_0 and Llama 3.1 8B Instruct NVFP4 where supported, Gemma 4 26B A4B IT MXFP4_MOE and Qwen4-35B-A3B Q8_0 on GB10, and the targets of landed optimizations. Report any unavailable or incomparable cell with its reason.
+The small matrix uses Qwen3-1.7B Q8_0 and Gemma 4 E2B IT Q4_K_M at 1024 and 4096 prompt tokens on GB10 and RTX 3080 Ti. Use one slot, all layers on GPU, flash attention, F16 KV, batch 2048, microbatch 512 and 97 greedy output tokens with EOS ignored. Disable llmp history prediction and the server RAM prompt cache (RE-002). For each applicable llmp optimization select a model and workload that exercise the changed path, verify dispatch and include a relevant fallback or dense control. For the wider matrix also include Qwen3-1.7B at two and four concurrent requests, Qwen3-8B Q4_0 and Llama 3.1 8B Instruct NVFP4 where supported, Gemma 4 26B A4B IT MXFP4_MOE and Qwen4-35B-A3B Q8_0 on GB10, and the targets of landed optimizations. Report any unavailable or incomparable cell with its reason.
 
 For a three-way run set `scripts` to `scripts/fast`, `llmp_src` to the reference source, `upstream` and `fast` to bin directories and `runtime` to the reference executable. Set `model`, `artifact`, `corpus` and `out` to absolute paths. Export these in the job or source a file that sets them.
 
@@ -44,6 +44,18 @@ taskset -c "$cores" python3 -B "$scripts/bench.py" --model "$model" --corpus "$c
 - For per-slice runs replace the upstream, runtime and artifact options with `--before "$before" --gate`. Include `--upstream "$upstream"` for representative numbers on both GPUs as each optimization lands. Add `--target tg8192` or the declared cell on the target run. At baseline the upstream and previous fork build inputs are identical. One comparison serves both purposes if the two references are identical. Use `--gate` on the three-way run at phase close.
 
 [bench.py](../../scripts/fast/bench.py) runs separate reference/candidate/candidate/reference blocks per comparator, with only one server resident. Warm every depth on each server change. Pair the same token IDs in each half-block, vary the first token between prompts and check token counts and reported cache hits. For single-slot llama.cpp pairs, pp uses prompt time and tg uses predicted time for the remaining 96 tokens. At depths up to 1024, average prompt time over the full request and two extra one-token requests to reduce jitter. For cross-engine pairs and concurrent runs, both sides use client wall time. Estimate prefill by a one-token request and decode by subtraction from the full request, changing only the first input token to prevent prefix reuse. Wall throughput uses all prompt and output tokens over the full request. Use `--slots 2` to time two independent simultaneous prompts as a group with the same per-slot context budget. Compare like metrics within each pair.
+
+### Decode concurrency
+
+For decode changes, run [batched.py](../../scripts/fast/batched.py) on the representative workload and a control on both GPUs. Use the same job type, CPU affinity and `PYTHONPATH` as for speed.sh. Use the previous fork for the gate and unmodified upstream for reporting. The default depth is 4096. Match the target's KV settings and depth where they differ.
+
+```sh
+taskset -c "$cores" python3 -B "$scripts/batched.py" --model "$model" --before "$before" --fast "$fast" --out "$out" "$@"
+```
+
+The upstream `llama-batched-bench` driver uses synthetic token IDs, independent prompts and a fixed context allocation for four sequences. Discard the first C1 pass. At each of C1, C2 and C4, all active sequences advance one token in each synchronized step for 128 steps. Report aggregate decode tokens/s and divide by the number of sequences for each sequence's rate. Compare the same concurrency across builds. Apply the regression bound below to every concurrency. If this is the declared gain target, pass e.g. `--target tg4` for C4.
+
+Also use `bench.py --slots 2` and `--slots 4` on the target to check simultaneous requests, and on Qwen3-1.7B for the wider three-way matrix. Requests can enter and leave a server batch at different times. The wall-based decode estimate includes scheduling and client overhead and may differ from the direct rate.
 
 ### Verdict
 

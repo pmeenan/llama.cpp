@@ -43,7 +43,7 @@ Exit with an itemized ledger covering [the confirmed families](features.md#phase
 
 ### P1d - Scheduling, dispatch and fusion  `pending`
 
-- [ ] Profile graph reuse and launch gaps, activation preparation and graph fusions. Measure alternative batch sizes, row-band dispatch and joined products for concurrent slots without changing server request scheduling.
+- [ ] Profile graph reuse and launch gaps, activation preparation and graph fusions. Measure alternative batch sizes, row-band dispatch and joined products for concurrent slots without changing server request scheduling. The [decode sweep](measurements.md#decode-concurrency) covers C1, C2 and C4 throughout phase 1.
 - [ ] Compare device-side sampling and host-side argmax work with upstream. Check generalization of tuned rules on eligible hardware with different budgets.
 
 Exit after measuring the remaining host and dispatch gaps and resolving the associated ledger entries. Work tied to a P1b or P1c kernel belongs with that kernel.

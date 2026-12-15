@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import batched
 import bench
 import quality
 
@@ -66,6 +67,24 @@ class TestBenchmark(unittest.TestCase):
             rates = bench.measure("", False, [1, 2], 5, False, 2)
             self.assertEqual(rates["pp2"], 8)
             self.assertEqual(rates["tg2"], 32)
+
+    def test_batched_decode(self):
+        rows = [dict(pp=32, tg=8, pl=n, n_kv=40*n, speed_tg=s, is_pp_shared=0, flash_attn=1,
+                     n_batch=2048, n_ubatch=512, n_threads=1, n_threads_batch=1)
+                for n, s in ((1, 7), (1, 10), (2, 18), (4, 25))]
+
+        def rates(samples):
+            return batched.decode_rates("device log\n" + "\n".join(map(json.dumps, samples)), 32, 8)
+
+        self.assertEqual(rates(rows), {"tg1": 10, "tg2": 18, "tg4": 25})
+        for samples in (rows[1:], rows[:-1], list(reversed(rows))):
+            with self.assertRaises(ValueError):
+                rates(samples)
+        for change in (dict(pp=1), dict(tg=1), dict(n_kv=40), dict(speed_tg=0), dict(speed_tg=float("nan")),
+                       dict(is_pp_shared=1), dict(flash_attn=0), dict(n_batch=1024), dict(n_ubatch=256),
+                       dict(n_threads=4), dict(n_threads_batch=2)):
+            with self.assertRaises(ValueError):
+                rates([*rows[:-1], {**rows[-1], **change}])
 
     def test_wrong_artifact_shard(self):
         with tempfile.TemporaryDirectory() as directory:

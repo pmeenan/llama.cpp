@@ -1,6 +1,6 @@
 # Vector attention, patch 0025
 
-Measured 2026-12-15 on GB10 (spark for speed and indirect KV tests, spark-b for other functional tests) and RTX 3080 Ti. Upstream `a10292098` and previous fork `cf7eb9d5e` have identical build inputs. The candidate is `cuda : skip fully masked keys in vector attention`. Source is llmp `02315a7c5dabfb58d5e14034b24ae576c97101c3`, `third_party/patches/ggml/0025-llmp-fattn-vec-skip-hidden.patch` (ggml MIT and owner's code ported under MIT, D-006). The owner's `baca55148` uses the portable warp vote. The fork adds mask reuse.
+Measured 2026-12-15 on GB10 (spark for speed and indirect KV tests, spark-b for other functional tests) and RTX 3080 Ti. Upstream `a10292098` and previous fork `cf7eb9d5e` have identical build inputs. The candidate is `116e95386`. Source is llmp `02315a7c5dabfb58d5e14034b24ae576c97101c3`, `third_party/patches/ggml/0025-llmp-fattn-vec-skip-hidden.patch` (ggml MIT and owner's code ported under MIT, D-006). The owner's `baca55148` uses the portable warp vote. The fork adds mask reuse.
 
 ## Model results
 
@@ -21,6 +21,34 @@ Use the [baseline builds, files, corpus and speed harness](measurements.md). Run
 | RTX | Qwen3, F16 | 20738 / 20769 | 286.87 / 285.68 | 19038 / 19000 | 253.37 / 253.37 |
 
 The lowest confidence limit across prompt, decode and wall throughput was 0.98245 on GB10 and 0.98533 on RTX. In separate Nsight Systems traces of the target with CUDA graph nodes enabled, subtract the vector kernel time for one output token from that for 33 and divide by 32. The sum of `flash_attn_ext_vec` times fell from 1.221 to 0.310 ms/token on GB10 and 0.819 to 0.297 on RTX. This includes overlapping kernels.
+
+## Concurrent decode
+
+After the change landed, we ran the [direct decode sweep](measurements.md#decode-concurrency) on both GPUs with `--before "$upstream" --kv q8_0 --swa-full --depth 8192 --gen 128`. These rates exclude HTTP, sampling and prompt processing. All comparisons passed after four ABBA blocks. Each pair is upstream / fork in tokens/s.
+
+| GPU | Model | Active sequences | Aggregate | Per sequence | Change |
+| --- | --- | ---: | ---: | ---: | ---: |
+| GB10 | Gemma 4 | 1 | 94.90 / 103.78 | 94.90 / 103.78 | +9.36% |
+| GB10 | Gemma 4 | 2 | 149.28 / 172.77 | 74.64 / 86.38 | +15.74% |
+| GB10 | Gemma 4 | 4 | 213.79 / 264.30 | 53.45 / 66.08 | +23.63% |
+| RTX | Gemma 4 | 1 | 199.21 / 223.70 | 199.21 / 223.70 | +12.29% |
+| RTX | Gemma 4 | 2 | 313.19 / 384.57 | 156.59 / 192.28 | +22.79% |
+| RTX | Gemma 4 | 4 | 395.43 / 520.49 | 98.86 / 130.12 | +31.62% |
+| GB10 | Qwen3 | 1 | 90.03 / 90.84 | 90.03 / 90.84 | +0.90% |
+| GB10 | Qwen3 | 2 | 140.50 / 142.75 | 70.25 / 71.37 | +1.60% |
+| GB10 | Qwen3 | 4 | 203.60 / 208.92 | 50.90 / 52.23 | +2.61% |
+| RTX | Qwen3 | 1 | 240.61 / 240.30 | 240.61 / 240.30 | -0.13% |
+| RTX | Qwen3 | 2 | 372.36 / 384.23 | 186.18 / 192.11 | +3.19% |
+| RTX | Qwen3 | 4 | 501.61 / 518.78 | 125.40 / 129.69 | +3.42% |
+
+Repeat the Gemma server command with `--slots 2` and `--slots 4`, omitting the gain target. Each group of requests generates 129 tokens per request. Estimate decode from the difference in wall times between the full group and a separate one-token group. Wall throughput includes prefill.
+
+| GPU | Requests | Aggregate pp | Aggregate tg | Decode change | Wall change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GB10 | 2 | 20490 / 20320 | 137.08 / 157.69 | +15.03% | +9.77% |
+| GB10 | 4 | 20546 / 20544 | 185.36 / 225.14 | +21.46% | +12.61% |
+| RTX | 2 | 20428 / 20413 | 246.17 / 290.41 | +17.97% | +9.37% |
+| RTX | 4 | 20250 / 20305 | 294.62 / 350.61 | +19.00% | +9.16% |
 
 ## Mask reuse
 
