@@ -26,6 +26,14 @@ The owner may waive step 2 for a specific trivial change (a typo, a doc-only sta
 - **Scratch files stay out of the tree.** Raw logs, traces and model files never go into git; aggregate results do.
 - **Fix the docs the change makes wrong** (plan checkbox, the status paragraph in AGENTS.md, an affected doc) in the same slice. Nothing more is owed.
 
+## Choosing a fast path
+
+- Start from a measured bottleneck and check what upstream already does. Try the smallest change to the existing op, fusion or dispatch first. If a new kernel family, table or abstraction is proposed, explain in the handoff why the simpler approach falls short. Compare viable alternatives on the same workload and keep the simpler one when results are indistinguishable.
+- **Can it run correctly?** Use the existing backend checks for compiled support, queried instructions and resource budgets, plus actual input requirements such as type, layout, alignment and mask semantics. Preserve the existing fallback whenever a requirement fails.
+- **When is it faster?** Derive tuning thresholds from comparisons on the fork. Measure competing paths on both sides of a proposed crossover and check the boundary itself. Use workload properties and relevant device budgets. Reject exact resource counts or model dimensions used as stand-ins for product names. A fixed dimension required by the algorithm is valid.
+- Exercise selection and fallback where applicable. For a tuned rule, check another eligible device with different resources when available. Record gaps in coverage. If the rule fails to generalize, simplify it, narrow it on measured grounds or park the candidate. An untested GPU that meets the same conditions inherits the path.
+- The reviewer checks the simpler alternative, each dispatch condition and the evidence for the gain in the existing review pass.
+
 ## Checks
 
 Provisional until M0 fixes the check set ([plan.md](plan.md)). The tools are upstream's own; see [docs/build.md](../build.md).
@@ -33,7 +41,7 @@ Provisional until M0 fixes the check set ([plan.md](plan.md)). The tools are ups
 - Build with the CUDA backend enabled.
 - `test-backend-ops` for every op or kernel the slice touches.
 - The tests of the areas the slice touches (`ctest`); `test-fusion` when fusion patterns change.
-- For slices that touch Hopper/Blackwell-only features (`sm_89`, `sm_90+`, `sm_120+`, such as PDL or FP4/FP8 tensor cores), also compile and run `test-backend-ops` on the local RTX 3080 Ti (`sm_86`) as a capability-gating check (D-015).
+- When a required feature is absent on the local RTX 3080 Ti, also compile and run `test-backend-ops` there to verify fallback (D-015). Use a capable host to verify the fast path.
 
 Say which checks ran on which host. A skipped test has not run.
 
@@ -46,11 +54,13 @@ Speed never lands alone. Any slice that changes numerics is measured for quality
   - **Phase-close (full):** `llama-perplexity` on the benchmark corpus.
 - The exact metric, data and bounds are M0 outputs ([features.md](features.md), open question 14). Until they exist, no numerics-changing slice lands.
 
-## Performance gate (D-003)
+## Performance gate (D-003, D-018)
 
 - Prefill and decode are measured separately, in interleaved A/B runs (ABBA order), on a quiet GPU.
-- **To land (per slice):** A/B the fork before and after the slice (reusing a cached build of previous `fast` HEAD so "before" is not rebuilt from scratch) on the small benchmark matrix. No measured cell may regress beyond the predeclared gate verdict (statistically significant regression beyond the host noise floor). A correctness or quality fix that regresses speed requires explicit owner sign-off rather than landing silently.
-- **To close a phase (and at baseline or after an upstream merge):** run the full three-way comparison - upstream `master`, the fork, and llmp at its head (D-010, D-014) - on the wider matrix. The fork is at or within the stated tolerance of llmp on the same model, quant and GPU; any remaining gap is explained and stays in plan.md as an open item.
+- **To land (per slice):** A/B the fork before and after the slice (reusing a cached build of previous `fast` HEAD so "before" is not rebuilt from scratch) on the small benchmark matrix. Add only the targeted cases missing from it. No measured cell may regress beyond the predeclared bound. A correctness or quality fix that regresses speed requires explicit owner sign-off rather than landing silently.
+- **For a performance change**, name the target workload and win criterion before the run. Confirm the path actually ran there, for example with a separate profiler trace or an existing dispatch diagnostic. Require a repeatable gain beyond noise on the target. If only an op benchmark resolves the gain, show that the target workload spends time in that op and report the end-to-end result separately. Keep the full per-slice checks either way.
+- An inconclusive result on the gain or regression bound cannot pass. Use the predeclared repeat policy, then park unresolved candidates. Record the evidence or reason for skipping in the [port ledger](port-ledger.md).
+- **To close a phase (and at baseline or after an upstream merge):** run the full three-way comparison - upstream `master`, the fork, and llmp at its head (D-010, D-014) - on the wider matrix. At phase close, also check cumulative regressions against upstream under the same no-regression rule. Require parity or better within tolerance against llmp on comparable cells and explain and track any remaining gaps in plan.md. Baseline and merge runs report gaps without requiring parity.
 - The harness lives in `scripts/fast/` (outside `tools/`, D-013), starting from llmp's `tools/parity_gate.py` (ABBA statistics, verdicts) and `tools/fast_abba.py` (runs llmp against `llama-server`). The tolerance and the benchmark matrix are M0 outputs.
 - There is no run-time switch for ported fast paths (D-016): the before and after of a slice are two builds.
 - A bound is written down before the run it governs and is never adjusted after a failure.

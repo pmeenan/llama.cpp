@@ -34,7 +34,7 @@ Facts the draft can build on. Items marked (survey) come from a read-only agent 
 
 These are the scaffolding agent's design assumptions, not decisions. The draft confirms or replaces each.
 
-- **Kernels go where ggml-cuda already dispatches.** A ported matmul or attention kernel is an additional implementation behind the existing op, chosen by the same kind of predicate ggml-cuda uses today, not a parallel op set. The leading layout (open question 2) is hybrid: surgical patches in the existing `ggml-cuda` files, and large standalone kernel families in a dedicated directory (e.g., `ggml/src/ggml-cuda/fast/`) wired through small dispatch hooks.
+- **Kernels go where ggml-cuda already dispatches.** A ported matmul or attention kernel is an additional implementation behind the existing op, chosen by the same kind of predicate ggml-cuda uses today, not a parallel op set. Extend the existing implementation first. Consider a separate directory only if measured wins justify large standalone families (open question 2). Follow the [selection rules](workflow.md#choosing-a-fast-path) for eligibility, tuning and fallback.
 - **Phase 2 features are host-side code in `common/` and `tools/server`**, extending the existing speculative and cache implementations rather than adding parallel ones.
 - **The harness is a script in `scripts/fast/`** that drives `llama-server` builds and llmp from outside, in the shape of llmp's `tools/fast_abba.py`.
 

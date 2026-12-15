@@ -15,6 +15,16 @@ Decision / Context / Consequences / Reopen if
 
 ---
 
+## D-018: Require a demonstrated gain for performance code  (2026-12-15, status: accepted, amends D-003)
+
+**Decision.** A performance slice must exercise the changed path and show a repeatable gain on a predeclared target workload against the previous fork build. Keep the existing no-regression and quality gates. Correctness and quality fixes retain their separate justification and owner approval rule for speed losses.
+
+**Context.** A fixed matrix can miss a specialized path entirely. Even a neutral result on every cell could otherwise justify carrying another kernel through every upstream merge.
+
+**Consequences.** Start with the simplest change to the existing implementation. Keep additional specialization only where measurements justify it. Record skipped candidates in the port ledger. Compare the fork before and after each slice. Run the three-way comparison at baseline, after upstream merges and at phase close. Only phase close requires parity with llmp. See [workflow.md](workflow.md#performance-gate-d-003-d-018) for the evidence required.
+
+**Reopen if.** A measured bottleneck needs several independently useful changes whose gains can only be resolved together.
+
 ## D-017: Drop safetensors, new encodings, and new architectures; three-phase optimization scope  (2026-12-14, status: accepted; supersedes D-002 and D-011)
 
 **Decision.** Reverse D-011 and narrow D-002 to three phases focused strictly on optimizing what llama.cpp already supports:
@@ -167,7 +177,7 @@ The owner also clarified that "segmented KV cache" in D-002 means shared-prefix 
 
 **Reopen if.** llmp gains another backend, the hardware list changes, or a CUDA-only design blocks a later backend port in a way that is cheap to avoid now.
 
-## D-003: Every step is benchmarked against llmp; no regression to land, parity to close  (2026-12-14, status: accepted)
+## D-003: Every step is benchmarked against llmp; no regression to land, parity to close  (2026-12-14, status: accepted, amended by D-018)
 
 **Decision.** At each step the fork is benchmarked to confirm that the gains translated. Prefill and decode are measured separately, in interleaved A/B runs. A perf slice lands only if no measured cell regresses beyond the predeclared gate bound (against the fork before the slice, reusing a cached previous-HEAD build); a correctness or quality fix that regresses speed requires explicit owner sign-off. A phase closes (and baseline / post-merge checkpoints run) with a full three-way comparison against upstream `master` and llmp, where the fork must be at or within a stated tolerance of llmp on the same model, quant and GPU; any remaining gap is explained and tracked as an open item.
 
