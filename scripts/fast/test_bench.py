@@ -27,6 +27,21 @@ class TestBenchmark(unittest.TestCase):
         self.assertEqual(bench.verdict(cells, "pp512"), "no gain")
         self.assertEqual(bench.verdict(cells, None), "pass")
 
+    def test_speed_slice(self):
+        target = "tg4096"
+        cells = {target: dict(low=1.02, high=1.04, ratio=1.03), "pp512": dict(low=0.994, high=0.999, ratio=0.997)}
+        self.assertEqual(bench.verdict(cells, target), "pass")
+        self.assertEqual(bench.verdict(cells, target, speed_slice=True), "regression")
+        cells["pp512"] = dict(low=0.96, high=1.01, ratio=0.985)
+        self.assertEqual(bench.verdict(cells, target, speed_slice=True), "inconclusive")
+        self.assertEqual(bench.verdict(cells, target, speed_slice=True, final=True), "wide interval")
+        self.assertEqual(bench.verdict(cells, None, speed_slice=True, final=True), "wide interval")
+        self.assertEqual(bench.verdict(cells, target, final=True), "inconclusive")
+        cells[target] = dict(low=0.999, high=1.03, ratio=1.015)
+        self.assertEqual(bench.verdict(cells, target, speed_slice=True, final=True), "inconclusive")
+        cells[target] = dict(low=1.001, high=1.009, ratio=1.005)
+        self.assertEqual(bench.verdict(cells, target, speed_slice=True, final=True), "no gain")
+
     def test_complete_prompt_and_generation(self):
         reply = dict(timings=dict(cache_n=0, prompt_n=2, predicted_n=5, prompt_ms=10, predicted_ms=100))
         prefill = dict(timings=dict(cache_n=0, prompt_n=2, predicted_n=1, prompt_ms=10))

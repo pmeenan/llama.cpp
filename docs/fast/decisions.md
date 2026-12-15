@@ -15,6 +15,16 @@ Decision / Context / Consequences / Reopen if
 
 ---
 
+## D-020: One platform or configuration can establish a speed gain  (2026-12-15, status: accepted, amends D-018)
+
+**Decision.** A repeatable gain on one declared platform and workload is sufficient for a performance change. A statistically significant slowdown in any measured configuration against the previous fork blocks that change. Use the paired per-cell intervals in [measurements.md](measurements.md#verdict).
+
+**Context.** The owner accepts wins on one platform when the others have no statistically significant loss. An interval that includes both a loss of more than 2% and parity leaves the size of any loss uncertain. Equivalence needs stronger evidence.
+
+**Consequences.** Measure both GPUs and all relevant controls. Extend wide intervals to twelve blocks and disclose any that still span parity and a loss of more than 2%. Retain the original target criteria, quality checks, owner approval for speed costs of quality or correctness fixes and cumulative bounds at phase close. Preserve the original verdicts for completed experiments.
+
+**Reopen if.** A series of individually unresolved changes produces a measurable cumulative loss.
+
 ## D-019: Better quality at unchanged speed is a win  (2026-12-15, status: accepted, clarifies D-014 and D-018)
 
 **Decision.** A demonstrable improvement in quality can justify a change at unchanged performance. Differences from upstream output are acceptable when the new result is better. The speed, quality and review checks still apply. Ask the owner before accepting a speed loss for quality or correctness.
@@ -31,7 +41,7 @@ Decision / Context / Consequences / Reopen if
 
 **Context.** A fixed matrix can miss a specialized path entirely. Even a neutral result on every cell could otherwise justify carrying another kernel through every upstream merge.
 
-**Consequences.** Start with the simplest change to the existing implementation. Keep additional specialization only where measurements justify it. Record skipped candidates in the port ledger. Compare the fork before and after each slice. Run the three-way comparison at baseline, after upstream merges and at phase close. Only phase close requires parity with llmp. See [workflow.md](workflow.md#performance-gate-d-003-d-018) for the evidence required.
+**Consequences.** Start with the simplest change to the existing implementation. Keep additional specialization only where measurements justify it. Record skipped candidates in the port ledger. Compare the fork before and after each slice. Run the three-way comparison at baseline, after upstream merges and at phase close. Only phase close requires parity with llmp. See [workflow.md](workflow.md#performance-gate-d-003-d-018-d-020) for the evidence required.
 
 **Reopen if.** A measured bottleneck needs several independently useful changes whose gains can only be resolved together.
 

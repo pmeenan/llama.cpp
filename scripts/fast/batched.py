@@ -35,6 +35,7 @@ def main():
     parser.add_argument("--gen", type=int, default=128)
     parser.add_argument("--kv", default="f16")
     parser.add_argument("--swa-full", action="store_true")
+    parser.add_argument("--speed-slice", action="store_true", help="check for significant slowdowns against --before (D-020)")
     parser.add_argument("--target", choices=["tg1", "tg2", "tg4"], help="also require a gain at this concurrency")
     args = parser.parse_args()
     if args.depth < 1 or args.gen < 1:
@@ -59,7 +60,7 @@ def main():
         print(block + 1, samples, flush=True)
         if len(blocks) in (4, 12):
             cells = bench.summarize(blocks)
-            status = bench.verdict(cells, args.target)
+            status = bench.verdict(cells, args.target, speed_slice=args.speed_slice, final=len(blocks) == 12)
             if status != "inconclusive" or len(blocks) == 12:
                 break
     report = dict(args=vars(args), host=socket.gethostname(), blocks=blocks, cells=cells, status=status)
@@ -70,7 +71,7 @@ def main():
         print(f"C{slots} {a:.2f} -> {b:.2f} t/s, {a/slots:.2f} -> {b/slots:.2f} per sequence, "
               f"{cell['ratio']:.5f}x [{cell['low']:.5f}, {cell['high']:.5f}]")
     print(status)
-    return int(status != "pass")
+    return int(status not in ("pass", "wide interval"))
 
 
 if __name__ == "__main__":

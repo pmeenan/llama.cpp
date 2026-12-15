@@ -17,7 +17,7 @@ Check a box only when the item is done and verified; partially done items stay u
 
 ## Phase 1 - CUDA  `in progress`
 
-Every slice follows [the workflow](workflow.md). Evaluate every applicable llmp optimization with a representative model that exercises it, including specialized architectures outside the small matrix. A measured quality improvement at unchanged speed also qualifies (D-019). Ask before accepting a slowdown for quality or correctness. A candidate is resolved by a reviewed, gated commit or by recorded evidence for skipping it. Record both outcomes in the [ledger](port-ledger.md). A parked candidate with an unresolved parity gap still blocks phase close.
+Every slice follows [the workflow](workflow.md). Evaluate every applicable llmp optimization with a representative model that exercises it, including specialized architectures outside the small matrix. One repeatable target gain qualifies if no other measured configuration shows a statistically significant loss against the previous fork (D-020). A measured quality improvement at unchanged speed also qualifies (D-019). Ask before accepting a slowdown for quality or correctness. A candidate is resolved by a reviewed, gated commit or by recorded evidence for skipping it. Record both outcomes in the [ledger](port-ledger.md). A parked candidate with an unresolved parity gap still blocks phase close.
 
 ### P1a - Prove the loop  `done`
 

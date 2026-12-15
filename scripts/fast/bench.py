@@ -162,15 +162,16 @@ def summarize(blocks):
     return results
 
 
-def verdict(cells, target):
-    if any(x["high"] < 0.98 for x in cells.values()):
+def verdict(cells, target, *, speed_slice=False, final=False):
+    floor = 1.0 if speed_slice else 0.98
+    if any(x["high"] < floor for x in cells.values()):
         return "regression"
     if target and cells[target]["high"] < 1.01:
         return "no gain"
-    if any(x["low"] < 0.98 for x in cells.values()):
-        return "inconclusive"
     if target and (cells[target]["low"] <= 1 or cells[target]["ratio"] < 1.01):
         return "inconclusive"
+    if any(x["low"] < 0.98 for x in cells.values()):
+        return "wide interval" if speed_slice and final else "inconclusive"
     return "pass"
 
 
@@ -179,6 +180,7 @@ def run(args, name, ref, ids):
     builds = {"ref": ref, "fast": args.fast}
     blocks = []
     target = args.target if name == "before" else None
+    speed_slice = args.speed_slice and name == "before"
     limit = 3 * args.blocks if args.gate else args.blocks
     with contextlib.ExitStack() as stack:
         current = None
@@ -202,17 +204,17 @@ def run(args, name, ref, ids):
                 rows.append(row)
             blocks.append(rows)
             print(name, block + 1, json.dumps(rows), flush=True)
-            if len(blocks) == args.blocks and args.gate and verdict(summarize(blocks), target) != "inconclusive":
+            if len(blocks) == args.blocks and args.gate and verdict(summarize(blocks), target, speed_slice=speed_slice) != "inconclusive":
                 break
     results = summarize(blocks)
-    status = verdict(results, target) if args.gate else "measurement"
+    status = verdict(results, target, speed_slice=speed_slice, final=len(blocks) == limit) if args.gate else "measurement"
     report = dict(blocks=blocks, cells=results, status=status)
     (out / "results.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     for key, x in results.items():
         print(f"{name} {key}: {x['ref']:.2f} -> {x['fast']:.2f} t/s, {x['ratio']:.5f}x "
               f"[{x['low']:.5f}, {x['high']:.5f}]", flush=True)
     print(name, status, flush=True)
-    return status in ("measurement", "pass")
+    return status in ("measurement", "pass", "wide interval")
 
 
 def main():
@@ -234,6 +236,7 @@ def main():
     parser.add_argument("--kv", default="f16")
     parser.add_argument("--swa-full", action="store_true")
     parser.add_argument("--gate", action="store_true", help="apply the regression gate to each comparison")
+    parser.add_argument("--speed-slice", action="store_true", help="check for significant slowdowns against --before (D-020)")
     parser.add_argument("--target", help="also require a gain against --before in this cell, e.g. tg8192")
     args = parser.parse_args()
     if bool(args.runtime) != bool(args.artifact) or not (args.upstream or args.before or args.runtime):
@@ -242,6 +245,8 @@ def main():
         parser.error("use distinct depths >= 2, at least 2 output tokens and at least 3 blocks")
     if args.gate and args.blocks != 4:
         parser.error("--gate requires four initial blocks")
+    if args.speed_slice and not (args.gate and args.before):
+        parser.error("--speed-slice requires --gate and --before")
     if args.slots < 1 or 6 * args.blocks * len(args.depth) * args.slots > 1000:
         parser.error("use at least one slot and at most 1000 distinct prompts including repeats")
     if args.target is not None and (not args.gate or not args.before or args.target not in {f"{phase}{n}" for phase in ("pp", "tg") for n in args.depth}):
