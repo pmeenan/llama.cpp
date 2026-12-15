@@ -11278,6 +11278,45 @@ struct test_flash_attn_ext_swa : public test_flash_attn_ext {
     }
 };
 
+// Q and K have disjoint support, so both halves of V must have equal weight.
+struct test_flash_attn_ext_q4_zero_dot : public test_flash_attn_ext {
+    test_flash_attn_ext_q4_zero_dot()
+        : test_flash_attn_ext(64, 64, 1, {1, 1}, 256, 1, false, false, 0, 0, GGML_PREC_F32,
+                              GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, false) {}
+
+    std::string vars() override { return test_flash_attn_ext::vars() + ",zero_dot=1"; }
+
+    bool supports_backend(ggml_backend_t backend) override {
+        const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return std::string(ggml_backend_reg_name(reg)) == "CUDA";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+
+        // The small values round to zero when quantizing Q to Q8_1.
+        float q[64] = {8.0f};
+        std::fill(q + 2, q + 32, 1.0f/64);
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "q"), q, 0, sizeof(q));
+
+        std::vector<float> k(kv*hsk, 0.0f);
+        std::vector<float> v(kv*hsv, 0.0f);
+        for (int64_t i = 0; i < kv; ++i) {
+            k[i*hsk + 1] = i < kv/2 ? -8.0f : 8.0f;
+        }
+        std::fill_n(v.begin(), kv/2*hsv, 1.0f);
+
+        auto set_kv = [&](const char * name, const std::vector<float> & values) {
+            ggml_tensor * t = ggml_get_tensor(ctx, name);
+            std::vector<uint8_t> data(ggml_nbytes(t));
+            ggml_quantize_chunk(t->type, values.data(), data.data(), 0, kv, t->ne[0], nullptr);
+            ggml_backend_tensor_set(t, data.data(), 0, data.size());
+        };
+        set_kv("k", k);
+        set_kv("v", v);
+    }
+};
+
 // With one KV row, attention must return V for every query. Three queries exercise
 // tiled attention on RDNA3, which converts contiguous Q8_0 values to FP16.
 struct test_flash_attn_ext_q8_signed_values : public test_flash_attn_ext {
@@ -16456,6 +16495,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    test_cases.emplace_back(new test_flash_attn_ext_q4_zero_dot());
     test_cases.emplace_back(new test_flash_attn_ext_q8_signed_values());
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
