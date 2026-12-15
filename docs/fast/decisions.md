@@ -15,6 +15,16 @@ Decision / Context / Consequences / Reopen if
 
 ---
 
+## D-021: Evaluate dependent changes together  (2026-12-15, status: accepted, clarifies D-018 and D-020)
+
+**Decision.** A kernel change and an optimization it enables can form one logical slice. Judge the combined result against the fork before either change. Measure the components to attribute the gain. They need no independent minimum gain.
+
+**Context.** A faster kernel can unlock a fusion, a better layout or a different schedule. A model may see little benefit until both changes run together. Unrelated changes still stand on their own.
+
+**Consequences.** Cover the whole diff in each required review. Use the combined build for the target, controls and quality checks. Report the combined effect against upstream. The 2% phase-close tolerance applies to the cumulative fork on each comparable workload.
+
+**Reopen if** a group hides a regression on a workload that takes only part of the new path.
+
 ## D-020: One platform or configuration can establish a speed gain  (2026-12-15, status: accepted, amends D-018)
 
 **Decision.** A repeatable gain on one declared platform and workload is sufficient for a performance change. A statistically significant slowdown in any measured configuration against the previous fork blocks that change. Use the paired per-cell intervals in [measurements.md](measurements.md#verdict).
