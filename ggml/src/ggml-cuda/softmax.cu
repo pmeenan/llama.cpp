@@ -22,6 +22,15 @@ __device__ float __forceinline__ t2f32<half>(half val) {
     return __half2float(val);
 }
 
+// Use a finite shift and a nonzero divisor for all -inf rows. NaNs still propagate through the sum.
+static __device__ __forceinline__ float soft_max_init_sum(float & max_val) {
+    if (max_val == -INFINITY) {
+        max_val = 0.0f;
+        return 1.0f;
+    }
+    return 0.0f;
+}
+
 struct soft_max_params {
 
     int64_t nheads;
@@ -101,7 +110,7 @@ static __global__ void soft_max_f32(
     // find the max value in the block
     max_val = block_reduce<block_reduce_method::MAX, block_size_template>(max_val, buf_iw);
 
-    float tmp = 0.0f; // partial sum
+    float tmp = soft_max_init_sum(max_val);
 
 #pragma unroll
     for (int col0 = 0; col0 < ncols; col0 += block_size) {
@@ -180,7 +189,10 @@ static __global__ void soft_max_f32_short(
         }
     }
 
-    float sum = sinks ? expf(sinks[i02] - max_val) : 0.0f;
+    float sum = soft_max_init_sum(max_val);
+    if (sinks) {
+        sum += expf(sinks[i02] - max_val);
+    }
 
 #pragma unroll
     for (int col = 0; col < CUDA_SOFT_MAX_SHORT_NCOLS; ++col) {
@@ -240,7 +252,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
         }
         local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
 
-        float tmp_expf = 0.0f;
+        float tmp_expf = soft_max_init_sum(local_max);
 #pragma unroll
         for (int i = 0; i < n_elem_per_thread; i++) {
             const int idx = col_start + i * step_size;
@@ -309,7 +321,7 @@ static __device__ void soft_max_f32_parallelize_cols_single_row(const float * __
         local_max = block_reduce<block_reduce_method::MAX>(local_max, shared_vals_max);
 
         // Compute softmax dividends, accumulate divisor
-        float tmp_expf = 0.0f;
+        float tmp_expf = soft_max_init_sum(local_max);
         for (int col = col_start; col < p.ncols;) {
 #pragma unroll
             for (int i = 0; i < n_elem; i++) {

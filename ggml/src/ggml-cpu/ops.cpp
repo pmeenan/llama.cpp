@@ -6051,13 +6051,19 @@ static void ggml_compute_forward_soft_max_f32(
                     max = MAX(max, sk[i02]);
                 }
 
-                ggml_float sum = ggml_vec_soft_max_f32(ne00, dp, wp, max);
-                assert(sum > 0.0);
+                // Use a finite shift and a nonzero divisor for all -inf rows.
+                ggml_float sum = 0.0;
+                if (max == -INFINITY) {
+                    max = 0.0f;
+                    sum = 1.0;
+                }
 
+                sum += ggml_vec_soft_max_f32(ne00, dp, wp, max);
                 if (sk) {
                     sum += (ggml_float) expf(sk[i02] - max);
                 }
 
+                assert(sum > 0.0);
                 sum = 1.0/sum;
                 ggml_vec_scale_f32(ne00, dp, sum);
 

@@ -1326,6 +1326,7 @@ struct test_case {
     }
 
     virtual bool run_whole_graph() { return false; }
+    virtual bool supports_backend(ggml_backend_t) { return true; }
     // the output must be the same in each run on the same backend
     virtual bool deterministic(ggml_backend_t backend) {
         GGML_UNUSED(backend);
@@ -1455,7 +1456,7 @@ struct test_case {
         current_op_name   = op_desc(out);
         check_for_f16_tensor(ctx.get());
 
-        if (!matches_filter(out, op_names_filter)) {
+        if (!matches_filter(out, op_names_filter) || !supports_backend(backend1)) {
             //printf("  %s: skipping\n", op_desc(out).c_str());
             return test_status_t::SKIPPED;
         }
@@ -8311,6 +8312,58 @@ struct test_soft_max : public test_case {
 
     bool grad_precise() override {
         return true;
+    }
+};
+
+struct test_soft_max_empty : public test_soft_max {
+    test_soft_max_empty(int64_t ncols, ggml_type mask_type = GGML_TYPE_COUNT, bool sinks = false, bool inplace = false)
+        : test_soft_max(GGML_TYPE_F32, {ncols, 2, 1, 1}, mask_type != GGML_TYPE_COUNT, sinks,
+                        mask_type == GGML_TYPE_COUNT ? GGML_TYPE_F32 : mask_type, {sinks ? 2 : 1, 1}, 1.0f, 0.0f, inplace) {}
+
+    std::string vars() override { return test_soft_max::vars() + ",empty=1"; }
+    bool run_whole_graph() override { return true; }
+
+    bool supports_backend(ggml_backend_t backend) override {
+        // Only the CPU and CUDA kernels define the result for empty rows.
+        const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        const std::string name = ggml_backend_reg_name(reg);
+        return name == "CPU" || name == "CUDA" || name == "ROCm" || name == "MUSA";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        ggml_tensor * a = ggml_get_tensor(ctx, "a");
+        ggml_tensor * t = mask ? ggml_get_tensor(ctx, "mask") : a;
+        if (mask) {
+            ggml_backend_tensor_memset(a, 0, 0, ggml_nbytes(a));
+        }
+
+        // The first row is empty. Only the last key of the second row is visible.
+        std::vector<float> data(ggml_nelements(t), -INFINITY);
+        data.back() = 0.0f;
+        if (t->type == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> data_f16(data.size());
+            ggml_fp32_to_fp16_row(data.data(), data_f16.data(), data.size());
+            ggml_backend_tensor_set(t, data_f16.data(), 0, ggml_nbytes(t));
+        } else {
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+
+        if (sinks) {
+            const float sk[] = {-INFINITY, 0.0f};
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "sinks"), sk, 0, sizeof(sk));
+        }
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        for (size_t i = 0; i < n; ++i) {
+            // The second head splits its probability between the visible key and the sink.
+            const float expected = i + 1 == 2*(size_t) ne[0] ? 1.0f : i + 1 == n ? 0.5f : 0.0f;
+            if (a[i] != expected || b[i] != expected) {
+                return INFINITY;
+            }
+        }
+        return 0.0;
     }
 };
 
@@ -15723,6 +15776,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    test_cases.emplace_back(new test_soft_max_empty(4, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_soft_max_empty(8, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_soft_max_empty(32, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_soft_max_empty(37, GGML_TYPE_F16, false, true));
+    test_cases.emplace_back(new test_soft_max_empty(131073, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_soft_max_empty(131073));
+    test_cases.emplace_back(new test_soft_max_empty(2097153));
+
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4, 37, 2, 3}, true, true, GGML_TYPE_F16, {2, 3}, 0.1f, 8.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {4, 300000, 1, 1}, false, false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
     for (bool mask : {false, true}) {
