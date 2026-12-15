@@ -786,6 +786,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_METIS_CONTINUATION_LOGIT_LIMIT, 4.0f);
         ms.add_kv(LLM_KV_SSM_NORM_EPS,                   1e-5f);
         ms.add_kv(LLM_KV_MOE_LATENT_SIZE,                n_embd/2);
+
+        ggml_tensor t = {};
+        t.type = GGML_TYPE_F16;
+        ggml_set_name(&t, "stream_embd.weight");
+        gguf_add_tensor(ms.gguf_ctx, &t);
     }
 
     if (arch == LLM_ARCH_LIMITE) {

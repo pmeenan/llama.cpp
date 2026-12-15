@@ -14360,6 +14360,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_bin_bcast(ggml_sub_inplace, GGML_TYPE_F32, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
     test_cases.emplace_back(new test_bin_bcast(ggml_div_inplace, GGML_TYPE_F32, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
 
+    // F32 activations with F16 weights
+    for (auto op : {ggml_add, ggml_sub, ggml_mul, ggml_div}) {
+        test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_F32, {33, 5, 2, 1}, {1, 1, 1, 1}, 1, false, false, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_F32, {17, 3, 2, 1}, {2, 1, 3, 1}, 1, true, false, GGML_TYPE_F16));
+    }
+    for (auto op : {ggml_add, ggml_mul}) {
+        test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_F32, {4, 17, 1, 1}, {1, 1, 3, 1}, 1, false, false, GGML_TYPE_F16, true));
+        test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_F32, {33, 2, 1, 1}, {2, 3, 1, 1}, 3, false, false, GGML_TYPE_F16));
+    }
+    // Force the flattened grid with a permuted right operand
+    test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F32, {1, 1, 2, 1}, {1, 1, 2097152, 1}, 1, true, false, GGML_TYPE_F16));
+
     // BF16 activations with F32 weights
     for (auto op : {ggml_add, ggml_sub, ggml_mul, ggml_div}) {
         test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_BF16, {10, 5, 4, 3}, {1, 1, 1, 1}, 1, false, false, GGML_TYPE_F32));

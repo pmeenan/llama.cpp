@@ -31,7 +31,8 @@ Exit after the first qualifying performance change is committed with both review
 - [x] Reproduce and fix [0006 on FLAN-T5](empty-softmax.md) on CPU and CUDA.
 - [x] Check [0022 for long-context drift and cost and 0030 for shared memory reuse](accumulation.md). Keep the current layout.
 - [x] Measure [0027 for row invariance and cost](verification.md). The combined change misses the speed and quality bounds.
-- [ ] Reproduce the defects behind 0012 and 0024 and check whether the two relevant parts of 0001 apply to real callers.
+- [x] Reproduce and fix [0012 on mixed F32 and F16 broadcasts](mixed-broadcast.md) on CPU, CUDA and SYCL.
+- [ ] Reproduce the defect behind 0024 and check whether the two relevant parts of 0001 apply to real callers.
 - [ ] Check 0003, 0008, 0018, 0019 and 0031 against upstream and measured attention work.
 - [ ] Check dispatch-dependent changes 0013, 0015, 0026 and 0028. Compare 0014 and 0016 with upstream column ordering. Evaluate 0009, 0021 and 0029 with their callers, keeping the original fallback. Address 0029 separately with fusion tests.
 
