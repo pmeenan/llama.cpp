@@ -15,6 +15,22 @@ Decision / Context / Consequences / Reopen if
 
 ---
 
+## D-017: Drop safetensors, new encodings, and new architectures; three-phase optimization scope  (2026-12-14, status: accepted; supersedes D-002 and D-011)
+
+**Decision.** Reverse D-011 and narrow D-002 to three phases focused strictly on optimizing what llama.cpp already supports:
+
+1. **Phase 1:** Faster CUDA kernels, scheduling, attention and dispatch for the GGUF formats, encodings and model architectures llama.cpp already supports.
+2. **Phase 2:** Cache and prediction features (formerly phase 4: adaptive drafter width, history-based predictions, shared-prefix reuse, drafter/history arbitration, speculate-or-not policy, distribution-exact sampled speculation, tool-call/grammar fast paths).
+3. **Phase 3:** Other backends (formerly phase 5: Metal, WebGPU, and other relevant backends with test hardware).
+
+Native safetensors loading, new weight encodings (EXL3, affine AWQ/GPTQ/MLX, block-scaled FP8, ModelOpt MXFP8, PrismML PQ2_0), and new model architectures are out of scope.
+
+**Context.** Decided by the owner on 2026-12-14 after reviewing the M0 scaffold: adding a native safetensors loader and new encodings/architectures adds a large fork-only loader surface that distracts from straight optimization of llama.cpp's existing GGUF models, and the port inventory already showed no text LLM missing from llama.cpp by name.
+
+**Consequences.** The fork stays GGUF-only and much closer to upstream, making merges cheaper and more work upstreamable. Open questions 10 (safetensors loader design), 11 (safetensors architectures in phase 3), and 15 (encoders/speech in phase 3) are closed as moot. The quality gate simplifies because upstream `master` can run every GGUF model the fork optimizes; no independent reference is needed. The remaining CUTLASS question (open question 12) narrows to the types ggml already has (NVFP4, MXFP4, F8_E4M3).
+
+**Reopen if.** The owner later wants EXL3 or safetensors-only models in this fork as a separate effort.
+
 ## D-016: M0 triage of the proposed conventions and phase 4 rows  (2026-12-14, status: accepted)
 
 **Decision.** From the agent-proposed rows in [features.md](features.md), the owner accepted and rejected the following.
@@ -71,7 +87,7 @@ The owner also clarified that "segmented KV cache" in D-002 means shared-prefix 
 
 **Reopen if.** The measured loss without CUTLASS is large on a format that matters, or upstream llama.cpp adopts CUTLASS itself.
 
-## D-011: Phase 2 encodings are loaded natively from safetensors  (2026-12-14, status: accepted)
+## D-011: Phase 2 encodings are loaded natively from safetensors  (2026-12-14, status: superseded by D-017)
 
 **Decision.** The encodings of phase 2 (EXL3, affine AWQ / GPTQ / MLX, block FP8, the ModelOpt formats) reach the fork by native safetensors loading: llama.cpp reads the original files, with no conversion step into GGUF.
 
@@ -161,7 +177,7 @@ The owner also clarified that "segmented KV cache" in D-002 means shared-prefix 
 
 **Reopen if.** The bar blocks work that is clearly right (for example a correctness fix that costs speed), or the measured noise on a host is larger than the effects being gated.
 
-## D-002: Five phases, in this order  (2026-12-14, status: accepted; the phase 2 container is answered by D-011, and "segmented KV cache" is clarified in D-016)
+## D-002: Five phases, in this order  (2026-12-14, status: superseded by D-017)
 
 **Decision.** The work is done in phases:
 

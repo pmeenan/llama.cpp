@@ -8,9 +8,9 @@ The scope ledger. Three tiers:
 
 Status legend: `confirmed`, `proposed`, `rejected (D-NNN)`
 
-The owner triaged this ledger on 2026-12-14 (D-008 to D-016). Two rows are still `proposed`: the owner deferred them to the port inventory, which is now done (open question 15). The item-by-item state of what is being ported is in [port-ledger.md](port-ledger.md).
+The owner triaged this ledger on 2026-12-14 (D-008 to D-017). All `proposed` rows are now resolved: D-017 narrowed the project to three phases focused strictly on optimizing the GGUF formats and model architectures llama.cpp already supports (dropping native safetensors loading, new weight encodings, and new model architectures). The item-by-item state of what is being ported is in [port-ledger.md](port-ledger.md).
 
-**How to read the confirmed rows.** The owner confirmed each phase as a whole ("all of" llmp's improvements of that kind, D-002). The rows below break a phase into the items a read-only survey of llmp found on 2026-12-14 (llmp at `3e68c222`). An item being `confirmed` means it is in scope; it does not mean it still wins. Upstream moves fast in the same areas, so every item gets a check before it is ported: already upstream, superseded, or still a gain on the fork's own baseline. Gains quoted in the notes are llmp's recorded numbers on llmp's engine (GB10 unless stated), not measurements of this fork.
+**How to read the confirmed rows.** The owner confirmed each phase as a whole (D-017). The rows below break a phase into the items a read-only survey of llmp found on 2026-12-14 (llmp at `3e68c222`). An item being `confirmed` means it is in scope; it does not mean it still wins. Upstream moves fast in the same areas, so every item gets a check before it is ported: already upstream, superseded, or still a gain on the fork's own baseline. Gains quoted in the notes are llmp's recorded numbers on llmp's engine (GB10 unless stated), not measurements of this fork.
 
 Paths in the notes are relative to `~/src/llmp` unless they name a llama.cpp file.
 
@@ -32,30 +32,7 @@ Paths in the notes are relative to `~/src/llmp` unless they name a llama.cpp fil
 | Kernels that batch concurrent requests | confirmed | Joined one-row products across requests (llmp recorded +31% at 2 and +70% at 4 concurrent requests on a Qwen GGUF), multi-request attention. Depends on how `llama-server` batches slots |
 | Sampling and host-side speedups | confirmed | In scope as "all of the performance optimizations"; the owner did not assign a phase. Device-side greedy choice, faster argmax, split sampler. llama.cpp already has backend sampling; check overlap first |
 
-## Phase 2 - encodings llama.cpp does not support
-
-Scope is "every quant that llmp supports". The list is closed by the inventory in [port-ledger.md](port-ledger.md): every ggml tensor type already has an llmp counterpart, and the five encodings below are the ones ggml has no type for (plus native safetensors loading and NVFP4-from-safetensors). They are loaded natively from safetensors, with no conversion into GGUF (D-011); the loader's design is open question 10.
-
-| Feature | Status | Notes |
-| --- | --- | --- |
-| Native safetensors loading | confirmed | D-011. Reads the weights and the Hugging Face config and tokenizer files beside them. llmp's readers (`src/import/readers/{safetensors,exl3,hf_quant,mlx}.cc`) are the source, but they feed an importer, not a run-time loader |
-| EXL3 (ExLlamaV3 trellis, 1-8 bits per weight) | confirmed | The owner's named example. llmp runs it on ExLlamaV3 v1.7.0's own kernels (MIT) with 35 carried patches (`third_party/patches/exllamav3/`, `src/kernels/exl3/`) |
-| Affine 4/8-bit (AWQ, GPTQ including act-order, compressed-tensors, MLX) | confirmed | `src/kernels/decode/decode_affine.cu` |
-| Block-scaled FP8 (E4M3 with a scale per 2-D block) | confirmed | llmp's `src/kernels/decode/fp8_gemm.cu` is adapted from vLLM (Apache-2.0) and uses CUTLASS; under D-012 it is rewritten or skipped, which may also remove the license problem noted in D-006 |
-| MXFP8 weights (ModelOpt) | confirmed | llmp uses a CUTLASS GEMM on GB10; D-012 applies |
-| NVFP4 from ModelOpt / compressed-tensors safetensors | confirmed | ggml already has an NVFP4 type and kernels; what is missing is the source format. llmp's CUTLASS GEMMs are excluded by D-012 |
-| PrismML 2-bit (PQ2_0) | confirmed | Arrives as GGUF from PrismML's llama.cpp fork. Not the same as ggml's `Q2_0`: 128-element blocks against 64, and legacy files reuse `Q2_0`'s type number |
-
-## Phase 3 - architectures llama.cpp does not support
-
-| Feature | Status | Notes |
-| --- | --- | --- |
-| LLM architectures llmp serves and llama.cpp lacks, in GGUF | confirmed | The inventory ([port-ledger.md](port-ledger.md), section 3) found none by name: every text LLM llmp serves has a same-named llama.cpp architecture. Names only, nothing loaded. Phase 3 starts as a verification pass. A few drafter file formats need checking |
-| Vision and audio encoders llmp serves and llama.cpp's `mtmd` lacks | proposed | Owner, 2026-12-14: decide after the port inventory. Inventory result: all 16 encoders llmp has approved use projector types llama.cpp already has by name. Open question 15 |
-| Speech models (TTS, Whisper) | proposed | Owner, 2026-12-14: decide after the port inventory. Inventory result: Qwen3-TTS and Kokoro exist in llama.cpp by name; Breeze-TTS-2 does not; Whisper as ASR is not determined. Open question 15 |
-| Image and video diffusion | rejected (D-013) | A non-goal: there is no diffusion pipeline in llama.cpp |
-
-## Phase 4 - cache and prediction features
+## Phase 2 - cache and prediction features
 
 llama.cpp already has speculative decoding (`draft-simple`, `draft-eagle3`, `draft-mtp`, `draft-dflash`, `draft-dflash2`, `draft-dspark`, `draft-lilicorr`, `ngram-simple`, `ngram-map-*`, `ngram-mod`, `ngram-cache`), context checkpoints, a RAM prompt cache, `--cache-reuse` and slot save/restore. Every row here is measured against those before it is ported; `confirmed` means in scope to evaluate, and a feature is kept only where it wins (D-003).
 
@@ -71,13 +48,24 @@ llama.cpp already has speculative decoding (`draft-simple`, `draft-eagle3`, `dra
 | Request scheduling (shortest remaining prompt first, starvation bound) | rejected (D-016) | `llama-server`'s slot scheduling stays as upstream has it |
 | Confidence-budgeted verify; prefill chunks mixed into decode steps | rejected (D-016) | llmp built both and measured them slower. Listed so nobody ports them by mistake |
 
-## Phase 5 - other backends
+## Phase 3 - other backends
 
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Port the optimizations to Metal | confirmed | Test hardware: `m1`, `mac` |
 | Port the optimizations to WebGPU | confirmed | llama.cpp has a `ggml-webgpu` backend |
-| Other relevant backends with test hardware | confirmed | Bounded by the hardware list in [workflow.md](workflow.md). Which backends that means is decided before phase 5: Vulkan would cover the Arc Pro B50 and the Pixel; SYCL covers the B50 |
+| Other relevant backends with test hardware | confirmed | Bounded by the hardware list in [workflow.md](workflow.md). Which backends that means is decided before phase 3: Vulkan would cover the Arc Pro B50 and the Pixel; SYCL covers the B50 |
+
+## Rejected scope (non-goals)
+
+Kept here so future agents do not re-propose or port these by mistake.
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| Native safetensors loading | rejected (D-017) | Reverses D-011. The fork stays GGUF-only |
+| New weight encodings (EXL3, affine AWQ/GPTQ/MLX, block-scaled FP8, ModelOpt MXFP8, PrismML PQ2_0) | rejected (D-017) | Fork sticks strictly to GGUF encodings llama.cpp already supports |
+| New model architectures (LLMs, vision/audio encoders, speech/TTS/Whisper) | rejected (D-017) | Fork sticks strictly to architectures llama.cpp already supports |
+| Image and video diffusion | rejected (D-013) | A non-goal: there is no diffusion pipeline in llama.cpp |
 
 ## Cross-cutting
 
@@ -102,21 +90,21 @@ Numbers are never reused, so references elsewhere stay valid. Riskiest first wit
 ### Open
 
 1. **How much of llmp's advantage is engine, not kernel, and how does that part land in llama.cpp?** llmp's graphs per shape, launch chaining, step driver and planner-chosen fusions have no file to copy, and llama.cpp's engine is not rewritten to match (D-013). llama.cpp has its own graph compute, CUDA graph support and fusion table. If most of the gap is dispatch, phase 1 is mostly design work inside llama.cpp's scheduler, not kernel ports. *Answered by:* the M0 baseline and attribution spike in [plan.md](plan.md).
-2. **Where does ported kernel code live, and how is it selected?** llmp's own CUDA is about 95K lines over ggml types plus 45K in its own decoder family, against about 58K for all of `ggml-cuda`. Putting it inside the existing `mmq` / `mmvq` / `fattn` files keeps it upstreamable but exposes it to every upstream change; a separate directory called from ggml-cuda's dispatch merges cleanly. The leading option is a hybrid: small surgical patches (P1b) go in the existing `ggml-cuda` files, while large standalone kernel families (`q4k_q80_int8_mma.cu`, `vecq.cu`, `fa2_*`, `exl3/`) live in a dedicated directory (e.g., `ggml/src/ggml-cuda/fast/`) wired through small dispatch hooks. Selection is by capability either way (D-015). *Answered by:* the architecture draft, after the first two or three patches have been forward-ported and the conflict cost is known.
+2. **Where does ported kernel code live, and how is it selected?** llmp's own CUDA is about 95K lines over ggml types plus 45K in its own decoder family, against about 58K for all of `ggml-cuda`. Putting it inside the existing `mmq` / `mmvq` / `fattn` files keeps it upstreamable but exposes it to every upstream change; a separate directory called from ggml-cuda's dispatch merges cleanly. The leading option is a hybrid: small surgical patches (P1b) go in the existing `ggml-cuda` files, while large standalone kernel families (`q4k_q80_int8_mma.cu`, `vecq.cu`, `fa2_*`) live in a dedicated directory (e.g., `ggml/src/ggml-cuda/fast/`) wired through small dispatch hooks. Selection is by capability either way (D-015). *Answered by:* the architecture draft, after the first two or three patches have been forward-ported and the conflict cost is known.
 5. **What are the parity tolerance and the benchmark matrix?** D-003 says "within a stated tolerance of llmp"; the number is not stated yet. llmp's own standard is a predeclared 1% equivalence bound on repeated ABBA runs. The matrix must cover both short and long prefill and decode context lengths so attention and L2-tiling changes are exercised. *Answered by:* the M0 baseline run, which shows the noise floor per host.
-10. **What is the design of the native safetensors loader?** (Raised by D-011.) What reads the hyperparameters, tokenizer, chat template and tensor-name mappings that llama.cpp takes from GGUF metadata (and whether to scope C++ tokenizer/mapping support to the HF `model_type`s that actually publish phase 2 weights, rather than replicating all of `convert_hf_to_gguf.py`); how the new encodings are represented as ggml tensor types in memory; where the relayouts llmp does at import happen (including streaming per-tensor repacking to avoid RAM spikes without zero-copy `mmap`), and whether their result is cached; how much of llmp's readers carries over. *Answered by:* a design note before phase 2. Does not block phase 1.
-11. **Does phase 3 now include architectures that exist only as safetensors?** D-002 limits phase 3 to containers llama.cpp supports, which the owner assumed to mean GGUF. D-011 makes safetensors a container the fork loads. Inventory result: the text and embedding families llmp runs only from safetensors (GLM-5.3, Clef-Omni, EmbeddingGemma-2) all have a llama.cpp GGUF architecture by name, so the question may be moot. *Answered by:* the owner.
-12. **Without CUTLASS, which GEMMs are rewritten and which are skipped?** (Raised by D-012.) NVFP4 dense and grouped MoE, MXFP8, block FP8. The fork head already has kernels for the NVFP4, MXFP4 and FP8 types; the baseline shows the gap to llmp on those cells and so what a rewrite is worth. *Answered by:* the M0 baseline, then a decision per kernel.
+12. **Without CUTLASS, which GEMMs are rewritten and which are skipped?** (Raised by D-012; narrowed by D-017 to types ggml already has: NVFP4 dense and grouped MoE, MXFP4, F8_E4M3.) The fork head already has kernels for these types; the baseline shows the gap to llmp on those cells and so what a rewrite is worth. *Answered by:* the M0 baseline, then a decision per kernel.
 13. **How are non-MIT notices carried?** The FlashAttention-2 port is BSD-3-Clause (D-006). The agent's suggestion: the notice text under `licenses/`, as upstream does for its own third-party code, and the origin's copyright line on each derived file. *Answered by:* the owner, before the first slice that ports such a file.
-14. **What exactly is the quality gate?** (Raised by D-014.) Two-tier design: fast per-slice (`test-backend-ops` plus logit/NLL comparison on a small fixed prompt set, including a long-context prompt when attention changes) and full phase-close (`llama-perplexity`). Still to decide: the exact prompt set, bounds, and the independent reference for models upstream cannot run. *Answered by:* the M0 toolchain task.
-15. **Which model families beyond LLMs does phase 3 include?** Encoders and speech are still `proposed`. Inventory result: no encoder gap by name; the speech gap is Breeze-TTS-2 and possibly Whisper. *Answered by:* the owner.
-16. **Two carried patches need an owner call** ([port-ledger.md](port-ledger.md)). Patch 0022 fixes F16 accumulation error in flash attention at long context and costs a few percent of speed in llmp: D-014 says quality must hold, D-003 says no cell may get slower. Patch 0027 makes batched and single-row MMVQ results match; it is not a speed patch and only matters if phase 4 wants bit-exact speculative verify. *Answered by:* the owner; 0022 is better decided after the quality gate can measure the error on the fork.
+14. **What exactly is the quality gate?** (Raised by D-014.) Two-tier design against upstream `master` on the same GGUF file: fast per-slice (`test-backend-ops` plus logit/NLL comparison on a small fixed prompt set, including a long-context prompt when attention changes) and full phase-close (`llama-perplexity`). Still to decide: the exact prompt set and bounds. *Answered by:* the M0 toolchain task.
+16. **Two carried patches need an owner call** ([port-ledger.md](port-ledger.md)). Patch 0022 fixes F16 accumulation error in flash attention at long context and costs a few percent of speed in llmp: D-014 says quality must hold, D-003 says a correctness/quality fix that costs speed needs owner sign-off. Patch 0027 makes batched and single-row MMVQ results match; it is not a speed patch and only matters if phase 2 wants bit-exact speculative verify. *Answered by:* the owner; 0022 is better decided after the quality gate can measure the error on the fork.
 
 ### Answered
 
-3. **How do the phase 2 encodings reach llama.cpp?** Native safetensors loading (D-011).
+3. **How do the new encodings reach llama.cpp?** Moot: new encodings and native safetensors loading were dropped (D-017, superseding D-011).
 4. **How does `fast` stay in sync with upstream?** Merge, never rebase; an agent runs the merge when the owner asks (D-008).
 6. **Is CUTLASS acceptable as a build dependency?** No (D-012). The notices half of the question continues as 13.
 7. **What does "segmented KV cache" refer to?** Shared-prefix reuse: prefix keys plus turn-boundary checkpoints (D-016).
 8. **How does this project share the Sparks with llmp work?** The same `spark-job` queue and admission classes (D-009).
 9. **Which llmp revision is the reference?** llmp's head; each slice records the commit (D-010).
+10. **What is the design of the native safetensors loader?** Closed as moot: native safetensors loading was dropped (D-017).
+11. **Does the architecture phase include architectures that exist only as safetensors?** Closed as moot: new architectures and safetensors loading were dropped (D-017).
+15. **Which model families beyond LLMs does the architecture phase include?** Closed as moot: new architectures were dropped (D-017).

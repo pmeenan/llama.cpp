@@ -44,7 +44,7 @@ Columns: **Lands** is the textual result on the fork head, in series order. **Gu
 | 0024 fattn vec Q4_0 signed dot | Q4_0 key dot product in the vector flash attention | quality | clean | no | llmp: a small numerical fix, no speed cost expected, ready to send | Port; upstream candidate | | | |
 | 0025 fattn vec skip hidden | Vector flash attention skips fully masked cells | perf | clean | no | Matches the existing branch `origin/pr/cuda-fattn-vec-skip-masked` | Port first (P1a) | | | |
 | 0026 fattn whole tiles | Whole tiles for causal prompt chunks in stream-K attention, for one-stage kernels | perf | clean | yes | Scoped in llmp to its measured win on GB10. llmp's own note: measure the other one-stage kernels and add a causal-mask hint before proposing | Port with the guard replaced by a capability gate (D-015) | | | |
-| 0027 MMVQ GB10 invariance | A uniform reduction order so batched and single-row MMVQ results match | row invariance | conflict, 1 hunk in `mmvq.cu` | yes | Not a speed patch. It serves llmp's bit-exact speculative verify. Upstream treats the underlying behaviour as by design | Hold; relevant only if phase 4 wants row-invariant verify | | | |
+| 0027 MMVQ GB10 invariance | A uniform reduction order so batched and single-row MMVQ results match | row invariance | conflict, 1 hunk in `mmvq.cu` | yes | Not a speed patch. It serves llmp's bit-exact speculative verify. Upstream treats the underlying behaviour as by design | Hold; relevant only if phase 2 wants row-invariant verify | | | |
 | 0028 MXFP4 F8 occupancy two | Two blocks per SM for MXFP4 with F8 activations at J <= 64 | perf | clean | yes | Builds on 0015 | Port with 0015 | | | |
 | 0029 MMQ add / GLU / Q8 | Fused MMQ epilogues: residual add, GLU, Q8 writeback | perf | conflict, 14 hunks in `mmq.cuh` | yes | The largest carried perf patch (+312 lines; llmp recorded +4.1% and +6.4% prefill). Collides with #32921 and #33024. Needs a llama.cpp caller, which means fusion patterns. Upstream added a related Q8_1 writeback from RMS_NORM in #34122 | Its own slice: rebase, add fusion patterns, measure | | | |
 | 0030 fattn process-tile sync | Missing `__syncthreads()` before the next stream-K tile | correctness | clean | no | A race; llmp: ready to propose | Port; upstream candidate | | | |
@@ -70,35 +70,23 @@ llmp's `src/format/encoding.h` against the tensor types in `ggml/include/ggml.h`
 
 Every ggml tensor type has an llmp encoding. In both: F32, F16, BF16, F64, I8, I16, I32, I64, F8_E4M3, Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, MXFP4, NVFP4. Faster kernels for these are phase 1.
 
-**The closed list for phase 2** - encodings llmp executes that ggml has no type for:
+**Encodings llmp executes that ggml has no type for - all not ported (D-017):**
 
-| llmp encoding | What it is | Arrives as | llmp source | Notes | Fork commit | Measured |
+| llmp encoding | What it is | Arrives as | llmp source | Status / notes | Fork commit | Measured |
 | --- | --- | --- | --- | --- | --- | --- |
-| `kExl3Trellis` | ExLlamaV3 trellis: 1-8 bits per weight, a codebook, Hadamard sign vectors | safetensors | `src/kernels/exl3/`, ExLlamaV3 v1.7.0 (MIT) with 35 patches in `third_party/patches/exllamav3/` | The owner's named example. Multi-part tensors (codes, sign vectors, codebook marker) | | |
-| `kAffine` | Unsigned codes with a per-group scale and a bias (MLX) or zero point (AWQ, GPTQ) | safetensors | `src/kernels/decode/decode_affine.cu` | Covers AWQ, GPTQ including act-order, compressed-tensors pack-quantized, MLX 4/8-bit | | |
-| `kFp8Scaled` | E4M3 values with an F32 scale per 2-D block | safetensors | `src/kernels/decode/fp8_gemm.cu` | llmp's kernel is vLLM-derived (Apache-2.0) and uses CUTLASS: rewrite or skip (D-012, D-006) | | |
-| `kMxfp8` | E4M3 codes with an E8M0 scale per 32 | safetensors (ModelOpt) | `src/kernels/device/mxfp8_cutlass.cu` | llmp's GEMM uses CUTLASS (D-012). As an activation format it is patch 0015 | | |
-| `kPq2_0` | PrismML's 128-element 2-bit blocks (34 bytes) | GGUF from PrismML's llama.cpp fork | `src/import/readers/gguf.cc` | Not ggml's `Q2_0` (64-element, 18-byte blocks). Legacy files use the same GGUF type number as `Q2_0`, and llmp tells them apart by tensor byte size. Upstream does not accept loader branches for another fork's GGUFs | | |
+| `kExl3Trellis` | ExLlamaV3 trellis: 1-8 bits per weight, a codebook, Hadamard sign vectors | safetensors | `src/kernels/exl3/`, ExLlamaV3 v1.7.0 (MIT) with 35 patches in `third_party/patches/exllamav3/` | Not ported (D-017) | | |
+| `kAffine` | Unsigned codes with a per-group scale and a bias (MLX) or zero point (AWQ, GPTQ) | safetensors | `src/kernels/decode/decode_affine.cu` | Not ported (D-017) | | |
+| `kFp8Scaled` | E4M3 values with an F32 scale per 2-D block | safetensors | `src/kernels/decode/fp8_gemm.cu` | Not ported (D-017, D-012) | | |
+| `kMxfp8` | E4M3 codes with an E8M0 scale per 32 | safetensors (ModelOpt) | `src/kernels/device/mxfp8_cutlass.cu` | Not ported as weight format (D-017, D-012). As an activation format it is patch 0015 | | |
+| `kPq2_0` | PrismML's 128-element 2-bit blocks (34 bytes) | GGUF from PrismML's llama.cpp fork | `src/import/readers/gguf.cc` | Not ported (D-017) | | |
 
-Supporting element types llmp has and ggml lacks, needed only as parts of the encodings above: F8E5M2, E8M0 (block scales), U8, U16, U32, U64, Bool.
+Supporting element types llmp has and ggml lacks (`F8E5M2`, `E8M0`, `U8`, `U16`, `U32`, `U64`, `Bool`), `kQ16_0` (llmp internal recurrent state), and safetensors source formats for existing ggml types (ModelOpt NVFP4, gpt-oss MXFP4, plain BF16/F16/F32/F8_E4M3 safetensors) are also not ported (D-017).
 
-Not a phase 2 item: `kQ16_0`, llmp's own 16-bit block format for recurrent state, used inside llmp and never stored in a model file.
-
-**Same encoding, new source format.** ggml already has the type; what phase 2 adds is loading it from safetensors (D-011), which may mean repacking into ggml's block layout at load:
-
-| Encoding | Source formats | Notes |
-| --- | --- | --- |
-| NVFP4 | ModelOpt W4A4 and W4A16, compressed-tensors `nvfp4-pack-quantized` | llmp stores codes and scales as separate parts; ggml's `NVFP4` block packs them together |
-| MXFP4 | gpt-oss safetensors | |
-| BF16, F16, F32, F8_E4M3 | Plain safetensors checkpoints | The simplest test of the loader |
-
-## 3. Architectures
+## 3. Architectures (not ported, D-017)
 
 llmp's mappings (`src/spec/mapping.cc`, 72 mappings, plus the image and video pipelines in `src/spec/image_family.cc`) against the 189 architecture names in `src/llama-arch.cpp` and the 100 projector types in `tools/mtmd/mtmd-impl.h` at the fork head.
 
-**This is a comparison of names only.** A matching name says llama.cpp has an implementation under that name. It does not say that the files llmp runs load in llama.cpp, or that the output is right. Nothing was loaded or run. The llmp side comes from a read-only agent survey and was not re-checked line by line.
-
-**Result.** No text LLM that llmp serves lacks a same-named architecture in llama.cpp. Phase 3 therefore starts as a verification pass, not a porting backlog. What llmp has that llama.cpp may lack is not the architectures but faster kernels for their special blocks, and that is phase 1 work (section 4).
+**Status: archived inventory.** D-017 dropped new model architectures; the fork sticks strictly to the architectures llama.cpp already supports and optimizes them in phase 1 (section 4). The inventory is retained below as a record of what was checked. No text LLM that llmp serves lacks a same-named architecture in llama.cpp.
 
 ### Text LLMs
 
@@ -130,8 +118,8 @@ llama.cpp has a speculative type for each drafter kind llmp runs (`draft-mtp`, `
 | Clef, Clef-Flash, clef-2, Clef-Omni decision heads | `clef`, `clef2`, `clef-omni`, `vllm-decision2` exist | Name match |
 | Qwen3-TTS (model, predictor, speaker, codec) | `qwen3tts` and its `mtmd` types exist | Name match |
 | Kokoro-82M | `kokoro` exists | Name match |
-| Breeze-TTS-2 | no match found | The one clear gap. Speech is still `proposed` scope (open question 15) |
-| Whisper-large-v3-turbo (encoder, decoder) | Whisper appears in `mtmd` and the conversion code, but there is no `whisper` architecture | Not determined whether llama.cpp runs it as ASR. Speech is still `proposed` scope |
+| Breeze-TTS-2 | no match found | Not ported (D-017) |
+| Whisper-large-v3-turbo (encoder, decoder) | Whisper appears in `mtmd` and the conversion code, but there is no `whisper` architecture | Not ported (D-017) |
 | Image and video diffusion (Qwen-Image, Ming, FLUX.2, Ideogram, LTX, MiniMax-H3) | none | Not ported (D-013) |
 
 ### Vision and audio encoders

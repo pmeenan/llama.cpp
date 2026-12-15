@@ -41,10 +41,9 @@ Say which checks ran on which host. A skipped test has not run.
 
 Speed never lands alone. Any slice that changes numerics is measured for quality, with perplexity or an equivalent measurement, and quality must hold.
 
-- For a format llama.cpp already runs, the reference is upstream `master` on the same file, run in two tiers:
+- Because the fork stays strictly on GGUF formats and architectures llama.cpp already runs (D-017), the reference is always upstream `master` on the same file, run in two tiers:
   - **Per-slice (fast):** `test-backend-ops` for touched ops plus a logit or NLL comparison on a small fixed prompt set (including a long-context prompt whenever attention kernels change, since short-context perplexity misses long-context accumulation drift).
   - **Phase-close (full):** `llama-perplexity` on the benchmark corpus.
-- For a new encoding or architecture that upstream cannot run, the reference is an independent one.
 - The exact metric, data and bounds are M0 outputs ([features.md](features.md), open question 14). Until they exist, no numerics-changing slice lands.
 
 ## Performance gate (D-003)
@@ -66,10 +65,10 @@ The owner's list at kickoff. Details of the NVIDIA hosts are in llmp's `docs/env
 | workstation (local) | RTX 3080 Ti (12 GB) | Shared with other measurement work: wrap anything heavy in `hostlock shared --label "fast-llama.cpp: <what>" -- <command>` and never work around the wait |
 | `spark`, `spark-b` (ssh) | GB10 DGX Spark | llmp's primary target and the main place to compare against llmp. Shared with llmp work: everything runs through `spark-job` (D-009) - `--gpu` (exclusive) for timing, `--gpu-functional` for GPU tests, `--shared` for builds. Never plain ssh for work, never a build inside an exclusive job. Procedure: llmp's `docs/workflow-reference.md`, "Long runs on the Sparks" |
 | `wsl` (ssh) | RTX 4080 SUPER | Second discrete NVIDIA generation |
-| `plex` (ssh) | Intel Arc Pro B50 | Phase 5 |
-| `m1` (ssh) | M1 Pro Mac | Phase 5 (Metal) |
-| `mac` (ssh) | M5 Max Mac | Phase 5 (Metal) |
-| Pixel 11 Pro (adb) | phone | Phase 5 |
+| `plex` (ssh) | Intel Arc Pro B50 | Phase 3 |
+| `m1` (ssh) | M1 Pro Mac | Phase 3 (Metal) |
+| `mac` (ssh) | M5 Max Mac | Phase 3 (Metal) |
+| Pixel 11 Pro (adb) | phone | Phase 3 |
 
 ## Reviews beyond the loop
 

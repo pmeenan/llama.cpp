@@ -6,7 +6,7 @@ Everything upstream's [README](../../README.md) says about building and using ll
 
 ## What it is
 
-- **A port, in five phases.** Faster CUDA kernels, scheduling and attention for the formats llama.cpp already runs; then weight encodings llama.cpp cannot load today; then model architectures; then cache and prediction features; then other backends. The confirmed scope and everything still being triaged is in [features.md](features.md).
+- **A port, in three phases.** Faster CUDA kernels, scheduling and attention for the GGUF formats and architectures llama.cpp already runs; then cache and prediction features; then other backends. The confirmed scope and open questions are in [features.md](features.md).
 - **Measured, not assumed.** Every step is benchmarked against llmp and against upstream, with prefill and decode judged separately. A change that makes any measured case slower does not land.
 - **NVIDIA CUDA first.** Other backends follow where a feature supports them, and in the last phase.
 - **MIT licensed**, like llama.cpp. Ported third-party code keeps its original notices.
