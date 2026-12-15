@@ -19,14 +19,14 @@ Check a box only when the item is done and verified; partially done items stay u
 
 Every slice follows [the workflow](workflow.md). Evaluate every applicable llmp optimization with a representative model that exercises it, including specialized architectures outside the small matrix. A measured quality improvement at unchanged speed also qualifies (D-019). Ask before accepting a slowdown for quality or correctness. A candidate is resolved by a reviewed, gated commit or by recorded evidence for skipping it. Record both outcomes in the [ledger](port-ledger.md). A parked candidate with an unresolved parity gap still blocks phase close.
 
-### P1a - Prove the loop  `in progress`
+### P1a - Prove the loop  `done`
 
-- [ ] Measure patch 0025 on Gemma 4 E2B IT Q4_K_M with `--kv q8_0 --swa-full --depth 8192 --gen 129`. The target is tg8192 on GB10, with the [1% gain and 2% regression gates](measurements.md#verdict). Include the same case on RTX 3080 Ti, a dense Qwen3-1.7B Q8_0 control on both GPUs, the small matrix and a fully visible op control.
-- [ ] Confirm vector dispatch and the hidden-work reduction. Check attention and single-row perplexity, test the operator and compare all three engines. If 0025 fails, record why and exercise the entire loop with the next candidate.
+- [x] Measure patch 0025 on Gemma 4 E2B IT Q4_K_M with `--kv q8_0 --swa-full --depth 8192 --gen 129`. The target is tg8192 on GB10, with the [1% gain and 2% regression gates](measurements.md#verdict). Include the same case on RTX 3080 Ti, a dense Qwen3-1.7B Q8_0 control on both GPUs, the small matrix and a fully visible op control.
+- [x] Confirm vector dispatch and the hidden-work reduction. Check attention and single-row perplexity, test the operator and compare all three engines. [Results and the llmp comparison limit](vector-attention.md).
 
 Exit after the first qualifying performance change is committed with both reviews and numbers against unmodified llama.cpp on GB10 and RTX 3080 Ti.
 
-### P1b - Carried changes  `pending`
+### P1b - Carried changes  `in progress`
 
 - [ ] Reproduce the defects behind 0006, 0012, 0024 and 0030 and check whether the two relevant parts of 0001 apply to real callers.
 - [ ] Check 0003, 0008, 0018, 0019 and 0031 against upstream and measured attention work. Test 0022 for long-context drift and cost and 0027 for row invariance and cost.

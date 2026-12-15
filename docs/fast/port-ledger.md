@@ -1,10 +1,10 @@
 # Port ledger
 
-One row per llmp item: what it is, how it stands against the fork, and what became of it (D-016). This first version is the M0 port inventory. No item has been ported, built or measured yet, so the "Fork commit" and "Measured" columns are empty throughout.
+One row per llmp item, with the baseline comparison and the outcome of the port (D-016). Blank result columns indicate pending work.
 
 **Inventory taken 2026-12-14.** Fork head `a10292098` (upstream `master`, build b13278). llmp head `3e68c222`, which pins llama.cpp b13046 (`90cbf22e`, 232 commits behind the fork head). Later rows record the llmp commit they were ported from (D-010).
 
-**How to update.** When a slice lands, fill in its row: the fork commit, the measured result with its host, and the upstream PR if there is one. Add a row when a slice ports something that is not listed. Never delete a row; mark it not ported and say why.
+**How to update.** When a slice lands, record the fork commit (subject until its hash is available), the measured result with its host and the upstream PR if there is one. Add a row when a slice ports something that is not listed. Retain skipped items with reasons. Log improvements over llmp under [Backport candidates](#backport-candidates-for-llmp), including the source, what changed, comparative evidence and what still needs checking in llmp.
 
 Paths are relative to `~/src/llmp` unless they name a llama.cpp file.
 
@@ -42,7 +42,7 @@ Columns: **Lands** is the textual result on the fork head, in series order. **Gu
 | 0022 fattn F32 P.V | F32 accumulation of P.V in the MMA flash attention | quality | clean | no | llmp RE-068: F16 accumulation error grows with context length; model NLL departs from 64K tokens on. llmp keeps the cost "within a few percent of F16". A quality fix that may cost speed: D-003's no-regression rule and D-014's quality rule pull in opposite directions here | Measure in P1, ask the owner before accepting any slowdown | | | |
 | 0023 max src 12 | `GGML_MAX_SRC` 10 -> 12 | llmp glue | clean | no | The fork has 10. Only needed if a ported fused op takes more than 10 sources | Not ported now | | | |
 | 0024 fattn vec Q4_0 signed dot | Q4_0 key dot product in the vector flash attention | quality | clean | no | llmp: a small numerical fix, no speed cost expected, ready to send | Port; upstream candidate | | | |
-| 0025 fattn vec skip hidden | Vector flash attention skips fully masked cells | perf | clean | no | Matches the existing branch `origin/pr/cuda-fattn-vec-skip-masked` | Port first (P1a) | | | |
+| 0025 fattn vec skip hidden | Vector flash attention skips fully masked cells | perf | clean | no | llmp `02315a7c5`, same idea as `origin/pr/cuda-fattn-vec-skip-masked` | Ported with mask reuse | `cuda : skip fully masked keys in vector attention` | [Gemma 4 E2B tg8192](vector-attention.md) +8.8% GB10, +11.1% RTX 3080 Ti with Q8_0 KV and full SWA storage | |
 | 0026 fattn whole tiles | Whole tiles for causal prompt chunks in stream-K attention, for one-stage kernels | perf | clean | yes | Scoped in llmp to its measured win on GB10. llmp's own note: measure the other one-stage kernels and add a causal-mask hint before proposing | Verify causal mask semantics and measure competing tile choices on eligible devices before replacing the guard (D-015) | | | |
 | 0027 MMVQ GB10 invariance | A uniform reduction order so batched and single-row MMVQ results match | row invariance | conflict, 1 hunk in `mmvq.cu` | yes | Not a speed patch. It serves llmp's bit-exact speculative verify. Upstream treats the underlying behaviour as by design | Measure invariance and speed in P1, ask the owner before accepting any slowdown | | | |
 | 0028 MXFP4 F8 occupancy two | Two blocks per SM for MXFP4 with F8 activations at J <= 64 | perf | clean | yes | Builds on 0015 | Port with 0015 | | | |
@@ -145,3 +145,11 @@ One part can be listed now: the blocks that are specific to an architecture. For
 | Kimi Delta Attention | kimi-linear, glm5_next | `kda.cu` | `gated_delta_net.cu`: the op takes a per-channel gate, which `ggml.h` labels KDA |
 | Looped stage, relative-position bias | inkling2_loop | block-mix ops, `biased_attn.cu` | `inkling2.cu`, with a fused relative-position bias |
 | Gated short convolution | lfm2, lfm2moe | `gated_short_conv` | Not determined |
+
+## Backport candidates for llmp
+
+These are changes measured in llama.cpp. A backport still needs a comparison against llmp's current implementation using its own workloads and gates.
+
+| llmp source | Fork change | Evidence and follow-up |
+| --- | --- | --- |
+| `02315a7c5`, `third_party/patches/ggml/0025-llmp-fattn-vec-skip-hidden.patch` | In `ggml/src/ggml-cuda/fattn-vec.cuh`, reuse the lane's mask from the warp vote for the retained score, then reduce the maximum across the warp. | [Direct comparison](vector-attention.md#mask-reuse) against skip alone. Fully visible Q8_0 KV at 16384 keys improved 5.3% on GB10 and 6.7% on RTX 3080 Ti. The 512-key window at that depth lost 0.2% on RTX. Test dense and sliding windows, indexed bias and multiple live queries on llmp's ggml pin. |

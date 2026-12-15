@@ -282,15 +282,23 @@ static __global__ void flash_attn_ext_vec(
              // Increment pointers after each loop:
              K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
 
-        // Calculate KQ tile and keep track of new maximum KQ values:
-        float KQ_reg[ncols]; // KQ in registers.
-
-        float KQ_max_new[ncols];
+        // Each warp uses only its own keys and values until the final reduction.
+        float mask_val[ncols] = {};
+        if (mask) {
+            bool visible = false;
 #pragma unroll
-        for (int j = 0; j < ncols; ++j) {
-            KQ_max_new[j] = KQ_max[j];
+            for (int j = 0; j < ncols; ++j) {
+                if (ncols == 1 || ic0 + j < int(ne01.z)) {
+                    mask_val[j] = __half2float(maskh[j*ne11 + tid]);
+                    visible |= mask_val[j] != -INFINITY;
+                }
+            }
+            if (!ggml_cuda_any(visible)) {
+                continue;
+            }
         }
 
+        float KQ_reg[ncols];
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
@@ -305,14 +313,6 @@ static __global__ void flash_attn_ext_vec(
                     sum = logit_softcap*tanhf(sum);
                 }
 
-                if constexpr (!bias_indexed) {
-                    if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                        sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
-                    }
-
-                    KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
-                }
-
                 if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
                     KQ_reg[j] = sum;
                 }
@@ -321,18 +321,13 @@ static __global__ void flash_attn_ext_vec(
 
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
-            if constexpr (bias_indexed) {
-                const int k = k_VKQ_0 + tid;
-                const float m = head_bias.add(__half2float(maskh[j*ne11 + tid]), ic0 + j, k);
+            if (mask) {
+                const float m = bias_indexed ? head_bias.add(mask_val[j], ic0 + j, k_VKQ_0 + tid) : mask_val[j];
                 KQ_reg[j] += slope*m;
-                KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
             }
-#pragma unroll
-            for (int offset = bias_indexed ? 1 : nthreads_KQ; offset < WARP_SIZE; offset <<= 1) {
-                KQ_max_new[j] = fmaxf(KQ_max_new[j], ggml_cuda_shfl_xor(KQ_max_new[j], offset, WARP_SIZE));
-            }
-            const float KQ_max_scale = expf(KQ_max[j] - KQ_max_new[j]);
-            KQ_max[j] = KQ_max_new[j];
+            const float KQ_max_new = warp_reduce_max(fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET));
+            const float KQ_max_scale = expf(KQ_max[j] - KQ_max_new);
+            KQ_max[j] = KQ_max_new;
 
             KQ_reg[j] = expf(KQ_reg[j] - KQ_max[j]);
             KQ_sum[j] = KQ_sum[j]*KQ_max_scale + KQ_reg[j];

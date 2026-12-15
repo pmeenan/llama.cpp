@@ -37,11 +37,11 @@ Items marked (survey) come from a read-only agent survey of llmp at `3e68c222` a
 - **Scheduling and fusion.** Investigate kernel time first where products dominate. Attribute host gaps separately before changing graph reuse or submission. Use `ggml_cuda_try_fuse` and the existing graph traversal for matching, with the same consumer, aliasing and lifetime checks as other fusions. Compare to unfused execution and run `test-fusion`. Leave the model graph, server scheduler and CUDA-free host interfaces intact unless a measured need calls for a graph change.
 - **Source placement.** Use the existing files in `ggml/src/ggml-cuda/`. Revisit a separate directory only if large, separately measured families justify it. Use [the selection rules](workflow.md#choosing-a-fast-path) for any new predicate.
 
-### First candidate
+### Vector attention
 
 Patch 0025 changes work inside `flash_attn_ext_vec` in `fattn-vec.cuh`. It needs no new device feature or crossover. A warp can omit a block of keys only if the explicit mask hides every key from every live query. A finite bias, a visible lane or a visible second query must keep the computation. Never skip a synchronization involving other warps. Preserve accumulation, sinks and the final reduction. Do not change the tile and MMA alternatives.
 
-Exercise this with Gemma 4 E2B using Q8_0 KV, full sliding-window storage and an 8192-token prompt. Check dispatch in a separate trace. Test rotated windows, holes, fully hidden and fully visible masks, multiple query columns and the original F16 cases against the CPU. Compare a dense Qwen 3 prompt and an all-visible op at the same KV type. Keep the simpler implementation if it meets both gates.
+Each lane loads the mask for the key whose dot product it will retain. After the warp vote, it reuses this value for the score and participates in the warp maximum. The [skip-only version](vector-attention.md) read the mask again for every dot product in a group and missed the fully visible control bound.
 
 ## Measurement and later phases
 

@@ -15,7 +15,7 @@ Almost all code is written by AI agents working from the project documentation, 
 
 ## Status
 
-**Phase 1, CUDA.** The [baseline and gates](measurements.md) are in place. The first candidate is a vector attention optimization. See the [port ledger](port-ledger.md) for results.
+**Phase 1, CUDA.** Vector attention [skips fully masked keys](vector-attention.md). See the [baseline and gates](measurements.md) and the [port ledger](port-ledger.md) for results and remaining work.
 
 ## Start here
 
