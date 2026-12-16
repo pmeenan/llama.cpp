@@ -125,6 +125,8 @@ The [Gemma follow-up](custom-trials.md#gemma-expert-fusion-on-the-current-base) 
 
 On the same GB10 model, [grouping whole expert tiles](custom-trials.md#grouped-expert-products-and-scale-lookup-on-gb10) gained 12.29% prefill over the fork. Folding the scale into the reduction gained 10.79% over np204. Combining both with dense products, shared packing, post-norm and attention gave 5727.33 t/s, up 63.77% over upstream. Decode was 0.31% below the fork. Both prompt formats matched upstream perplexity at 512 and 4096 tokens.
 
+A [second Gemma screen](custom-trials.md#gemma-expert-products-at-two-microbatch-sizes) compared the same 4096-token prompt at two microbatch sizes. On GB10, grouping alone gained 12.02% prefill at 4096. At 512 the same build used the ordinary path (+0.01%). Native MXFP4 alone gained 7.01% at 4096 and lost 1.04% at 512. Scale lookup by expert ID helped both sizes on GB10 and on the RTX slice. The combined GB10 trial gained 34.51% prefill and lost 0.16% decode at 4096 against the earlier Q4_0 and recurrent test build.
+
 In the [recurrent prefill repeat](custom-trials.md#revised-recurrent-kernel-on-gb10), the revised kernel alone gained 13.61% on Qwen4-35B-A3B and 22.88% on Qwen3.5-4B against upstream on GB10. Adding it to the earlier fusion stack gained 8.68% and 12.76% respectively, for combined gains of 54.99% and 23.29% vs upstream. On RTX 3080 Ti the isolated revision gained 5.18% over tb139 on Qwen3.5. The older ho161 lost 0.98% against the stack there.
 
 The [Q4_0 pairing trial](custom-trials.md#q4_0-pairing-and-output-packing) passed its prefill target but lost Q8_0 decode and wall throughput, plus Q4_0 decode with two simultaneous requests. Keep the residual and decode packing results separate.

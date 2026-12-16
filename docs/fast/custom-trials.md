@@ -76,6 +76,54 @@ Separate 4096-token traces with nine outputs showed that gq265 grouped both the 
 
 Sources at llmp `c252511d0` are `third_party/patches/ggml/0016-llmp-mmq-expert-column-groups.patch` and `0014-llmp-mmq-column-groups.patch` (ggml authors and llmpalooza contributors, MIT AND Apache-2.0), plus `src/components/moe.cc` and `src/kernels/ggml/llmp_fused.cu` for the scale lookup (MIT on port). All four files are unchanged at `35f8df7b4`.
 
+### Gemma expert products at two microbatch sizes
+
+Grouping helped the full model at microbatch 4096. The 512-token microbatch selects narrower tiles than the 128 columns required for grouping. The two grouping rows at 2048/512 therefore compare builds on the ordinary path. The native MXFP4 kernel alone lost prefill speed in all three blocks at 512. Looking up scales by expert ID in the reduction helped at both sizes, including on the RTX 3080 Ti where the native and packing kernels did not run.
+
+The screen used the same model revision and settings as [the earlier trial](#grouped-expert-products-and-scale-lookup-on-gb10), with a second setting at batch 2048 and microbatch 512. GB10 ran the full 30 layers on spark. The RTX 3080 Ti ran a 12-layer slice. U is upstream `a10292098`. B uses the text path at `3faaf76b9` (`tb274` on GB10 with the graph-copy fix, `x-r285` on RTX). The second series started from `qg306`, a test build with the earlier Q4_0 and recurrent kernels. It predates the [recurrent corrections](recurrent-prefill.md). These runs cannot qualify a change against the corrected fork.
+
+For each host, `gmeval324/batch326.sh` ran three blocks of `llama-batched-bench -m MODEL -c 4113 -t 1 -tb 1 --device CUDA0 -ngl all -fa on --fit off -b BATCH -ub UBATCH -ctk f16 -ctv f16 -npp 4096 -ntg 17 -npl 1,1 --output-format jsonl`. Each block ran all 11 builds at 4096/4096, then 2048/512, then the reverse order. We kept the second row from each process. Rates are means over six visits. The tables give geometric means of paired changes in percent. Brackets span the three block results.
+
+**GB10, full model**
+
+| Change | Builds | Prefill 4096/4096 | Decode 4096/4096 | Prefill 2048/512 | Decode 2048/512 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Group whole tiles | B -> g301 | +12.02 [+11.76, +12.53] | +0.01 [-0.05, +0.06] | +0.01 [-0.05, +0.07] | -0.15 [-0.62, +0.30] |
+| Native gate and up | B -> nf314 | +7.01 [+6.62, +7.45] | -0.11 [-0.27, +0.14] | -1.04 [-1.25, -0.85] | -0.00 [-0.11, +0.06] |
+| Pack GEGLU output and reuse indices | nf314 -> gf314 | +6.26 [+5.68, +6.68] | -0.18 [-0.29, -0.12] | +5.17 [+4.99, +5.45] | +0.01 [-0.27, +0.23] |
+| Read scales by ID | gf314 -> sf314 | +9.89 [+7.71, +11.23] | +0.13 [-0.03, +0.39] | +8.40 [+7.96, +8.73] | -0.15 [-0.26, +0.02] |
+| Group whole tiles | qg306 -> jg320 | +11.74 [+11.57, +12.05] | +0.08 [-0.17, +0.26] | +0.24 [+0.19, +0.33] | +0.05 [-0.14, +0.19] |
+| Native gate and up | jg320 -> jn320 | +1.66 [+1.41, +2.01] | -0.10 [-0.21, +0.01] | -1.17 [-1.52, -0.78] | +0.27 [+0.19, +0.35] |
+| Pack GEGLU output and reuse indices | jn320 -> jp320 | +6.36 [+6.05, +6.98] | +0.08 [-0.14, +0.24] | +5.08 [+4.80, +5.32] | -0.38 [-0.65, -0.21] |
+| Read scales by ID | jp320 -> js320 | +11.32 [+10.79, +11.81] | -0.22 [-0.30, -0.13] | +8.32 [+8.18, +8.50] | +0.09 [-0.00, +0.18] |
+| Combined | qg306 -> js320 | +34.51 [+34.16, +34.94] | -0.16 [-0.26, -0.03] | +12.76 [+12.57, +12.95] | +0.03 [-0.03, +0.12] |
+| Combined vs upstream | U -> js320 | +34.55 [+34.34, +34.82] | +17.77 [+17.59, +17.94] | +12.82 [+12.75, +12.93] | +4.13 [+3.90, +4.53] |
+
+At 4096/4096 the prefill/decode rates in t/s were U 3524.75/48.65, qg306 3525.79/57.38, js320 4742.46/57.29. At 2048/512 they were U 3579.83/55.32, qg306 3581.72/57.59, js320 4038.88/57.60.
+
+**RTX 3080 Ti, slice**
+
+| Change | Builds | Prefill 4096/4096 | Decode 4096/4096 | Prefill 2048/512 | Decode 2048/512 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Group whole tiles | B -> g301 | +0.83 [+0.32, +1.34] | -0.04 [-0.19, +0.05] | +0.07 [+0.00, +0.12] | -0.19 [-0.49, +0.26] |
+| Native gate and up | B -> nf314 | -0.63 [-1.16, +0.03] | -0.22 [-0.29, -0.11] | +0.10 [-0.29, +0.53] | -0.00 [-0.19, +0.23] |
+| Pack GEGLU output and reuse indices | nf314 -> gf314 | +0.06 [-1.77, +1.48] | +0.13 [-0.14, +0.35] | +0.05 [-0.13, +0.23] | +0.03 [-0.03, +0.15] |
+| Read scales by ID | gf314 -> sf314 | +5.53 [+5.02, +6.48] | +0.32 [-0.05, +0.58] | +4.10 [+3.88, +4.38] | +0.56 [+0.55, +0.58] |
+| Group whole tiles | qg306 -> jg320 | +1.11 [+0.94, +1.25] | -0.13 [-0.50, +0.06] | -0.04 [-0.07, +0.02] | -0.44 [-1.07, -0.12] |
+| Native gate and up | jg320 -> jn320 | +0.10 [-0.14, +0.38] | +0.52 [-0.11, +1.14] | -0.12 [-0.31, -0.02] | +0.39 [-0.02, +1.22] |
+| Pack GEGLU output and reuse indices | jn320 -> jp320 | -0.05 [-0.16, +0.06] | -0.11 [-0.23, -0.01] | -0.01 [-0.08, +0.07] | -0.01 [-0.08, +0.10] |
+| Read scales by ID | jp320 -> js320 | +4.25 [+3.00, +4.95] | +0.33 [-0.05, +0.52] | +3.97 [+3.85, +4.05] | +0.13 [-0.54, +0.58] |
+| Combined | qg306 -> js320 | +5.46 [+3.99, +6.39] | +0.61 [+0.38, +0.92] | +3.80 [+3.54, +3.96] | +0.06 [-0.74, +0.58] |
+| Combined vs upstream | U -> js320 | +5.33 [+4.02, +6.21] | +0.43 [-0.08, +0.80] | +3.89 [+3.61, +4.09] | +0.27 [-0.19, +0.51] |
+
+At 4096/4096 the prefill/decode rates in t/s were U 15781.29/258.11, qg306 15762.18/257.65, js320 16623.89/259.23. At 2048/512 they were U 13121.59/280.23, qg306 13133.19/280.81, js320 13631.68/281.00.
+
+Separate traces at 4096/4096 gave 29 tiled Q5_1 and 29 tiled MXFP4 products for g301 on GB10. The kernel names identify the tiled path but do not show tile order. In js320 the native kernel handled all 29 gate/up pairs and packed their outputs. The 29 tiled Q5_1 down products remained. With one output, packing cut the launch count from 2309 to 2222, then the scale change cut it to 2163. With nine outputs, the scale change removed 299 separate scale launches. On the RTX slice the native and packed counts stayed at zero, and the scale change removed 23 launches with one output and 119 with nine.
+
+Each GPU passed 194 focused case executions including controls and both fusion settings. Two sets of 14 grouping comparisons and two sets of 12 scale comparisons matched their references per GPU. All 11 builds scored four chunks each of raw and chat-formatted text at context/batch/microbatch 512/512/512, 4096/4096/4096 and 4096/2048/512. On GB10 all scores matched U. On RTX the maximum absolute NLL difference was below 4e-14 nats/token. The slice's very high perplexity makes this a numerical comparison only.
+
+The [grouping and scale sources](#grouped-expert-products-and-scale-lookup-on-gb10) also apply here. The native projection, GEGLU packing and index reuse follow llmp `c252511d0` under `src/kernels/ggml/` in `mxfp4_mxfp8_mma.cu`, `q4k_q80_int8_mma_common.cuh` and `mul_mat_q.cu` (MIT on port).
+
 ### Attention quality
 
 On the initial four chat-formatted 4096-token chunks, perplexity was 22.0270 for g97p and 21.6055 for g116p. On 48 further paired chunks it was 27.58948 and 27.57315. Each trial won 24 of those chunks. The difference was +0.059% for g97p, with a paired bootstrap 95% interval of -0.310% to +0.434%. Across all 52 chunks (106444 scored targets), the difference was +0.203%, or +0.002033 nats per token. The 95% interval was -0.177% to +0.588%. The larger sample does not establish a material loss. The chat-formatted point estimate exceeds the screening limit.
