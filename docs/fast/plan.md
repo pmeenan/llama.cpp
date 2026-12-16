@@ -59,6 +59,8 @@ Exit with an itemized ledger covering [the confirmed families](features.md#phase
 
 ### P1d - Scheduling, dispatch and fusion  `in progress`
 
+The [custom-kernel comparisons](custom-trials.md) track single changes and combinations separately, including the matched Gemma 4 and Qwen4 prompts and the Qwen3-8B decode sweep.
+
 - [x] Check [CUDA graph reuse, launch gaps and the products shared across requests](graph-reuse.md). Compare the existing prompt sizes with wider batches on dense and routed models.
 - [ ] Measure activation preparation, graph fusions, row-band dispatch and further work shared across slots without changing server request scheduling. The [decode sweep](measurements.md#decode-concurrency) covers C1, C2 and C4 throughout phase 1.
 - [x] Compare [device-side sampling and host-side argmax](dispatch-trials.md) with upstream. Retain the existing sampling path.

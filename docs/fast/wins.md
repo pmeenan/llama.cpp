@@ -96,6 +96,8 @@ Both passed independent review and Gemini 4 Neon review. The owner accepted the 
 
 These scratch builds have **no acceptance decision**. Results below are short screens. They have no independent review or phase-close quality result. Each GPU is measured separately.
 
+See [custom CUDA kernel trials](custom-trials.md) for matched runs, individual components, launch counts, quality and rejected variants. On GB10 the Gemma 4 bundle with ordered attention gained 46.45% prefill. Fusing GEGLU and packing its output directly brought the combined gain to 58.90%. The Qwen4 F32 bundle gained 37.87%. On RTX 3080 Ti the paired Qwen3-8B Q4_0 path gained 7.52% prefill and 0.79% / 2.48% / 2.61% decode at C1 / C2 / C4. All three still need qualification.
+
 ### NVFP4 decode on RTX 3080 Ti
 
 The small-matrix path in llmp `c80403980`, `src/kernels/decode/sm86_kernels.cu` (see also `c8c9d21ba`), unpacks packed weights in registers. The trial combines an adaptation to interleaved GGUF blocks with a fused gate/up product that shares quantized activations. Only two and four columns select these paths. The trial uses spare MMA columns for small activations. See the [llmp follow-up](port-ledger.md#backport-candidates-for-llmp).
