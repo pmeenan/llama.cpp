@@ -156,6 +156,17 @@ Fusion validation uses [copied graphs with matching node use counts](rough-edges
 | `kernels/ggml/hc_norm.cc`, `kernels/ggml/llmp_fused.cu`, `kernels/ggml/lower.cc` | [Qwen4 L2 tiling](dense-trials.md#sharing-work-and-l2) spans two projections and a fold. The RTX 3080 Ti budget is too small for both matrices. Check the complete chain separately from 0014. |
 | `kernels/ggml/capabilities.cc`, `kernels/ggml/measured_ranks.h` | [Row dispatch](dense-trials.md#few-rows-and-prefetch) already sends eligible Qwen3 Q8_0 products to few-row MMQ at two columns on GB10 and five on RTX 3080 Ti. Check exact shapes and launches before adjusting cutoffs. |
 
+#### Server request scheduling
+
+The owner reopened scheduling for llmp optimizations in P1d (D-023). The source is llmp `35f8df7b445864238d92d0a693b9452a805edc20`, `src/scheduler/cohort_schedule.{h,cc}` and `src/runtime/service_cohort.cc`. Test the following choices independently against the existing `llama-server` slot loop on the same kernel build.
+
+| llmp behavior | Fork status |
+| --- | --- |
+| `NextCohortUnit` prefers the fewest remaining prompt rows after reuse, then the oldest admission. At the starvation bound it favors the longest-waiting prompt, unless the shortest has started and is close to finishing. | Pending. Measure short requests behind long ones and progress for the long request under repeated arrivals. |
+| A due generation takes priority over any prompt. Ready decodes also run when no prompt is runnable. | Pending. Compare prompt and decode scheduling with continuous batching, including mixed batches that lose fusion on a partial tile. |
+
+`SelectCompatibleCohortGroup` limits a decode wave by capacity and memory budget. The separate `RunCausalWave` trial mixes prompt and decode rows when `supports_causal_waves()` is enabled. It is off by default in llmp and remains excluded under D-016.
+
 ### Dense matrix products
 
 [Integer matrix trials](dense-trials.md#integer-matrix-products) compare the asynchronous kernels with llama.cpp's MMQ. Paths are relative to llmp `src/kernels/ggml/` at `c80403980`.

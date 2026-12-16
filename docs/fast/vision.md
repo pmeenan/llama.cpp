@@ -31,7 +31,7 @@ See [measurements.md](measurements.md) for the phase 1 matrix, methods and bound
 
 ## Non-goals
 
-All decided by the owner (at kickoff, or in the M0 triage of 2026-12-14).
+The [decision log](decisions.md) records the owner's scope choices and amendments.
 
 - **Native safetensors loading, new weight encodings, and new model architectures** (D-017). The fork sticks strictly to GGUF and the encodings and model architectures llama.cpp already supports, focusing on optimizing what is already there.
 - **Non-CUDA backends before phase 3**, except where a ported feature supports them for free (D-004, D-017). Reason: llmp implements CUDA only.
@@ -41,5 +41,5 @@ All decided by the owner (at kickoff, or in the M0 triage of 2026-12-14).
 - **A new CLI tool or binary** (D-013). Reason: upstream rejects new tools without prior discussion, and the existing ones (`llama-bench`, `llama-server`, `test-backend-ops`) cover benchmarking and testing.
 - **Rewriting llama.cpp's graph or backend architecture** to look like llmp's engine (D-013). Reason: it would make merges and upstreaming impractical; engine-level gains land as changes inside llama.cpp's existing structure.
 - **A CUTLASS dependency** (D-012). Reason: owner decision; llama.cpp does not use it.
-- **Changing `llama-server`'s request scheduling** (D-016). Reason: owner decision; left as upstream has it.
+- **Server scheduling policies absent from llmp** (D-023). Evaluate llmp's scheduling optimizations inside the existing `llama-server`.
 - **A run-time switch for ported fast paths** (D-016). Reason: owner decision; builds are compared instead.

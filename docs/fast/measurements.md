@@ -73,6 +73,12 @@ The upstream `llama-batched-bench` driver uses synthetic token IDs, independent 
 
 Also use `bench.py --slots 2` and `--slots 4` on the target to check simultaneous requests, and on Qwen3-1.7B for the wider three-way matrix. Requests can enter and leave a server batch at different times. The wall-based decode estimate includes scheduling and client overhead and may differ from the direct rate.
 
+### Server scheduling
+
+For P1d (D-023), hold the kernels fixed and compare the same arrivals on upstream, the previous fork and the scheduling trial. Use C1 as a control, then C2 and C4 with equal prompts, short and long prompts together, and new prompts arriving during decode. Include repeated short arrivals while a long prompt waits. Check progress, cancellation, cache reuse and output quality.
+
+Record time to first token, gaps between streamed tokens, completion time for each request and total wall throughput. Check slot timing and the batch sizes that actually ran. A prompt-only request can use a different kernel from a mixed batch. Keep the wall-based decode estimate and report directly observed generation times alongside it.
+
 ### Verdict
 
 Freeze each target and its criterion before running. Use the geometric mean of paired throughput ratios and Student's t interval over block log ratios from llmp's `parity_gate.py`. Report nominal two-sided 95% intervals per cell. These intervals have no adjustment for multiple cells or for looking again after an initial result.

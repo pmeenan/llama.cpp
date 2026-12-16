@@ -30,6 +30,7 @@ Paths in the notes are relative to `~/src/llmp` unless they name a llama.cpp fil
 | Scheduling and dispatch | confirmed | In llmp: CUDA graphs captured per shape, programmatic dependent launch across kernels, a direct step driver, fusions (norm+RoPE, GLU, residual+norm, gate/up pairs), shared Q8 activation prep. These live in llmp's engine, not in kernels, and land as changes to llama.cpp's own mechanisms (D-013). See [the architecture draft](architecture.md#phase-1-integration) |
 | Prefill-specific paths | confirmed | Row-band templates (vector at <=16 rows, matrix above), large prefill chunks (4,096 / 8,192 rows) |
 | Kernels that batch concurrent requests | confirmed | Joined one-row products across requests (llmp recorded +31% at 2 and +70% at 4 concurrent requests on a Qwen GGUF), multi-request attention. Depends on how `llama-server` batches slots |
+| Request scheduling in `llama-server` | confirmed for evaluation (D-023) | [llmp's prompt ordering, starvation bound and choice of decode waves](port-ledger.md#server-request-scheduling). Measure in P1d |
 | Sampling and host-side speedups | confirmed | Evaluate during P1d. Device-side greedy choice, faster argmax, split sampler. llama.cpp already has backend sampling; check overlap first |
 
 ## Phase 2 - cache and prediction features
@@ -45,7 +46,6 @@ llama.cpp already has speculative decoding (`draft-simple`, `draft-eagle3`, `dra
 | Speculate-or-not policy per concurrency level | confirmed | D-016. llmp `src/execution/speed_policy.h`. Turns speculation off where it measures slower; llmp reports within about 1% of the best arm |
 | Distribution-exact sampled speculation | confirmed | D-016. llmp `src/execution/sampling.*` (`VerifySampledDraft`). Check what llama.cpp's sampled verify already guarantees |
 | Tool-call and grammar constraint fast paths | confirmed | D-016. llmp `docs/tool-calls.md`. Keeps the device argmax when the grammar allows it |
-| Request scheduling (shortest remaining prompt first, starvation bound) | rejected (D-016) | `llama-server`'s slot scheduling stays as upstream has it |
 | Confidence-budgeted verify; prefill chunks mixed into decode steps | rejected (D-016) | llmp built both and measured them slower. Listed so nobody ports them by mistake |
 
 ## Phase 3 - other backends

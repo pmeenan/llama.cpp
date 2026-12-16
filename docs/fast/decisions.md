@@ -15,6 +15,16 @@ Decision / Context / Consequences / Reopen if
 
 ---
 
+## D-023: Include llmp request scheduling in phase 1  (2026-12-16, status: accepted, amends D-016)
+
+**Decision.** The owner opened `llama-server` scheduling to optimizations that llmp also implemented. Evaluate them in P1d and record each donor implementation and outcome in the [port ledger](port-ledger.md#server-request-scheduling).
+
+**Context.** When a new prompt arrives during generation, the server can mix prompt rows and decode rows. The resulting batch sizes can change which kernels run. llmp also uses remaining prompt length and waiting time to choose work. A fixed batch benchmark cannot measure these effects on individual requests.
+
+**Consequences.** Adapt the scheduling choices inside llama.cpp's server. Keep its interfaces and slot management. D-013 still excludes llmp's serving core. Measure scheduling separately from kernel changes, check [per-request latency and progress](measurements.md#server-scheduling), and apply the existing speed and quality gates. D-016's other decisions stand.
+
+**Reopen if** the owner wants a scheduling policy that llmp has not implemented.
+
 ## D-022: Confirm an isolated speed loss once  (2026-12-15, status: accepted, amends D-020)
 
 **Decision.** The owner approved one fixed reverse-order repeat for an isolated slowdown. Keep every sample and judge the pooled data. Apply this to a single losing control cell in a speed comparison with the previous fork. A target in that run must already qualify.
@@ -81,7 +91,7 @@ Native safetensors loading, new weight encodings (EXL3, affine AWQ/GPTQ/MLX, blo
 
 **Reopen if.** The owner later wants EXL3 or safetensors-only models in this fork as a separate effort.
 
-## D-016: M0 triage of the proposed conventions and phase 4 rows  (2026-12-14, status: accepted)
+## D-016: M0 triage of the proposed conventions and phase 4 rows  (2026-12-14, status: accepted, scheduling amended by D-023)
 
 **Decision.** From the agent-proposed rows in [features.md](features.md), the owner accepted and rejected the following.
 
