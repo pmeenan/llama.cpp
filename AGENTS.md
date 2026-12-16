@@ -63,7 +63,7 @@ Always read (it's short): [docs/fast/workflow.md](docs/fast/workflow.md) - the b
 
 ## Current status
 
-**P1b (CUDA)** is in progress. CUDA vector attention skips fully masked keys and keeps F32 queries for Q4_0 keys. CPU and CUDA handle empty softmax rows. CPU, CUDA and SYCL support mixed F32 and F16 broadcasts. Record outcomes and improvements to bring back to llmp in the [port ledger](docs/fast/port-ledger.md). Each phase 1 optimization also needs the owner's requested independent Gemini 4 Neon review with medium reasoning after regular review passes. See [workflow.md](docs/fast/workflow.md) and [plan.md](docs/fast/plan.md).
+**P1b and P1c (CUDA)** are in progress. CUDA vector attention skips fully masked keys and keeps F32 queries for Q4_0 keys. CPU and CUDA handle empty softmax rows. CPU, CUDA and SYCL support mixed F32 and F16 broadcasts. The [port ledger](docs/fast/port-ledger.md) tracks decode workload coverage, outcomes and improvements to bring back to llmp. Each phase 1 optimization also needs the owner's requested independent Gemini 4 Neon review with medium reasoning after regular review passes. See [workflow.md](docs/fast/workflow.md) and [plan.md](docs/fast/plan.md).
 
 <!-- END fast-fork block -->
 

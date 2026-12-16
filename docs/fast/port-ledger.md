@@ -128,11 +128,24 @@ llmp's 16 approved encoders use these projector types, and llama.cpp has every o
 
 Encoders llmp maps but has not approved: a RADIO vision tower for Nemotron (llama.cpp has `nemotron_v2_vl` and `nemotron_omni`) and the Clef-Omni vision and audio towers (not determined which llama.cpp projector type, if any, corresponds).
 
-## 4. llmp's own kernels (not yet itemized)
+## 4. llmp's own kernels
 
-Section 1 covers only the patches llmp carries on top of ggml. llmp's own kernels (about 95K lines over ggml types in `src/kernels/ggml/`, about 45K in `src/kernels/decode/`) are listed by kind in [features.md](features.md) and are not broken down item by item here yet. That breakdown is done against the M0 baseline, ordered by the measured gap, because a kernel is worth a row only where the fork is measurably behind.
+Section 1 covers the patches on top of ggml. Track the separate llmp kernels in [features.md](features.md) here, including paths that need specialized workloads outside the M0 matrix.
 
-One part can be listed now: the blocks that are specific to an architecture. For each, llmp has its own kernel, and llama.cpp has a kernel of its own in `ggml/src/ggml-cuda/` unless the last column says otherwise. Which is faster is unknown until measured.
+### Decode products
+
+[Decode coverage](decode-coverage.md) maps the weight formats to models, gives the measurements behind these decisions and lists the remaining tests. Paths are relative to llmp `src/kernels/` at `02315a7c5`.
+
+| llmp source | Fork location under `ggml/src/ggml-cuda/` | Status |
+| --- | --- | --- |
+| `ggml/vecq.cu`, `ggml/mmvq_rows.cu` | `mmvq.cu`, `mmq-few.cu` | All 21 types exercised. Reject the broad Q4_K dispatch and the unconditional four-row warp. Check narrower schedules, routed products and inline prefetch separately. |
+| `ggml/l2_prefetch.cu` | CUDA graph launch and `mmvq.cu` | Reject the separate stream for attention output weights. Check prefetch inside the multiply with 0009. |
+| `decode/i16_products.cu` | `quantize.cu`, `mmvq.cu` | Reject the tested Q8_0 producer and schedule combination. |
+| `decode/decode_q8_0.cu`, `decode/decode_iq1.cu` | `mmvq.cu`, `mmvf.cu`, `mmq-few.cu` and fallback products | Check direct inputs, low-bit and ternary products. |
+
+### Architecture-specific blocks
+
+The last column gives the fork counterpart in `ggml/src/ggml-cuda/`.
 
 | Block | Families | llmp kernel | llama.cpp counterpart at the fork head |
 | --- | --- | --- | --- |
