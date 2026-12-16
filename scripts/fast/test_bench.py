@@ -184,6 +184,8 @@ class TestBenchmark(unittest.TestCase):
             runs.append((cmd[0].parent.name, ctx, batch, ubatch, chunks))
             if cmd[0].parent.name == "broken":
                 raise subprocess.CalledProcessError(1, cmd)
+            if "truncated" in ppl:
+                stdout.buffer.write(b'tokenizer.ggml.tokens arr[str,129280] = ["<\xef...\n')
             # llama-perplexity and llama_context limits
             seqs = max(1, batch // ctx)
             n_batch = min(batch, seqs * ctx)
@@ -217,6 +219,14 @@ class TestBenchmark(unittest.TestCase):
             self.assertEqual(logs, sorted(f"ctx{c}-ub{u}-{arm}.log" for c, _, u, _ in cases for arm in ("upstream", "fast")))
             log = (root / "out" / "ctx8192-ub1-fast.log").read_text().splitlines()[0]
             self.assertTrue(log.startswith(str(root / "fast" / "llama-perplexity")) and "-b 512 -ub 1" in log)
+
+    def test_quality_truncated_token(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            status, _, _ = self.run_quality(root, ["--fast", str(root / "truncated")], dict(upstream=10, truncated=10))
+            self.assertEqual(status, 0)
+            for name in ("upstream", "fast"):
+                self.assertIn(b"<\xef...", (root / "out" / f"ctx512-ub512-{name}.log").read_bytes())
 
     def test_quality_batch(self):
         with tempfile.TemporaryDirectory() as directory:

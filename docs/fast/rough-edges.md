@@ -18,6 +18,10 @@ Newest first. RE-numbers are never reused.
 
 ---
 
+## RE-005: Truncated vocabulary previews can break UTF-8 decoding  (2026-12-16, status: worked-around)
+
+At `-lv 4` the model loader shows a preview of the vocabulary. With DeepSeek V4 Flash this preview ends in the middle of a UTF-8 character, causing `UnicodeDecodeError` in `quality.py`. The harness preserves the raw log and replaces invalid bytes only when reading the text for the checks.
+
 <a id="re-004"></a>
 ## RE-004: Perplexity can silently use a smaller microbatch  (2026-12-16, status: worked-around)
 

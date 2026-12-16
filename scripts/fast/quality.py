@@ -38,7 +38,8 @@ def evaluate(args, bin_dir, context, chunks, batch, ubatch, log):
         out.write(shlex.join(map(str, cmd)) + "\n")
         out.flush()
         subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, check=True, env=env)
-    return read_result(log.read_text(), context, chunks, batch, ubatch)
+    # The model loader can truncate a token preview in the middle of a UTF-8 character
+    return read_result(log.read_text(encoding="utf-8", errors="replace"), context, chunks, batch, ubatch)
 
 
 def main(argv=None):
