@@ -6712,6 +6712,159 @@ struct test_gdn_prologue : public test_case {
     }
 };
 
+// a recurrent layer of one sequence (build_conv_state, build_recurrent_attn and the gated output norm), with the nodes
+// in the order of the CUDA graph_optimize: the conv with its history store, the gdn inputs, the gdn, the state store,
+// then rms_norm(out)*w*act(z). packed: x and z are views of one projection, and beta and alpha of another
+// moved: the state is read from another cell than the one it is stored to
+struct test_gdn_chunk : public test_case {
+    const int64_t head_count; // k heads
+    const int     v_repeat;
+    const int64_t n_tokens;
+    const bool    packed;
+    const bool    silu;
+    const bool    moved;
+    const bool    repeat_tail;
+    const bool    large_decay;
+
+    static constexpr int64_t S = 128;
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_CHUNK";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR8(head_count, v_repeat, n_tokens, packed, silu, moved, repeat_tail, large_decay);
+    }
+
+    test_gdn_chunk(int64_t head_count = 16, int v_repeat = 2, int64_t n_tokens = 64, bool packed = false, bool silu = true, bool moved = false, bool repeat_tail = false, bool large_decay = false)
+        : head_count(head_count), v_repeat(v_repeat), n_tokens(n_tokens), packed(packed), silu(silu), moved(moved), repeat_tail(repeat_tail), large_decay(large_decay) {
+        GGML_ASSERT(!large_decay || (!packed && n_tokens >= 3));
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+
+        const int64_t H_k = head_count;
+        const int64_t H   = head_count * v_repeat;
+        const int64_t T   = n_tokens;
+        const int64_t C   = (2*H_k + H)*S;
+        const float   eps = 1e-6f;
+
+        ggml_tensor * dt     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor * a      = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor * w      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
+        ggml_tensor * norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S);
+        // the caches, the cell of the ubatch is cell 1
+        ggml_tensor * cc     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3*C,   2);
+        ggml_tensor * cs     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S*S*H, 2);
+        ggml_set_name(a,  "a");
+        ggml_set_name(dt, "dt");
+        ggml_set_name(cs, "cache_s");
+
+        ggml_tensor * x;
+        ggml_tensor * z;
+        ggml_tensor * alpha;
+        ggml_tensor * beta;
+        if (packed) {
+            ggml_tensor * qkvz = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C + S*H, T);
+            ggml_tensor * ba   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*H, T);
+            x     = ggml_view_3d(ctx, qkvz, C, T, 1, qkvz->nb[1], qkvz->nb[1]*T, 0);
+            z     = ggml_view_2d(ctx, qkvz, S*H, T, qkvz->nb[1], ggml_row_size(qkvz->type, C));
+            beta  = ggml_view_4d(ctx, ba, 1, H, T, 1, ggml_element_size(ba), ba->nb[1], ba->nb[1]*T, 0);
+            alpha = ggml_view_3d(ctx, ba, H, T, 1, ba->nb[1], ba->nb[1]*T, ggml_row_size(ba->type, H));
+        } else {
+            x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, T, 1);
+            z     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S*H, T);
+            beta  = ggml_reshape_4d(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T), 1, H, T, 1);
+            alpha = ggml_reshape_3d(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T), H, T, 1);
+            ggml_set_name(alpha->src[0], "alpha");
+        }
+        ggml_tensor * hist  = ggml_reshape_3d(ctx, ggml_view_2d(ctx, cc, 3*C, 1, cc->nb[1], cc->nb[1]), 3, C, 1);
+        ggml_tensor * xt    = ggml_transpose(ctx, x);
+        ggml_tensor * state = ggml_reshape_4d(ctx, ggml_view_2d(ctx, cs, S*S*H, 1, cs->nb[1], moved ? 0 : cs->nb[1]), S, S, H, 1);
+        ggml_tensor * zv    = ggml_view_4d(ctx, z, S, H, T, 1, ggml_row_size(z->type, S), z->nb[1], z->nb[1]*T, 0);
+
+        // the inputs and their views come first
+        ggml_tensor * cat = ggml_concat(ctx, hist, xt, 0);
+        if (gf) {
+            for (ggml_tensor * t : { x, z, alpha, beta, hist, xt, state, zv, cat }) {
+                ggml_build_forward_expand(gf, t);
+            }
+        }
+
+        // The same row count can describe two copies of the first half of the history.
+        ggml_tensor * tail = repeat_tail ?
+            ggml_view_3d(ctx, cat, 3, C/2, 2, cat->nb[1], 0, ggml_row_size(cat->type, T)) :
+            ggml_view_3d(ctx, cat, 3, C,   1, cat->nb[1], cat->nb[2], ggml_row_size(cat->type, T));
+        ggml_tensor * st   = ggml_cpy(ctx, tail, ggml_view_2d(ctx, cc, 3*C, 1, cc->nb[1], cc->nb[1]));
+        ggml_tensor * conv = ggml_silu(ctx, ggml_ssm_conv(ctx, cat, w));
+
+        const size_t  row   = ggml_row_size(GGML_TYPE_F32, S);
+        ggml_tensor * q_raw = ggml_view_4d(ctx, conv, S, H_k, T, 1, row, conv->nb[1], conv->nb[2], 0);
+        ggml_tensor * k_raw = ggml_view_4d(ctx, conv, S, H_k, T, 1, row, conv->nb[1], conv->nb[2], H_k*row);
+        ggml_tensor * v     = ggml_view_4d(ctx, conv, S, H,   T, 1, row, conv->nb[1], conv->nb[2], 2*H_k*row);
+
+        ggml_tensor * q = ggml_scale(ctx, ggml_rms_norm(ctx, q_raw, eps/S), 1.0f/sqrtf((float) S));
+        ggml_tensor * k = ggml_scale(ctx, ggml_rms_norm(ctx, k_raw, eps/S), 1.0f/sqrtf((float) S));
+        ggml_tensor * g = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
+        g = ggml_reshape_4d(ctx, g, 1, H, T, 1);
+        ggml_tensor * b = ggml_sigmoid(ctx, beta);
+        if (gf) {
+            for (ggml_tensor * t : { st, conv, q_raw, k_raw, v, q, k, g, b }) {
+                ggml_build_forward_expand(gf, t);
+            }
+        }
+        verify.push_back(st);
+
+        ggml_tensor * gdn = ggml_gated_delta_net_ext(ctx, q, k, v, g, b, state, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_tensor * ss  = ggml_cpy(ctx, ggml_view_2d(ctx, gdn, S*S*H, 1, ggml_row_size(gdn->type, S*S*H), ggml_row_size(gdn->type, S*H*T)),
+                                     ggml_view_2d(ctx, cs, S*S*H, 1, cs->nb[1], cs->nb[1]));
+        if (gf) {
+            ggml_build_forward_expand(gf, ss);
+        }
+        verify.push_back(ss);
+
+        ggml_tensor * y   = ggml_view_4d(ctx, gdn, S, H, T, 1, row, ggml_row_size(gdn->type, S*H), ggml_row_size(gdn->type, S*H*T), 0);
+        ggml_tensor * out = ggml_mul(ctx, ggml_rms_norm(ctx, y, eps), norm_w);
+        out = ggml_mul(ctx, out, silu ? ggml_silu(ctx, zv) : ggml_sigmoid(ctx, zv));
+        ggml_set_name(out, "out");
+        verify.push_back(out);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            if (large_decay && strcmp(t->name, "alpha") == 0) {
+                // Rounding the last three gates gives a larger prefix on the first padded row.
+                std::vector<float> data(ggml_nelements(t), 256.0f);
+                std::fill_n(data.end() - 3*t->ne[0], t->ne[0], 2147483648.0f);
+                std::fill_n(data.end() - 2*t->ne[0], t->ne[0], 640.0f);
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (large_decay && strcmp(t->name, "dt") == 0) {
+                init_tensor_uniform(t, 0.0f, 0.0f);
+            } else if (large_decay && strcmp(t->name, "a") == 0) {
+                init_tensor_uniform(t, -1.0f, -1.0f);
+            } else if (strcmp(t->name, "a") == 0) {
+                // mild decay keeps the state alive across many chunks
+                init_tensor_uniform(t, -1.0f, -0.05f);
+            } else if (strcmp(t->name, "cache_s") == 0) {
+                init_tensor_uniform(t, -0.1f, 0.1f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
@@ -17399,6 +17552,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+
+    // conv, gdn and gated output norm of one sequence: short, at the chunk threshold, ragged, all head counts
+    test_cases.emplace_back(new test_gdn_chunk(2,  2,   4, false, true));
+    test_cases.emplace_back(new test_gdn_chunk(16, 2,   3, true,  true));
+    test_cases.emplace_back(new test_gdn_chunk(16, 2,  33, false, true));
+    test_cases.emplace_back(new test_gdn_chunk(16, 2,  63, true,  false));
+    test_cases.emplace_back(new test_gdn_chunk(16, 2,  64, false, true));
+    test_cases.emplace_back(new test_gdn_chunk(16, 2,  65, true,  true));
+    test_cases.emplace_back(new test_gdn_chunk(16, 1, 100, true,  false));
+    test_cases.emplace_back(new test_gdn_chunk(16, 3, 127, false, true));
+    test_cases.emplace_back(new test_gdn_chunk(16, 4, 300, true,  true));
+    test_cases.emplace_back(new test_gdn_chunk(16, 2, 513, false, false));
+    test_cases.emplace_back(new test_gdn_chunk(4,  3,  70, true,  true));
+    test_cases.emplace_back(new test_gdn_chunk(16, 5,  64, true,  true));
+    test_cases.emplace_back(new test_gdn_chunk(16, 2,  64, false, true,  true));
+    test_cases.emplace_back(new test_gdn_chunk(16, 4, 300, true,  false, true));
+    test_cases.emplace_back(new test_gdn_chunk(16, 2,  65, true,  true,  false, true));
+    test_cases.emplace_back(new test_gdn_chunk(16, 2,  67, false, true,  false, false, true));
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging

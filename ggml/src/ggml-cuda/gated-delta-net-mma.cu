@@ -489,6 +489,17 @@ bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args & a) {
     return a.state_out && select_gdn_mma_path(device, a) != gdn_path::ar;
 }
 
+bool ggml_cuda_gdn_mma_supported_heads(int device, int64_t H, int64_t H_k) {
+    ggml_cuda_gdn_mma_args a = {};
+    a.H        = H;
+    a.H_k      = H_k;
+    a.n_tokens = INT_MAX;
+    a.n_seqs   = 1;
+    a.rq3      = 1;
+    a.eligible = true;
+    return select_gdn_mma_path(device, a) != gdn_path::ar;
+}
+
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cudaStream_t stream) {
     if (!a.state_out) {
         return false;

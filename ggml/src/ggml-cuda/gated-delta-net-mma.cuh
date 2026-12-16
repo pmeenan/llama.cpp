@@ -35,3 +35,6 @@ struct ggml_cuda_gdn_mma_args {
 // true when ggml_cuda_gdn_mma_launch would run the chunked kernel for these args
 bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args & args);
 bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & args, cudaStream_t stream);
+
+// true when one sequence with these heads and enough tokens runs the chunked kernel. Does not depend on the batch size
+bool ggml_cuda_gdn_mma_supported_heads(int device, int64_t H, int64_t H_k);

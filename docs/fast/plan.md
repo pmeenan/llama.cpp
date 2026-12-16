@@ -54,6 +54,8 @@ Exit when all 25 patches have a disposition with evidence, including the existin
 - [ ] Recheck [paired Q4_0 projections](q4-projections.md) only where ordinary MMQ also uses 128 columns. Check the first 288-token prompt after 289 tokens. Apply D-026 only to the approved request.
 - [ ] Repeat the [dense product trials](dense-trials.md) on the current fork. Check Q8_0 accumulation, eligible low-bit shapes, few-row selection, inline prefetch, L2 tiling and short F16 / BF16 vectors.
 - [x] Compare [grouped attention, split-KV MLA, FlashAttention-2 prefill, recurrent layers and encoders](architecture-trials.md) with existing dispatch.
+- [x] Fuse [Gated DeltaNet prefill](recurrent-prefill.md) on the existing CUDA MMA path. Check the state, history, cache moves, partial chunks and real-model continuation.
+- [ ] Check [extreme decay on valid rows](rough-edges.md#re-008) against the scalar recurrence in both standalone and fused CUDA paths.
 - [x] Fill [packed encoder masks](encoder-masks.md) by visible range and check document isolation on EmbeddingGemma 2 and dense masks on FLAN-T5.
 - [x] Remove redundant [Gemma 4 audio window copies](gemma-audio.md) and check streaming output and first logits.
 - [ ] Verify the remaining sparse attention, mask, projector and packed cache cases in the [architecture trials](architecture-trials.md). Check MoE routing and expert kernels. Resolve [question 12](features.md#open) per applicable low-precision family without CUTLASS.
@@ -76,6 +78,7 @@ Exit after measuring the remaining host and dispatch gaps and resolving the asso
 ### Phase close  `pending`
 
 - [ ] Repeat the full [three-way comparison](measurements.md#speed) with llmp at its then-current head, verify cumulative non-regression against upstream and meet the parity bound on each comparable cell.
+- [ ] Resolve [Qwen3.5 server decode uncertainty](recurrent-prefill.md#verdict) against upstream at four simultaneous requests on GB10 and at two and four on the RTX 3080 Ti.
 - [ ] Run [full-corpus quality](measurements.md#quality). Explain remaining differences and track any blocking gap here.
 
 ## Later phases  `pending`

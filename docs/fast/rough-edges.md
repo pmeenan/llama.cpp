@@ -18,6 +18,13 @@ Newest first. RE-numbers are never reused.
 
 ---
 
+<a id="re-008"></a>
+## RE-008: A rounded decay prefix can increase on CUDA  (2026-12-16, status: open)
+
+In a 16-token Gated DeltaNet solve, set gates at positions 64 through 67 (zero based) to `[-2147483648, -640, -256, -32]`. The parallel F32 scan groups the additions differently across lanes. Its last two prefixes are -2147484672 and -2147484416. The difference is +256, so the matrix products can evaluate `expf(256)` and turn a zero contribution into a NaN. The scalar recurrence stays finite.
+
+At 68 and 80 tokens the standalone CUDA MMA operation produced nonfinite state in upstream `a10292098` on the RTX 3080 Ti and in `tb139` (the same MMA source) on the RTX 4080 SUPER. The [fused layer](recurrent-prefill.md) reproduced the failure on both GPUs. Comparing these paths to each other can miss the error. At 67 tokens the fourth row is padding and this input passed on both paths. Reversing the rounding error can still break the standalone state update, which evaluates decay on padded rows. Keep the valid-row case separate from the padding test and compare to a scalar reference. A bound on negative gates also needs a mixed-sign control because a later positive sum can overflow.
+
 <a id="re-007"></a>
 ## RE-007: Slot placement changes the number of decode microbatches  (2026-12-16, status: open)
 

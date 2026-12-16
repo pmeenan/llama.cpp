@@ -84,6 +84,18 @@ The [CUDA-only comparison](ternary.md#what-the-direct-kernel-adds) uses the same
 
 At 512 tokens both files had the same measured perplexity. Prefill loss fell on both hosts. Forced-decode loss fell by 0.0014400 nats/token on RTX and rose by 0.0008852 on GB10. The latter uses one chunk. The CUDA path increases GPU memory use. The trial sharing weights across columns helped GB10 but lost up to 10.57% at C4 on RTX 4080 SUPER.
 
+### Gated DeltaNet prefill
+
+[Fuse the convolution, gates, recurrence and output norm](recurrent-prefill.md) on the CUDA MMA path. Qwen3.5-4B Q8_0 used a 4096-token prompt, 33 outputs, one request, batch and microbatch 4096 and F16 KV. The two prefill comparisons are separate paired runs. The previous fork used the text inference code of `3faaf76b9`. This change has no dependency on the Q4_0 or expert trials.
+
+| GPU | Previous / fused prefill, t/s | Prefill vs previous, % [95%] | Prefill vs upstream, % | Decode vs previous, % | Wall vs previous, % |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GB10 | 4856.87 / 5912.88 | +21.743 [+21.460, +22.026] | +21.438 | -0.002 | +10.920 |
+| RTX 3080 Ti | 8591.56 / 9060.33 | +5.456 [+5.264, +5.649] | +5.471 | +0.454 | +3.777 |
+| RTX 4080 SUPER | 11060.47 / 12021.04 | +8.685 [+4.780, +12.735] | +10.222 | +0.694 | +5.114 |
+
+The state and logit checks matched the reference. Perplexity matched upstream at 512 and 8192 tokens. The [multi-request intervals](recurrent-prefill.md#verdict) leave some decode changes unresolved. Both CUDA paths share a [valid-row decay limit](rough-edges.md#re-008).
+
 ### What to isolate
 
 - **0025** (`116e95386`, concurrency in `f2d44588c`) was the first runtime change. It skips whole masked warps and reuses mask values. Skipping needs fully masked groups on the vector path. Mask reuse can help even with all keys visible. Default F16 controls saw little change. Quality held. llmp could not run this shared-KV configuration.
