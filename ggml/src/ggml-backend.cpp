@@ -2945,6 +2945,12 @@ struct ggml_backend_graph_copy ggml_backend_graph_copy(ggml_backend_t backend, s
         struct ggml_tensor * node = graph->nodes[i];
         struct ggml_tensor * node_copy = node_copies[ggml_hash_find(&hash_set, node)];
         graph_copy->nodes[i] = node_copy;
+
+        // keep the use counts, backends need them to fuse ops
+        const size_t pos = ggml_hash_find(&graph->visited_hash_set, node);
+        if (pos != GGML_HASHSET_FULL && ggml_bitset_get(graph->visited_hash_set.used, pos)) {
+            graph_copy->use_counts[ggml_hash_find_or_insert(&graph_copy->visited_hash_set, node_copy)] = graph->use_counts[pos];
+        }
     }
     graph_copy->n_nodes = graph->n_nodes;
 

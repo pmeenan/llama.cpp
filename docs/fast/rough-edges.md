@@ -18,6 +18,13 @@ Newest first. RE-numbers are never reused.
 
 ---
 
+<a id="re-006"></a>
+## RE-006: Graph copies can change fusion in determinism tests  (2026-12-16, status: worked-around)
+
+On the RTX 3080 Ti, `test-backend-ops test -b CUDA0 -o DSV4_HC_MIX` passed 31/39 cases with the experimental joined projection and 39/39 with fusion off. Repeating each calculation separately gave identical bytes. The test compared the original graph with a copy on the same backend. In upstream `a10292098`, `ggml_backend_graph_copy` dropped node use counts. The copy could lose a fusion and round differently.
+
+Preserve the counts of visited nodes under their new addresses. The new `test-backend-tensor` regression fails on the original CPU implementation and passes on CPU and CUDA. With the fix, the joined projection passed 39/39 with fusion on and off. Keep running both modes to compare each against the reference. The copy check compares two executions of the same calculation. Normal llama.cpp inference does not call this helper.
+
 ## RE-005: Truncated vocabulary previews can break UTF-8 decoding  (2026-12-16, status: worked-around)
 
 At `-lv 4` the model loader shows a preview of the vocabulary. With DeepSeek V4 Flash this preview ends in the middle of a UTF-8 character, causing `UnicodeDecodeError` in `quality.py`. The harness preserves the raw log and replaces invalid bytes only when reading the text for the checks.

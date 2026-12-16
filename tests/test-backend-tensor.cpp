@@ -4,6 +4,7 @@
 #include "ggml.h"
 
 #include "../ggml/src/ggml-backend-impl.h"
+#include "../ggml/src/ggml-impl.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -735,6 +736,65 @@ static bool test_mock() {
         test_mock_memset(false);
 }
 
+//
+// Graph copy
+//
+
+static bool test_graph_copy_use_counts(ggml_backend_dev_t dev) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    if (!backend) {
+        return false;
+    }
+
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead()*16 + ggml_graph_overhead();
+    params.no_alloc = true;
+
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    ggml_tensor * x     = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 8);
+    ggml_tensor * w     = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 8);
+    ggml_tensor * norm  = ggml_rms_norm(ctx.get(), x, 1e-6f);
+    ggml_tensor * mul   = ggml_mul(ctx.get(), norm, w);
+    ggml_tensor * sq    = ggml_mul(ctx.get(), mul, mul);
+    ggml_tensor * view  = ggml_view_1d(ctx.get(), mul, 4, 0);
+    ggml_tensor * out   = ggml_add(ctx.get(), sq, view);
+    ggml_tensor * extra = ggml_scale(ctx.get(), out, 2.0f);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out);
+    // a node that is not in the visited set, and a node that is listed twice
+    ggml_graph_add_node(gf, extra);
+    ggml_graph_add_node(gf, sq);
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    if (!buf) {
+        return false;
+    }
+    ggml_backend_buffer_clear(buf.get(), 0);
+
+    struct ggml_backend_graph_copy copy = ggml_backend_graph_copy(backend.get(), gf);
+    if (!copy.buffer) {
+        return false;
+    }
+
+    bool ok = copy.graph->n_nodes == gf->n_nodes;
+    for (int i = 0; ok && i < gf->n_nodes; i++) {
+        ok = ggml_node_get_use_count(copy.graph, i) == ggml_node_get_use_count(gf, i) &&
+             ggml_hash_contains(&copy.graph->visited_hash_set, copy.graph->nodes[i]) == ggml_hash_contains(&gf->visited_hash_set, gf->nodes[i]);
+    }
+
+    // sq reads mul twice and view reads it once
+    ok = ok && gf->nodes[0] == norm && gf->nodes[1] == mul && ggml_node_get_use_count(gf, 1) == 3;
+    ok = ok && ggml_can_fuse(gf, 0, { GGML_OP_RMS_NORM, GGML_OP_MUL }) && ggml_can_fuse(copy.graph, 0, { GGML_OP_RMS_NORM, GGML_OP_MUL });
+
+    ggml_backend_graph_copy_free(copy);
+    return ok;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -747,7 +807,7 @@ int main() {
         const char * name = ggml_backend_dev_name(dev);
         ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
 
-        const bool ok = test_buft(buft);
+        const bool ok = test_buft(buft) && test_graph_copy_use_counts(dev);
         printf("%s %s\n", name, ok ? "PASSED" : "FAILED");
         if (ok) {
             n_ok++;

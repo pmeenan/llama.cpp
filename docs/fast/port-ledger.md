@@ -142,6 +142,8 @@ The [GDN trials](custom-trials.md#recurrent-prefill-on-qwen) isolate the contrib
 
 ### Scheduling and CUDA graphs
 
+Fusion validation uses [copied graphs with matching node use counts](rough-edges.md#re-006). This is a local fix to the upstream comparison helper, independent of the llmp ports. The comparison helper runs only in tests here, so the model speed and quality gates do not apply.
+
 [Graph reuse and dispatch](graph-reuse.md) compares llmp's direct step driver, graph keys and prefill sizing with llama.cpp. Paths below are relative to llmp's `src/`.
 
 | llmp source | Outcome |
