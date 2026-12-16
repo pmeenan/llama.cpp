@@ -18,6 +18,12 @@ Newest first. RE-numbers are never reused.
 
 ---
 
+## RE-003: TriLM omits impossible UTF-8 bytes  (2026-12-16, status: worked-around)
+
+llmp `c252511d0` cannot serve TriLM's original vocabulary even for literal token IDs. After dropping the redundant layer norm epsilon for import, tokenizer creation requires all 256 single-byte symbols. Encoding all 1112064 Unicode scalar values gives exactly the 243 distinct UTF-8 bytes present in TriLM. The missing bytes are 0xC0, 0xC1 and 0xF5 through 0xFF. No valid UTF-8 input uses them.
+
+For [diagnostics](ternary.md#original-vocabulary-and-llmp), leave the vocabulary alone and relax this check only for byte BPE on valid UTF-8 input. Keep the raw-byte modes strict. Reassigning padding IDs can change decoded bytes. Record either workaround separately from locked reference timings.
+
 ## RE-002: A fresh prompt can still pay for the previous request  (2026-12-15, status: worked-around)
 
 On b13278 with Qwen3-1.7B Q8_0, alternating 1024- and 4096-token prompts reported zero cached tokens with `cache_prompt=false`. Wall time minus prompt and prediction time still varied with the length of the previous request. On RTX 3080 Ti it reached 120 ms after 4096 tokens and on GB10 it reached 78 ms. Adding `--cache-ram 0` reduced it to under 3 ms on both devices. This matters especially when subtracting a one-token request from a full generation to separate prefill and decode.

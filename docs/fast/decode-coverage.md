@@ -21,7 +21,7 @@ The survey used 44 completed captures across the engines and excluded an interru
 | Inkling 2 Mini IQ3_S, 18 stored blocks | 512 | 6 IQ2_XS, 3 IQ1_S, 3 Q2_0, 39 IQ4_NL, 13 IQ4_XS and 34 Q5_K |
 | Qwen3.5-4B, unit-scale NVFP4 fixture | 1024 | 216 NVFP4 |
 
-Mistral 7B Instruct v0.3 gives 124 IQ1_M or 124 IQ1_S launches at depth 512 depending on the file. Bonsai 27B gives 433 Q1_0 or 433 native Q2_0 launches at 8192. Keep native Q2_0 separate from the older PQ2_0 layout. The direct TriLM trials give 168 TQ1_0 or 168 TQ2_0 launches at 512. The survey has no weight result for Q8_1, Q8_K or F8_E4M3. Activation and KV measurements answer different questions.
+Mistral 7B Instruct v0.3 gives 124 IQ1_M or 124 IQ1_S launches at depth 512 depending on the file. Bonsai 27B gives 433 Q1_0 or 433 native Q2_0 launches at 8192. Keep native Q2_0 separate from the older PQ2_0 layout. The [direct TriLM kernels](ternary.md) give 168 TQ1_0 or 168 TQ2_0 launches at 512. The survey has no weight result for Q8_1, Q8_K or F8_E4M3. Activation and KV measurements answer different questions.
 
 ### Device and model differences
 
@@ -64,4 +64,4 @@ Changing just the Q8_0 geometry to K2048 M6144 gives 1.69416 [1.41547, 2.02771] 
 
 - Test inline L2 hints on Q2_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S. Eight lanes process a 256-element block. Four warps cover 16 blocks or 4096 elements per iteration. A hint two iterations ahead needs K above 8192. Gemma 4 31B has 60 down projections at K21504 and ten IQ2_XXS attention outputs at K16384. Short expert rows need a different schedule.
 - Check routed products with shared and disjoint expert IDs. Include enough unused experts to reach the sparse scan. Test grouped products, sibling grids, one-column fused MMA, 9-16 columns and GLU output packing separately.
-- Check the low-bit and ternary products in `decode/decode_iq1.cu`, the floating-point vector paths and their fallbacks. Report model speed and quality for the selected paths before accepting any change.
+- Check the remaining low-bit products in `decode/decode_iq1.cu`, the floating-point vector paths and their fallbacks. Report model speed and quality for the selected paths before accepting any change.

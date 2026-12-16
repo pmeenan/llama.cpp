@@ -1868,6 +1868,8 @@ typedef void (*ggml_cuda_op_mul_mat_t)(
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream);
 
+static constexpr int CUDA_BATCHED_PTRS_THREADS_Y = 16;
+
 static __global__ void k_compute_batched_ptrs(
         const void * src0_as_f16, const void * src1_as_f16, char * dst,
         const void ** ptrs_src, void ** ptrs_dst,
@@ -2125,7 +2127,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         const size_t src_type_size = sizeof(cuda_t);
 
         const int threads_x = 16;
-        const int threads_y = 16;
+        const int threads_y = CUDA_BATCHED_PTRS_THREADS_Y;
         const dim3 block_dims(threads_x, threads_y);
 
         const dim3 grid_dims(
@@ -2199,6 +2201,9 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
         if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
             compute_type = GGML_TYPE_BF16;
+        } else if (src0->type == GGML_TYPE_TQ1_0 || src0->type == GGML_TYPE_TQ2_0) {
+            // F16 can overflow on wide activations, output sums or TQ2_0 code 3.
+            compute_type = GGML_TYPE_F32;
         }
     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
         compute_type = GGML_TYPE_F32;
@@ -2286,6 +2291,58 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+#if !defined(GGML_CUDA_FORCE_CUBLAS)
+// Use one warp per output row for short batches without materializing the weights.
+template <typename block_t>
+static __global__ void mul_mat_vec_tq(const block_t * __restrict__ x, const float * __restrict__ y,
+                                      float * __restrict__ dst, const int64_t nblocks, const int64_t nrows) {
+    const int64_t row = int64_t(blockIdx.x)*blockDim.y + threadIdx.y;
+    if (row >= nrows) {
+        return;
+    }
+    const int lane = threadIdx.x;
+    float sum = 0.0f;
+    for (int64_t b = 0; b < nblocks; ++b) {
+        const block_t & w = x[row*nblocks + b];
+        const float * v = y + (blockIdx.y*nblocks + b)*QK_K;
+        float part = 0.0f;
+
+        if constexpr (std::is_same<block_t, block_tq1_0>::value) {
+            // Use the same eight columns per lane and summation order as TQ2_0.
+            const int q = w.qs[lane];
+            const int r = w.qs[32 + lane%16];
+            int p = 1;
+#pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                part += float(((uint8_t(q*p)*3) >> 8) - 1) * v[32*j + lane];
+                p *= 3;
+            }
+            const int shift = lane < 16 ? 1 : 3;
+            part += float(((uint8_t(r*shift)*3) >> 8) - 1) * v[160 + lane];
+            part += float(((uint8_t(r*shift*9)*3) >> 8) - 1) * v[192 + lane];
+
+            const int pow3[] = {1, 3, 9, 27};
+            const int tail = lane < 16 ? r*81 : w.qh[lane%4]*pow3[lane%16 / 4];
+            part += float(((uint8_t(tail)*3) >> 8) - 1) * v[224 + lane];
+        } else {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int q = w.qs[32*i + lane];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    part += float(((q >> (2*j)) & 3) - 1) * v[128*i + 32*j + lane];
+                }
+            }
+        }
+        sum += part * __half2float(w.d);
+    }
+    sum = warp_reduce_sum<32, true>(sum);
+    if (lane == 0) {
+        dst[blockIdx.y*nrows + row] = sum;
+    }
+}
+#endif
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -2365,6 +2422,21 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
+#if !defined(GGML_CUDA_FORCE_CUBLAS)
+    if ((src0->type == GGML_TYPE_TQ1_0 || src0->type == GGML_TYPE_TQ2_0) &&
+            src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne11 <= MMVQ_MAX_BATCH_SIZE &&
+            ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
+            warp_size == 32 && ne01 <= INT_MAX) {
+        const dim3 threads(32, 4);
+        const dim3 grid((ne01 + threads.y - 1)/threads.y, ne11);
+        if (src0->type == GGML_TYPE_TQ1_0) {
+            mul_mat_vec_tq<<<grid, threads, 0, ctx.stream()>>>((const block_tq1_0 *) src0->data, (const float *) src1->data, (float *) dst->data, ne00/QK_K, ne01);
+        } else {
+            mul_mat_vec_tq<<<grid, threads, 0, ctx.stream()>>>((const block_tq2_0 *) src0->data, (const float *) src1->data, (float *) dst->data, ne00/QK_K, ne01);
+        }
+        return false;
+    }
+#endif
     if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
         const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
         const ggml_tensor * weight_scale = w_scale && ggml_nelements(w_scale) == 1 ? w_scale : nullptr;
@@ -4377,6 +4449,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                     return false; // TODO this could in principle be implemented though currently there is no use case.
                 }
+                if (b->type == GGML_TYPE_TQ1_0 || b->type == GGML_TYPE_TQ2_0) {
+                    return false;
+                }
                 if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16 && !ggml_cuda_op_mul_mat_use_fwht(op)) {
                     return false;
                 }
@@ -4424,6 +4499,26 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
 #endif // GGML_USE_MUSA
                 switch (a->type) {
+                    case GGML_TYPE_TQ1_0:
+                    case GGML_TYPE_TQ2_0: {
+                        const ggml_tensor * scale = ggml_get_src_scale(op, 0);
+                        if (scale && (scale->type != GGML_TYPE_F32 || scale->view_offs % sizeof(float) != 0 ||
+                                      scale->nb[0] % sizeof(float) != 0 || !ggml_cuda_is_aligned(scale, sizeof(float)))) {
+                            return false;
+                        }
+                        // cuBLAS needs full rows even for singleton views. Its leading dimensions count decoded elements.
+                        return op->op == GGML_OP_MUL_MAT && (b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_BF16) &&
+                               a->ne[0] > 0 && a->ne[0] <= INT_MAX && a->ne[0] % QK_K == 0 &&
+                               a->nb[1] % a->nb[0] == 0 && a->nb[2] % a->nb[0] == 0 && a->nb[3] % a->nb[0] == 0 &&
+                               ggml_cuda_is_aligned(a, sizeof(half)) && ggml_cuda_is_aligned(b, b->nb[0]) &&
+                               a->view_offs % sizeof(half) == 0 && b->view_offs % b->nb[0] == 0 &&
+                               a->nb[1] >= ggml_row_size(a->type, a->ne[0]) && b->nb[1] >= ggml_row_size(b->type, b->ne[0]) &&
+                               a->nb[1]/a->nb[0] <= INT_MAX/QK_K && b->nb[1]/b->nb[0] <= INT_MAX &&
+                               a->ne[1] <= INT_MAX && b->ne[1] <= INT_MAX &&
+                               // k_compute_batched_ptrs indexes ne12 with grid.y, which has a limit of 65535.
+                               b->ne[2] > 0 && b->ne[2] <= CUDA_BATCHED_PTRS_THREADS_Y*65535 && b->ne[3] <= INT_MAX/b->ne[2] &&
+                               ggml_is_contiguous(op) && !ggml_get_src_scale(op, 1);
+                    }
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
                     case GGML_TYPE_Q1_0:

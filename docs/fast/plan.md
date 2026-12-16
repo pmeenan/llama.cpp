@@ -49,6 +49,7 @@ Exit when all 25 patches have a disposition with evidence, including the existin
 - [x] Map the vector weight types to [observed decode workloads](decode-coverage.md). Keep kernel selection and model speed as separate checks.
 - [x] Compare [Q8_0 and Q4_0 cache writes](cache-stores.md) with serial block quantization and check the stored bytes.
 - [x] Adapt [NVFP4 scale conversion, paired reads and final scaling](nvfp4-weights.md) for the existing packed vector product.
+- [x] Run [dense TQ1_0 and TQ2_0 products](ternary.md) on CUDA. Separate placement from direct reads and check conversion beyond the F16 range.
 - [ ] Repeat the [dense product trials](dense-trials.md) on the current fork. Check Q8_0 accumulation, eligible low-bit shapes, few-row selection, inline prefetch, L2 tiling and short F16 / BF16 vectors.
 - [x] Compare [grouped attention, split-KV MLA, FlashAttention-2 prefill, recurrent layers and encoders](architecture-trials.md) with existing dispatch.
 - [x] Fill [packed encoder masks](encoder-masks.md) by visible range and check document isolation on EmbeddingGemma 2 and dense masks on FLAN-T5.

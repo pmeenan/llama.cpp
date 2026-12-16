@@ -49,6 +49,30 @@ The [no-cache mask change](encoder-masks.md) affects encoding only. The comparis
 | GB10 | 7.115 -> 9.048 | +27.16 [+25.46, +28.89] | +27.60 [+25.86, +29.37] |
 | RTX 3080 Ti | 8.633 -> 13.268 | +53.69 [+49.67, +57.82] | +48.28 [+45.62, +51.00] |
 
+### Dense ternary products
+
+On [TriLM 1.1B](ternary.md), upstream evaluated 168 ternary matrices on the CPU. Both CUDA paths keep the packed weights on device. TQ2_0 is a lossless repack of the TQ1_0 file. The table gives throughput multiples at depth 64 for prefill with one request, fixed decode at C1 / C2 / C4 and server decode with 1 / 2 / 4 simultaneous requests. Each reference ran at the same concurrency.
+
+| GPU | Type | Reference | Prefill | Fixed decode | Server decode |
+| --- | --- | --- | ---: | --- | --- |
+| GB10 | TQ1_0 | Upstream | 88.59x | 12.50x / 17.79x / 21.82x | 11.40x / 17.00x / 20.28x |
+| GB10 | TQ1_0 | Previous | 89.38x | 12.76x / 17.86x / 21.83x | 11.50x / 17.00x / 20.54x |
+| GB10 | TQ2_0 | Upstream | 70.55x | 8.49x / 12.57x / 15.95x | 7.88x / 12.33x / 15.18x |
+| GB10 | TQ2_0 | Previous | 70.56x | 8.41x / 12.56x / 15.85x | 7.82x / 11.32x / 14.68x |
+| RTX 3080 Ti | TQ1_0 | Upstream | 112.68x | 16.38x / 23.06x / 26.07x | 16.24x / 21.26x / 25.85x |
+| RTX 3080 Ti | TQ1_0 | Previous | 110.76x | 16.36x / 23.26x / 26.03x | 15.66x / 20.19x / 24.43x |
+| RTX 3080 Ti | TQ2_0 | Upstream | 48.88x | 9.76x / 13.34x / 13.64x | 8.46x / 11.97x / 12.91x |
+| RTX 3080 Ti | TQ2_0 | Previous | 53.63x | 9.76x / 12.90x / 13.52x | 8.87x / 11.77x / 14.55x |
+
+The [CUDA-only comparison](ternary.md#what-the-direct-kernel-adds) uses the same packed weights on both sides. Direct reads avoid decoding the full matrix for each step. Across three projection shapes and both formats the throughput multiples over conversion plus cuBLAS were as follows.
+
+| GPU | One input column | Eight input columns |
+| --- | ---: | ---: |
+| GB10 | 8.57x to 11.99x | 1.53x to 2.00x |
+| RTX 3080 Ti | 6.59x to 11.62x | 1.88x to 2.09x |
+
+At 512 tokens both files had the same measured perplexity. Prefill loss fell on both hosts. Forced-decode loss fell by 0.0014400 nats/token on RTX and rose by 0.0008852 on GB10. The latter uses one chunk. The CUDA path increases GPU memory use. The trial sharing weights across columns helped GB10 but lost up to 10.57% at C4 on RTX 4080 SUPER.
+
 ### What to isolate
 
 - **0025** (`116e95386`, concurrency in `f2d44588c`) was the first runtime change. It skips whole masked warps and reuses mask values. Skipping needs fully masked groups on the vector path. Mask reuse can help even with all keys visible. Default F16 controls saw little change. Quality held. llmp could not run this shared-KV configuration.
@@ -56,7 +80,8 @@ The [no-cache mask change](encoder-masks.md) affects encoding only. The comparis
 - **0009** (`ee712b1df`) prefetches immutable weights before the PDL wait and signals completion early. It needs programmatic dependent launch support. The RTX 3080 Ti ran the fallback. Quality held. The pooled RTX two-request control at 4096 was -0.52% [-1.09, +0.06] versus the previous fork.
 - **Cache writes** (`8359f7b0f`) can be tested independently of attention changes. The 1024-column, 512-row Q8_0 store was 6.53x as fast on GB10 and 4.65x on RTX against upstream. Single-request Qwen3 prefill gained 2.64% and 2.33% against the previous runtime. The GB10 single-request decode interval against that runtime includes zero change.
 - **NVFP4 scales** (`4bdaee94d`) share the ordinary MMVQ kernel with 0009 and can be ported independently of PDL. The [three component trials](nvfp4-weights.md#which-parts-matter) separate conversion, paired reads and folding. Llama at four simultaneous requests gained 18.47% on RTX against upstream. The Qwen3.5 fixture fills 248 missing scales with ones. Perplexities and sample hashes matched on both models. Keep the native FP8 reads on GB10.
-- **Encoder masks** replace host token-pair checks with contiguous fills. This change is independent of CUDA kernels and leaves dense mask storage unchanged. Test local windows, scopes and document boundaries separately.
+- **Encoder masks** (`cfdb4bb0d`) replace host token-pair checks with contiguous fills. This change is independent of CUDA kernels and leaves dense mask storage unchanged. Test local windows, scopes and document boundaries separately.
+- **Ternary products** need conversion and placement support for prefill and fallbacks. Compare the direct kernel with a conversion-only build. Test TQ2_0 code 3 and large F32 inputs and sums in both formats. Check that MMVQ producer fusion excludes unsupported weight types.
 
 ## Landed correctness changes
 
@@ -129,17 +154,6 @@ The Qwen4-35B-A3B Q8_0 stack combines llmp's packed gather and expert tiles with
 | Also fuse HC preparation with expert reduction or post-processing | 2397.33 -> 3737.78 | +55.91% [+55.20%, +56.63%] | 1707.89 -> 3740.42 (+119.01%) |
 
 The last build decoded at 50.30 vs 49.97 t/s at matched sizes. The interval included parity. Traces counted 304 combined expert and HC tiles, 312 HC and post-processing tiles and 16 initial tiles per request. These rows rank experiments only. A cancellation test exposed a sign change in the BF16 path. A nested view could read skipped rows in the HC fusion. The narrower reader check passed the alias test on RTX 4080 SUPER. Retest with the guard and full precision before selecting a patch.
-
-### Ternary GPU placement on RTX 3080 Ti
-
-TriLM 1.1B, TQ1_0 and a lossless repack into TQ2_0. Both represent the same weights. Upstream put 71.04 MiB of model data on CUDA. The trial raised this to 265.96 / 309.27 MiB, respectively. The gains include avoiding CPU fallback. The trial also contains the Lightning Indexer candidate, which TriLM does not use.
-
-| Format | Single request prefill t/s | Fixed decode C1 / C2 / C4 | Concurrent server decode at 1 / 2 / 4 requests |
-| --- | --- | --- | --- |
-| TQ1_0 | 38.23 -> 5108.95 | 17.08x / 24.46x / 27.33x | 14.40x / 21.12x / 26.50x |
-| TQ2_0 | 88.28 -> 4349.40 | 9.86x / 13.10x / 13.73x | 8.49x / 11.68x / 13.13x |
-
-Ratios use unmodified llama.cpp at the same concurrency. Prompts have 64 tokens. The fixed test generates 32 tokens per sequence and server requests generate 33. Short contexts leave long-context speed and quality open.
 
 ### Separating history prediction from kernel gains
 

@@ -43,6 +43,42 @@ static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const in
     v.y = (c1 - 1) * d;
 }
 
+static __device__ __forceinline__ void dequantize_tq1_0(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_tq1_0 & x = ((const block_tq1_0 *) vx)[ib];
+    const float d = x.d;
+
+    // Five trits across 32 bytes, then five across 16 bytes, then four across 4 bytes.
+    const uint8_t * qs;
+    int n;
+    if (iqs < 160) {
+        qs = x.qs + iqs % 32;
+        n = iqs / 32;
+    } else if (iqs < 240) {
+        qs = x.qs + 32 + iqs % 16;
+        n = (iqs - 160) / 16;
+    } else {
+        qs = x.qh + iqs % 4;
+        n = (iqs - 240) / 4;
+    }
+
+    const uint8_t pow3[5] = {1, 3, 9, 27, 81};
+    const uint8_t q0 = qs[0] * pow3[n];
+    const uint8_t q1 = qs[1] * pow3[n];
+
+    v.x = ((q0 * 3 >> 8) - 1) * d;
+    v.y = ((q1 * 3 >> 8) - 1) * d;
+}
+
+static __device__ __forceinline__ void dequantize_tq2_0(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_tq2_0 & x = ((const block_tq2_0 *) vx)[ib];
+    const float d = x.d;
+    const int j = iqs % 32;
+    const int shift = 2 * (iqs / 32);
+
+    v.x = (((x.qs[     j] >> shift) & 3) - 1) * d;
+    v.y = (((x.qs[32 + j] >> shift) & 3) - 1) * d;
+}
+
 static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q4_0 * x = (const block_q4_0 *) vx;
 

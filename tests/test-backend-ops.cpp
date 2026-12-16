@@ -7166,6 +7166,66 @@ struct test_mul_mat_compute_type : public test_mul_mat {
     }
 };
 
+// Project every value or only the packing boundaries, including TQ2_0 code 3 which the quantizer skips.
+struct test_mul_mat_tq : public test_mul_mat_compute_type {
+    test_mul_mat_tq(ggml_type type, int64_t n, ggml_type type_dst = GGML_TYPE_F32)
+        : test_mul_mat_compute_type(type_dst, type, GGML_TYPE_F32, 257, n, 256) {}
+
+    std::string vars() override {
+        return test_mul_mat_compute_type::vars() + ",packed_bytes=1";
+    }
+
+    bool supports_backend(ggml_backend_t backend) override {
+        // The nine-column case needs the full exponent range of the activations and results.
+        if (n != 9) {
+            return true;
+        }
+        const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        const std::string name = ggml_backend_reg_name(reg);
+        return name == "CPU" || name == "CUDA" || name == "ROCm" || name == "MUSA";
+    }
+
+    // The 65536 result can hide a wrong trit in the other rows under a global NMSE.
+    double err(const float * a, const float * b, size_t count) override {
+        return std::equal(a, a + count, b) ? 0.0 : 1.0;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a") == 0) {
+                const size_t codes = t->nb[1] - sizeof(ggml_fp16_t);
+                std::vector<uint8_t> data(ggml_nbytes(t));
+                for (int64_t i = 0; i < m; ++i) {
+                    uint8_t * row = data.data() + i*t->nb[1];
+                    for (size_t j = 0; j < codes; ++j) {
+                        row[j] = (uint8_t) (i + 29*j);
+                    }
+                    const bool wide = n == 9 && i == 3;
+                    if (wide && t->type == GGML_TYPE_TQ1_0) {
+                        row[0] = row[1] = 242; // two leading +1 trits
+                    }
+                    const ggml_fp16_t d = ggml_fp32_to_fp16(wide ? 32768.0f : i == 256 ? 0.0f : i % 2 ? -0.5f : 1.0f);
+                    memcpy(row + codes, &d, sizeof(d));
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+            } else if (strcmp(t->name, "b") == 0) {
+                std::vector<float> data(k*n, 0.0f);
+                constexpr int cols[] = {0, 127, 128, 159, 160, 239, 240, 255, 31};
+                GGML_ASSERT(n == k || n <= 9);
+                for (int64_t i = 0; i < n; ++i) {
+                    data[i*k + (n == k ? i : cols[i])] = n == 9 && i == 1 ? 65536.0f : 1.0f;
+                }
+                if (n == 9 && type_a == GGML_TYPE_TQ1_0) {
+                    data[1] = 1.0f;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     const ggml_type type_dst;
@@ -15089,6 +15149,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
+
+    for (ggml_type type : {GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0}) {
+        for (int64_t n : {8, 9, 256}) {
+            test_cases.emplace_back(new test_mul_mat_tq(type, n));
+        }
+        test_cases.emplace_back(new test_mul_mat_tq(type, 9, GGML_TYPE_BF16));
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 33, 768, false, 1, 1, false, false, true, false, {1, 1}));
+        test_cases.emplace_back(new test_ffn_residual_fusion(type, 256, 512, 1));
+        for (int scale_gran : {1, 2}) {
+            for (int64_t n : {4, 9}) {
+                test_cases.emplace_back(new test_mul_mat_compute_type(GGML_TYPE_F32, type, GGML_TYPE_F32, 33, n, 768, {1, 1}, {1, 1}, scale_gran));
+            }
+        }
+        test_cases.emplace_back(new test_mul_mat_compute_type(GGML_TYPE_BF16, type, GGML_TYPE_F32, 33, 4, 768));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32,  33, 1, 1792, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_BF16, 17, 9,  768, {2, 1}, {2, 3}, {0, 1, 2, 3}, 1024));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32,  17, 4,  768, {2, 3}, {1, 1}, {0, 2, 1, 3}));
+    }
 
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
     for (int64_t n : {2, 3, 5, 8, 9, 13, 16}) {

@@ -171,7 +171,8 @@ Section 1 covers the patches on top of ggml. Track the separate llmp kernels in 
 | `ggml/mmvq_rows.cu` | `mmvf.cu` | [F16 and BF16 streaming](dense-trials.md#floating-point-vectors) helped short dot products in isolation. Some long dot products lost speed. Check selected model paths and F16 accumulation. |
 | `ggml/l2_prefetch.cu` | CUDA graph launch and `mmvq.cu` | Reject the separate stream for attention output weights. Use [inline prefetch with 0009](mmvq-pdl.md) for eligible dense products. |
 | `decode/i16_products.cu` | `quantize.cu`, `mmvq.cu` | Reject the tested Q8_0 producer and schedule combination. |
-| `decode/decode_q8_0.cu`, `decode/decode_iq1.cu`, `decode/decode_iq1_pipe.cu` | `mmvq.cu`, `mmvf.cu`, `mmq-few.cu` and fallback products | Check direct F32 inputs for Q8_0 and IQ1_M. Q1_0 and native Q2_0 improved on wide outputs with transposed packs. Narrow controls lost speed. Check real models and ternary products separately. |
+| `decode/decode_q8_0.cu`, `decode/decode_iq1.cu`, `decode/decode_iq1_pipe.cu` | `mmvq.cu`, `mmvf.cu`, `mmq-few.cu` and fallback products | Check direct F32 inputs for Q8_0 and IQ1_M. Q1_0 and native Q2_0 improved on wide outputs with transposed packs. Narrow controls lost speed. Check these transposed layouts on real models. |
+| `c80403980`, `decode/decode_iq1.cu`, `decode/templates.cuh`, `decode/products.cc`, `ggml/mul_mat_cublas.cu` | `ggml-cuda.cu`, `convert.cu`, `dequantize.cuh`, `mmvq.cu`, `mmvq.cuh`, `fusion.cu` | [Dense TQ1_0 and TQ2_0](ternary.md) on TriLM. Read the packed weights directly for short F32 inputs and convert for cuBLAS elsewhere. The 64 x 64 F32 tile lost prefill throughput. Coverage excludes routed products. MIT on port under D-006. |
 
 ### Architecture-specific blocks
 
@@ -207,6 +208,7 @@ These are changes measured in llama.cpp. A backport still needs a comparison aga
 
 | llmp source | Fork change | Evidence and follow-up |
 | --- | --- | --- |
+| `c80403980`, `src/kernels/decode/decode_iq1.cu`, `src/kernels/ggml/mul_mat_cublas.cu` | Give each lane the same eight positions for both TQ formats. Check TQ2_0 code 3 times a large scale and TQ1_0 sums beyond F16 range. | [TriLM and packed-byte checks](ternary.md). Compare with llmp's 16-value segments, reuse across columns and F32 accumulation. |
 | `c80403980`, `src/kernels/decode/sm86_kernels.cu` | Check for a separate scalar scale pass on dense Q8_1 products at multiple columns. Keep single reads when the hardware converts FP8. | [Folding the scale](nvfp4-weights.md#work-removed) saved 224 launches per Llama token step in ggml. Check dispatch first. Some llmp kernels apply the scale already. |
 | `c80403980`, `src/kernels/decode/sm86_kernels.cu`, `Nvfp4Sm86SmallMMmaKernel` | Trial only. Split activations across two exponent ranges in otherwise unused MMA columns at C2/C4. Keep weights packed until the register unpack and accumulate in F32. | [Initial combined measurements](wins.md#nvfp4-decode-on-rtx-3080-ti). Compare the split to llmp's current range guard, count replays and check extreme inputs, conversion cost and the Ada result. The measured bundle also contains fused gate/up. |
 | `02315a7c5`, `src/kernels/ggml/kv_quant.cuh` | Use the first matching lane from a ballot to get the sign of the Q4_0 maximum. Store bytes directly for Q8_0 and Q4_0. | [Cache writes](cache-stores.md) preserve the serial output bytes. Compare both choices inside llmp's grouped store, keeping its rounding rules. |
