@@ -41,9 +41,44 @@ The GB10 Qwen3 control blocks this build. Four initial blocks pooled with twelve
 
 ### 0031 Lightning Indexer
 
-**Retain the upstream type fallback.** The Q-tiled kernel from `b98c9860e` keeps Q resident, iterates over K and skips wholly masked tiles. Its eligibility test admits F8_E4M3 keys added in #33913, but the new dispatch lacks that case. The earlier shared-K version gave full-model NLL changes of zero at 512 and -0.0005930 at 8192. Test the register-K variant separately on the full model.
+**Retain the upstream type fallback.** The Q-tiled kernel from `b98c9860e` keeps Q resident, iterates over K and skips wholly masked tiles. Its eligibility test admits F8_E4M3 keys added in #33913, but the new dispatch lacks that case. The earlier shared-K version gave full-model NLL changes of zero at 512 and -0.0005930 at 8192.
 
 The register-K trial requires aligned F16 keys, D128, 16, 32 or 64 heads and Turing MMA support. At 64 heads, 512 queries and 2048 keys, it ran at 4.02237x vs K and 3.99530x vs U on GB10. RTX 3080 Ti gave 3.78726x and 3.78898x. A related full-model replay changed 1,824,564 of 2,690,304 scores and preserved all 2044 tested top-k sets. The RTX 3080 Ti four-layer slice gave +0.0000121 NLL at 8192 with microbatch one. It cannot establish full-model quality.
+
+#### Register K on the current fork
+
+**Hold 0031.** The target passed on both GPUs. A Qwen3 control lost speed on RTX 3080 Ti after the one allowed [linked confirmation](measurements.md#verdict).
+
+Trial `il226` adds the F16 revision, a grid-size support check for all indexer paths and tests to `tb139` (`3faaf76b9`). The donor is `third_party/patches/ggml/0031-llmp-lightning-indexer-qtiled.patch`, unchanged at llmp `35f8df7b4` with the same MIT AND Apache-2.0 notice. The shared-K kernel in llmp staged 64 keys in shared memory even for 32 keys, where the original kernel already loaded Q just once per row. Each warp now loads a 16-key tile into registers, leaving Q and head weights in shared memory. Choose the split count from the kernel's active blocks per SM, device SM count, query rows, head tiles and key tiles. Neither device names nor memory type enter the decision.
+
+On `spark-b` (GB10) and the workstation (RTX 3080 Ti), run `test-backend-ops perf -b CUDA0 -o LIGHTNING_INDEXER` in four paired blocks. The target was at least 1.05x with a lower bound above one against the previous fork at D128, 64 heads, 512 queries, 2048 F16 keys and 7680 past positions. The 32-key check used 512 past positions.
+
+| GPU | 2048 keys vs previous | 2048 keys vs U | U to trial (us) | 32 keys vs U |
+| --- | --- | --- | --- | --- |
+| GB10 | 4.04063 [3.95690, 4.12614] | 4.01071 [3.95236, 4.06993] | 1023.28 to 255.14 | 1.22846 [1.19933, 1.25830] |
+| RTX 3080 Ti | 3.78855 [3.78309, 3.79402] | 3.78566 [3.77989, 3.79143] | 1033.50 to 273.00 | 1.12687 [1.12580, 1.12794] |
+
+Run `bench.py --gate --speed-slice --depth 8192` with both references, the default SWA policy and the settings above. GB10 ran the full DeepSeek-V4-Flash IQ2_XXS with `--gen 17`. RTX used the four-layer slice with `--gen 33` and 12 blocks against the previous fork. The other comparisons used four blocks.
+
+| GPU | Reference | Prefill (t/s) | Ratio [95% interval] | Decode (t/s) | Ratio [95% interval] |
+| --- | --- | --- | --- | --- | --- |
+| GB10 | Previous | 484.59 to 490.30 | 1.01178 [1.01053, 1.01303] | 18.52 to 18.53 | 1.00080 [0.99868, 1.00292] |
+| GB10 | U | 484.34 to 488.03 | 1.00762 [0.99835, 1.01698] | 18.31 to 18.53 | 1.01224 [1.00775, 1.01675] |
+| RTX 3080 Ti | Previous | 9396.58 to 9461.51 | 1.00691 [1.00566, 1.00816] | 363.73 to 360.48 | 0.99106 [0.98083, 1.00139] |
+| RTX 3080 Ti | U | 9395.14 to 9465.96 | 1.00754 [1.00582, 1.00925] | 361.31 to 363.01 | 1.00471 [0.99360, 1.01594] |
+
+Nsight Systems recorded 17 indexer launches per 8192-token prompt on the RTX slice. The two prefill captures averaged 8.91 ms in those launches on the previous fork (1.05% of summed kernel time) and 2.37 ms in the new kernel. With `batched.py --depth 8192 --gen 64`, RTX aggregate decode against U went from 385.21 to 386.03 t/s at C1, 645.82 to 647.39 at C2 and 1012.02 to 1015.41 at C4. Per sequence the trial gave 386.03, 323.69 and 253.85 t/s. With two and four simultaneous server requests and 65 outputs, decode ratios against U were 1.00624 and 1.03165.
+
+Against the previous fork, RTX fixed C1/C2/C4 passed on both the slice (0.99893 / 1.00834 / 1.00531) and Qwen3-1.7B Q8_0 at depth 4096 (0.99991 / 1.00145 / 1.00009). Two RTX comparisons remained inconclusive after 12 blocks each. Gemma 4 E2B Q4_K_M prefill gave 0.99359 [0.97749, 1.00996] at 1024 and 0.99441 [0.98305, 1.00590] at 4096. Slice decode at two server requests gave 1.00049 [0.97721, 1.02432]. The first and last of those intervals include losses larger than 2%. The GB10 run on this build covered the full DeepSeek model without the unrelated model controls.
+
+Both GPUs passed 28 grid checks, 304 operator tests, 14 architecture cases and three CTests each. With `quality.py --attention --decode`, the full model matched U at 512 tokens in both modes. At 8192 the NLL changes were -0.0004151 for prefill and +0.0000678 for forced decode. The slice gave -0.0000004 and +0.0000121 at 8192.
+
+On RTX, Qwen3-1.7B Q8_0 at 1024 tokens and 97 outputs had two linked losses against the previous fork. The indexer is absent from that model. The 9359 existing CUDA kernel bodies matched byte for byte and the trial added three. This does not explain the loss or exempt the control. Keep all 24 blocks. Do not repeat the same comparison again.
+
+| Metric | First 12 ABBA (%) | 12 BAAB (%) | Pooled change [95% interval] (%) |
+| --- | --- | --- | --- |
+| Decode | -0.744 | -0.014 | -0.380 [-0.730, -0.028] |
+| Wall throughput | -0.723 | -0.054 | -0.389 [-0.727, -0.050] |
 
 ## Concurrency checks
 

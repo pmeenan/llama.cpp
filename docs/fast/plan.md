@@ -36,7 +36,8 @@ Exit after the first qualifying performance change is committed with both review
 - [x] Check the [0001 buffer guards and FP4 activation choices, including 0015 and 0028](fp4-activations.md). Keep the upstream behavior.
 - [x] Check [0008 on widened attention](attention-192.md). Revisit with a native 192/192 caller.
 - [x] Compare 0003, 0018, 0019 and 0031 against [measured attention work](attention-trials.md). Reject blanket sparse widening and the measured dense-row specialization.
-- [ ] Verify the x4 load simplification and qualify the F16 Lightning Indexer on the current fork.
+- [x] Check the [F16 Lightning Indexer](attention-trials.md#register-k-on-the-current-fork) on the current fork. Hold 0031 after confirmed RTX Qwen3 control losses.
+- [ ] Verify the 0019 x4 load simplification independently of 0031.
 - [x] Adapt [0009 to the live dense MMVQ path](mmvq-pdl.md) and measure prefetch and signaling separately.
 - [x] Check [0013 on Gemma 2 and 0026 on GLM](attention-trials.md). Keep the ordinary softcap.
 - [x] Compare [0014, 0016 and 0021 with upstream column order and occupancy](mmq-trials.md). Reject broad grouping and the fixed launch bound.

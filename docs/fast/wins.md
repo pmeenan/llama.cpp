@@ -178,7 +178,7 @@ Across the whole run, including warmup, priming and one-token probes, Granite ac
 
 ### Attention and dispatch candidates
 
-The [attention](attention-trials.md), [MMQ](mmq-trials.md) and [dispatch](dispatch-trials.md) trials compare a candidate with its own scratch control and, where available, unmodified `a10292098`. A dash means no paired upstream result. The controls used the early fork `116e95386` with 0025. The 0018 control also included preliminary MMVQ prefetch and the 0031 register-K control included prefetch and KV writes. Only the incremental column isolates the trial change.
+The [attention](attention-trials.md), [MMQ](mmq-trials.md) and [dispatch](dispatch-trials.md) trials compare a candidate with its own scratch control and, where available, unmodified `a10292098`. A dash means no paired upstream result. The initial controls used the early fork `116e95386` with 0025. The 0018 control also included preliminary MMVQ prefetch and the first 0031 register-K control included prefetch and KV writes. The two later 0031 rows use `3faaf76b9` as the control, with 12 blocks against it on RTX and four on GB10. Only the incremental column isolates the trial change.
 
 The server used one request, F16 KV, FlashAttention and normally four ABBA blocks. Brackets give paired 95% intervals. Each wide run used batch and microbatch 4096 on both sides. Other rows used 2048 / 512. DeepSeek is V4 Flash IQ2_XXS. GLM is GLM-4.7-Flash MXFP4_MOE.
 
@@ -187,7 +187,9 @@ The server used one request, F16 KV, FlashAttention and normally four ABBA block
 | 0019 x4 index, full DeepSeek | GB10 | 12288 / 17 | Prefill | +1.91 [+1.54, +2.28] | - | Full SWA. Check Qwen4 gated delta net. |
 | 0018 dense rows, GLM | GB10 | 4096 / 65 | Prefill | +4.94 [+4.44, +5.44] | +4.61 | Confirmed Qwen3 control loss blocks this build. |
 | 0026 causal tiles, GLM | GB10 | 4096 / 33 wide | Prefill | +17.35 [+16.82, +17.88] | - | Verify the ordered tail when reusing a graph. |
-| 0031 register K, DeepSeek four layers | RTX 3080 Ti | 8192 / 33 | Prefill | +0.89 [+0.69, +1.10] | +0.88 | Operator 3.79x. Full-model check open. |
+| 0031 register K, DeepSeek four layers | RTX 3080 Ti | 8192 / 33 | Prefill | +0.89 [+0.69, +1.10] | +0.88 | Initial trial. See the [later full-model check](attention-trials.md#register-k-on-the-current-fork). |
+| 0031 on `3faaf76b9`, full DeepSeek | GB10 | 8192 / 17 | Prefill | +1.18 [+1.05, +1.30] | +0.76 | Held. Operator 4.04x vs previous. The full-model interval against upstream includes zero gain. |
+| 0031 on `3faaf76b9`, DeepSeek four layers | RTX 3080 Ti | 8192 / 33 | Prefill | +0.69 [+0.57, +0.82] | +0.75 | Held. Qwen3 decode and wall throughput lost 0.38% and 0.39% after confirmation. |
 | 0016 whole tiles, DeepSeek four layers | RTX 4080 SUPER | 4096 / 17 wide | Prefill | +2.84 [+2.52, +3.16] | +2.81 | Two blocks. Smaller IQ2 control lost. |
 | 0029 direct GLU output, Qwen3-1.7B Q8_0 | GB10 | 4096 / 33 | Prefill | +7.89 [+7.01, +8.77] | - | Recheck down layout and zero groups. |
 | 0029 GLU during packing, Qwen3-8B Q4_0 | RTX 3080 Ti | 4096 / 33 | Prefill | +2.05 [+1.84, +2.26] | - | Separate gate and up projections. |
