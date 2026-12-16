@@ -111,6 +111,8 @@ See [custom CUDA kernel trials](custom-trials.md) for matched runs, individual c
 
 The [Gemma follow-up](custom-trials.md#gemma-expert-fusion-on-the-current-base) isolates native MXFP4 tiles (+6.88% vs tb139), adding GEGLU (+3.92% vs the tiles) and then packing Q8_1 with expert index reuse (+2.24% vs the fused projection). Combined, those three changes gained 13.57% prefill vs upstream. The separate +47.80% bundle uses earlier kernels and lost 0.45% decode vs tb139 in two blocks.
 
+On the same GB10 model, [grouping whole expert tiles](custom-trials.md#grouped-expert-products-and-scale-lookup-on-gb10) gained 12.29% prefill over the fork. Folding the scale into the reduction gained 10.79% over np204. Combining both with dense products, shared packing, post-norm and attention gave 5727.33 t/s, up 63.77% over upstream. Decode was 0.31% below the fork. Both prompt formats matched upstream perplexity at 512 and 4096 tokens.
+
 In the [recurrent prefill repeat](custom-trials.md#revised-recurrent-kernel-on-gb10), the revised kernel alone gained 13.61% on Qwen4-35B-A3B and 22.88% on Qwen3.5-4B against upstream on GB10. Adding it to the earlier fusion stack gained 8.68% and 12.76% respectively, for combined gains of 54.99% and 23.29% vs upstream. On RTX 3080 Ti the isolated revision gained 5.18% over tb139 on Qwen3.5. The older ho161 lost 0.98% against the stack there.
 
 The [Q4_0 pairing trial](custom-trials.md#q4_0-pairing-and-output-packing) passed its prefill target but lost Q8_0 decode and wall throughput, plus Q4_0 decode with two simultaneous requests. Keep the residual and decode packing results separate.

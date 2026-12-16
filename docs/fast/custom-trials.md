@@ -51,6 +51,31 @@ In the second screen, upstream and tb139 gave 3498.72 and 3500.37 prefill t/s. D
 
 The isolated trials use llmp `c252511d0` under `src/kernels/ggml/`, including `mxfp4_mxfp8_mma.cu`, `q4k_q80_int8_mma_common.cuh`, `llmp_fused.cu`, `rms_norm_order.cuh` and `fattn_owner_{range,kernel}.cuh`. The earlier combined trial also uses the sources listed above. These two timing screens establish neither quality nor a release gate.
 
+### Grouped expert products and scale lookup on GB10
+
+The full Gemma 4 26B A4B IT MXFP4_MOE model uses Q5_1 for the expert down projection. We tried two changes that can work together. The first schedules neighboring column tiles together to reuse the packed activations. It applies to 128-column expert tiles when the original launch already assigns a whole tile to each block, preserving the order of the dot product. The second looks up each expert's scale in the weighted reduction after the packed projection, avoiding a separate read and write of the product.
+
+On spark (GB10), `gmstack265/run.sh` ran `llama-batched-bench` on `unsloth/gemma-4-26B-A4B-it-GGUF@c099eb48` with FlashAttention, F16 KV, a 4096-token prompt, batch and microbatch 4096, one sequence and 17 generated tokens. U is upstream `a10292098`. B is `3faaf76b9` with the graph-copy fix from `73eadd5d7` (tb274). Each of three blocks ran the ten builds in both orders. Rates are means in tokens/s. Changes use paired geometric means. Brackets give the range over blocks.
+
+| Build | Prefill | Decode | Prefill vs U | Incremental prefill |
+| --- | ---: | ---: | ---: | ---: |
+| U | 3497.20 | 47.72 | | |
+| B | 3500.75 | 56.16 | +0.10% | |
+| Earlier combination (pp163) | 5181.68 | 55.98 | +48.17% | +48.02% vs B [+47.77, +48.25] |
+| Packed experts (np204) | 3976.00 | 56.17 | +13.69% | +13.58% vs B [+13.50, +13.64] |
+| Grouped expert tiles (gq265) | 3930.86 | 56.12 | +12.40% | +12.29% vs B [+12.05, +12.49] |
+| Packed experts with scale lookup (ns265) | 4404.84 | 56.21 | +25.95% | +10.79% vs np204 [+10.45, +11.20] |
+| Shared activation packing (sm265) | 3538.46 | 56.12 | +1.18% | +1.08% vs B [+0.96, +1.22] |
+| New combination without grouping (fg265) | 5255.39 | 56.08 | +50.27% | |
+| New combination without shared packing (fm265) | 5610.39 | 55.96 | +60.42% | |
+| New combination (fu265) | 5727.33 | 55.98 | +63.77% | +63.60% vs B [+63.35, +63.73] |
+
+The new combination adds grouped tiles, shared packing, dense Q8_0 products, parallel post-norm and pipelined ordered attention to ns265. Grouping added 8.98% [+8.56, +9.29] over fg265 and shared packing added 2.08% [+1.76, +2.49] over fm265. These comparisons overlap. The complete combination gained 10.53% over pp163. It lost 0.31% decode against B [-0.43, -0.24]. Check longer decode and concurrency before considering it for release. The gain over U in decode was already present in B.
+
+Separate 4096-token traces with nine outputs showed that gq265 grouped both the 29 MXFP4 gate/up products and the 29 Q5_1 down products. The native MXFP4 kernel handled gate/up in fu265, so the 8.98% gain over fg265 isolates grouping on Q5_1. The 59 separate scale launches in gq265 were absent in ns265 and fu265. All nine builds compared with U matched its reported perplexity on four chunks per length, both as raw text (6264.9644 at 512, 2185.6457 at 4096) and in the chat template (37.5583 and 21.6055). These are preliminary checks. The RTX 3080 Ti slice needs a compiler-matched comparison.
+
+Sources at llmp `c252511d0` are `third_party/patches/ggml/0016-llmp-mmq-expert-column-groups.patch` and `0014-llmp-mmq-column-groups.patch` (ggml authors and llmpalooza contributors, MIT AND Apache-2.0), plus `src/components/moe.cc` and `src/kernels/ggml/llmp_fused.cu` for the scale lookup (MIT on port). All four files are unchanged at `35f8df7b4`.
+
 ### Attention quality
 
 On the initial four chat-formatted 4096-token chunks, perplexity was 22.0270 for g97p and 21.6055 for g116p. On 48 further paired chunks it was 27.58948 and 27.57315. Each trial won 24 of those chunks. The difference was +0.059% for g97p, with a paired bootstrap 95% interval of -0.310% to +0.434%. Across all 52 chunks (106444 scored targets), the difference was +0.203%, or +0.002033 nats per token. The 95% interval was -0.177% to +0.588%. The larger sample does not establish a material loss. The chat-formatted point estimate exceeds the screening limit.
