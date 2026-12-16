@@ -15,6 +15,16 @@ Decision / Context / Consequences / Reopen if
 
 ---
 
+## D-022: Confirm an isolated speed loss once  (2026-12-15, status: accepted, amends D-020)
+
+**Decision.** The owner approved one fixed reverse-order repeat for an isolated slowdown. Keep every sample and judge the pooled data. Apply this to a single losing control cell in a speed comparison with the previous fork. A target in that run must already qualify.
+
+**Context.** In an RTX 3080 Ti server trial the same binary in both arms produced a significant throughput difference. A single significant result across many controls can be a false alarm. A second order tests sensitivity to which arm runs first.
+
+**Consequences.** Use the [confirmation protocol](measurements.md#verdict) below the initial gate. Report the original, repeat and pooled intervals. Keep the original samples even when one looks anomalous. Multiple losses, a missed target and cumulative phase checks have no such repeat. Owner review of quality and correctness tradeoffs still applies.
+
+**Reopen if** identical-build controls show a persistent order bias or the same loss recurs across slices.
+
 ## D-021: Evaluate dependent changes together  (2026-12-15, status: accepted, clarifies D-018 and D-020)
 
 **Decision.** A kernel change and an optimization it enables can form one logical slice. Judge the combined result against the fork before either change. Measure the components to attribute the gain. They need no independent minimum gain.
@@ -51,7 +61,7 @@ Decision / Context / Consequences / Reopen if
 
 **Context.** A fixed matrix can miss a specialized path entirely. Even a neutral result on every cell could otherwise justify carrying another kernel through every upstream merge.
 
-**Consequences.** Start with the simplest change to the existing implementation. Keep additional specialization only where measurements justify it. Record skipped candidates in the port ledger. Compare the fork before and after each slice. Run the three-way comparison at baseline, after upstream merges and at phase close. Only phase close requires parity with llmp. See [workflow.md](workflow.md#performance-gate-d-003-d-018-d-020) for the evidence required.
+**Consequences.** Start with the simplest change to the existing implementation. Keep additional specialization only where measurements justify it. Record skipped candidates in the port ledger. Compare the fork before and after each slice. Run the three-way comparison at baseline, after upstream merges and at phase close. Only phase close requires parity with llmp. See [workflow.md](workflow.md#performance-gate-d-003-d-018-d-020-d-022) for the evidence required.
 
 **Reopen if.** A measured bottleneck needs several independently useful changes whose gains can only be resolved together.
 

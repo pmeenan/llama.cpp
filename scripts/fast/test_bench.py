@@ -17,6 +17,44 @@ class TestBenchmark(unittest.TestCase):
         self.assertAlmostEqual(cells["tg512"]["ratio"], 3)
         self.assertEqual(bench.verdict(cells, "tg512"), "pass")
 
+    def test_confirm_control(self):
+        orders = []
+
+        def sample(block, order):
+            orders.append(order)
+            ratio = 0.99 if order[0] == "ref" else 1.01
+            return [dict(tg=1.04, pp=ratio * (i // 2 + 1)) if arm == "fast" else dict(tg=1, pp=i // 2 + 1)
+                    for i, arm in enumerate(order)]
+
+        report = bench.compare_blocks(sample, "tg", speed_slice=True)
+        self.assertEqual(orders, [("ref", "fast", "fast", "ref")] * 4 + [("fast", "ref", "ref", "fast")] * 12)
+        self.assertEqual(report["initial"]["status"], "regression")
+        self.assertEqual(report["repeat"]["status"], "pass")
+        self.assertEqual([x["pp"] for x in report["blocks"][4]], [1, 1.01, 2.02, 2])
+        self.assertAlmostEqual(report["cells"]["pp"]["ratio"], (0.99 * 1.01 ** 3) ** 0.25)
+        self.assertEqual(report["status"], "pass")
+
+    def test_confirm_once(self):
+        def sample(block, order):
+            rate = [0.90, 1.00, 1.00, 1.00][block] if block < 4 else 0.95
+            return [dict(pp=rate if arm == "fast" else 1) for arm in order]
+
+        report = bench.compare_blocks(sample, None, speed_slice=True)
+        self.assertEqual(report["initial"]["count"], 12)
+        self.assertEqual(report["repeat"]["count"], 12)
+        self.assertEqual(len(report["blocks"]), 24)
+        self.assertEqual(report["status"], "regression")
+
+    def test_no_confirmation(self):
+        for speed_slice, target, tg in ((False, None, 1), (True, "tg", 1), (True, None, 0.97)):
+            def sample(block, order):
+                return [dict(pp=0.96, tg=tg) if arm == "fast" else dict(pp=1, tg=1) for arm in order]
+
+            report = bench.compare_blocks(sample, target, speed_slice=speed_slice)
+            self.assertEqual(len(report["blocks"]), 4)
+            self.assertNotIn("repeat", report)
+            self.assertEqual(report["status"], "regression")
+
     def test_gate(self):
         target = "tg4096"
         cells = {target: dict(low=1.02, high=1.04, ratio=1.03), "pp512": dict(low=0.96, high=0.99, ratio=0.97)}

@@ -175,18 +175,50 @@ def verdict(cells, target, *, speed_slice=False, final=False):
     return "pass"
 
 
+def compare_blocks(sample, target, *, gate=True, speed_slice=False, initial=4):
+    limit = 3 * initial if gate else initial
+    blocks = []
+    for block in range(limit):
+        blocks.append(sample(block, ("ref", "fast", "fast", "ref")))
+        if gate and len(blocks) == initial and verdict(summarize(blocks), target, speed_slice=speed_slice) != "inconclusive":
+            break
+    cells = summarize(blocks)
+    status = verdict(cells, target, speed_slice=speed_slice, final=len(blocks) == limit) if gate else "measurement"
+    report = dict(blocks=blocks, cells=cells, status=status)
+
+    # Confirm a single control loss once. A missed target cannot qualify through a repeat.
+    if not speed_slice or status != "regression" or sum(x["high"] < 1 for x in cells.values()) != 1:
+        return report
+    if target and verdict({target: cells[target]}, target, speed_slice=True) != "pass":
+        return report
+
+    report["initial"] = dict(count=len(blocks), cells=cells, status=status)
+    repeat = []
+    for block in range(limit):
+        fast0, ref0, ref1, fast1 = sample(block, ("fast", "ref", "ref", "fast"))
+        repeat.append([ref0, fast0, fast1, ref1])
+    cells = summarize(repeat)
+    report["repeat"] = dict(count=len(repeat), cells=cells, status=verdict(cells, target, speed_slice=True, final=True))
+    blocks.extend(repeat)
+    report["cells"] = summarize(blocks)
+    report["status"] = verdict(report["cells"], target, speed_slice=True, final=True)
+    for part in ("initial", "repeat"):
+        print(part, json.dumps(report[part]), flush=True)
+    return report
+
+
 def run(args, name, ref, ids):
     out = args.out / name
     builds = {"ref": ref, "fast": args.fast}
-    blocks = []
     target = args.target if name == "before" else None
     speed_slice = args.speed_slice and name == "before"
-    limit = 3 * args.blocks if args.gate else args.blocks
     with contextlib.ExitStack() as stack:
-        current = None
-        for block in range(limit):
+        current = url = None
+
+        def sample(block, order):
+            nonlocal current, url
             rows = []
-            for i, arm in enumerate(("ref", "fast", "fast", "ref")):
+            for i, arm in enumerate(order):
                 llmp = builds[arm] is None
                 if arm != current:
                     stack.close()
@@ -202,19 +234,16 @@ def run(args, name, ref, ids):
                     prompt = [1000 + k * args.slots] + ids[k + 1:k + n]
                     row.update(measure(url, llmp, prompt, args.gen, ref is None, args.slots))
                 rows.append(row)
-            blocks.append(rows)
-            print(name, block + 1, json.dumps(rows), flush=True)
-            if len(blocks) == args.blocks and args.gate and verdict(summarize(blocks), target, speed_slice=speed_slice) != "inconclusive":
-                break
-    results = summarize(blocks)
-    status = verdict(results, target, speed_slice=speed_slice, final=len(blocks) == limit) if args.gate else "measurement"
-    report = dict(blocks=blocks, cells=results, status=status)
+            print(name, order[0], block + 1, json.dumps(rows), flush=True)
+            return rows
+
+        report = compare_blocks(sample, target, gate=args.gate, speed_slice=speed_slice, initial=args.blocks)
     (out / "results.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
-    for key, x in results.items():
+    for key, x in report["cells"].items():
         print(f"{name} {key}: {x['ref']:.2f} -> {x['fast']:.2f} t/s, {x['ratio']:.5f}x "
               f"[{x['low']:.5f}, {x['high']:.5f}]", flush=True)
-    print(name, status, flush=True)
-    return status in ("measurement", "pass", "wide interval")
+    print(name, report["status"], flush=True)
+    return report["status"] in ("measurement", "pass", "wide interval")
 
 
 def main():

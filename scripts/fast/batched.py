@@ -42,36 +42,36 @@ def main():
         parser.error("depth and gen must be positive")
     args.out.mkdir(parents=True)
     ctx = 4 * (args.depth + args.gen)
-    blocks = []
-    for block in range(12):
+    builds = {"ref": args.before, "fast": args.fast}
+
+    def sample(block, order):
         samples = []
-        for pos, path in enumerate((args.before, args.fast, args.fast, args.before)):
+        for pos, arm in enumerate(order):
+            path = builds[arm]
             cmd = [path / "llama-batched-bench", "-m", args.model, "-c", str(ctx), "-t", "1", "-tb", "1",
                    "--device", "CUDA0", "-ngl", "all", "-fa", "on", "--fit", "off", "-b", "2048", "-ub", "512",
                    "-ctk", args.kv, "-ctv", args.kv, "-npp", str(args.depth), "-ntg", str(args.gen),
                    "-npl", "1,1,2,4", "--output-format", "jsonl"]
             if args.swa_full:
                 cmd.append("--swa-full")
-            log = args.out / f"{block}-{pos}.log"
+            prefix = "repeat-" if order[0] == "fast" else ""
+            log = args.out / f"{prefix}{block}-{pos}.log"
             with log.open("w") as out:
                 subprocess.run(cmd, env=bench.build_env(path), stdout=out, stderr=subprocess.STDOUT, check=True)
             samples.append(decode_rates(log.read_text(), args.depth, args.gen))
-        blocks.append(samples)
-        print(block + 1, samples, flush=True)
-        if len(blocks) in (4, 12):
-            cells = bench.summarize(blocks)
-            status = bench.verdict(cells, args.target, speed_slice=args.speed_slice, final=len(blocks) == 12)
-            if status != "inconclusive" or len(blocks) == 12:
-                break
-    report = dict(args=vars(args), host=socket.gethostname(), blocks=blocks, cells=cells, status=status)
+        print(order[0], block + 1, samples, flush=True)
+        return samples
+
+    report = bench.compare_blocks(sample, args.target, speed_slice=args.speed_slice)
+    report.update(args=vars(args), host=socket.gethostname())
     (args.out / "results.json").write_text(json.dumps(report, default=str, indent=2, allow_nan=False) + "\n")
-    for name, cell in cells.items():
+    for name, cell in report["cells"].items():
         slots = int(name[2:])
         a, b = cell["ref"], cell["fast"]
         print(f"C{slots} {a:.2f} -> {b:.2f} t/s, {a/slots:.2f} -> {b/slots:.2f} per sequence, "
               f"{cell['ratio']:.5f}x [{cell['low']:.5f}, {cell['high']:.5f}]")
-    print(status)
-    return int(status not in ("pass", "wide interval"))
+    print(report["status"])
+    return int(report["status"] not in ("pass", "wide interval"))
 
 
 if __name__ == "__main__":
