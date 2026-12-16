@@ -98,7 +98,11 @@ These scratch builds are **unmerged**. Results below are short screens unless a 
 
 See [custom CUDA kernel trials](custom-trials.md) for matched runs, individual components, launch counts, quality and rejected variants. On GB10 the Gemma 4 bundle with ordered attention gained 46.45% prefill. Fusing GEGLU and packing its output directly brought the combined gain to 58.90%. The Qwen4 F32 bundle gained 37.87%. On RTX 3080 Ti the paired Qwen3-8B Q4_0 path gained 7.52% prefill and 0.79% / 2.48% / 2.61% decode at C1 / C2 / C4. See below for the later Q4_0 control results.
 
-The [recurrent prefill trials](custom-trials.md#recurrent-prefill-on-qwen) reached +53.30% on Qwen4-35B-A3B and +21.76% on Qwen3.5-4B on GB10 with the earlier ho161 kernel in llama.cpp's arithmetic order. Adding the chunk kernel to the shared stack accounted for +7.99% and +11.11% respectively. On RTX 3080 Ti, ho161 lost 0.98% against that stack on Qwen3.5. An isolated revision gained 5.18% over the fork there. The GB10 figures do not cover the revision. The [Q4_0 pairing trial](custom-trials.md#q4_0-pairing-and-output-packing) passed its prefill target but lost Q8_0 decode and wall throughput, plus Q4_0 decode with two simultaneous requests. Keep the residual and decode packing results separate.
+The [Gemma follow-up](custom-trials.md#gemma-expert-fusion-on-the-current-base) isolates native MXFP4 tiles (+6.88% vs tb139), adding GEGLU (+3.92% vs the tiles) and then packing Q8_1 with expert index reuse (+2.24% vs the fused projection). Combined, those three changes gained 13.57% prefill vs upstream. The separate +47.80% bundle uses earlier kernels and lost 0.45% decode vs tb139 in two blocks.
+
+In the [recurrent prefill repeat](custom-trials.md#revised-recurrent-kernel-on-gb10), the revised kernel alone gained 13.61% on Qwen4-35B-A3B and 22.88% on Qwen3.5-4B against upstream on GB10. Adding it to the earlier fusion stack gained 8.68% and 12.76% respectively, for combined gains of 54.99% and 23.29% vs upstream. On RTX 3080 Ti the isolated revision gained 5.18% over tb139 on Qwen3.5. The older ho161 lost 0.98% against the stack there.
+
+The [Q4_0 pairing trial](custom-trials.md#q4_0-pairing-and-output-packing) passed its prefill target but lost Q8_0 decode and wall throughput, plus Q4_0 decode with two simultaneous requests. Keep the residual and decode packing results separate.
 
 ### NVFP4 decode on RTX 3080 Ti
 

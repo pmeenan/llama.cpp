@@ -29,6 +29,28 @@ The ordered attention patch (`mx116/replay.patch`) preserves upstream key order.
 
 Two traces help prioritize further work. For one 4096-token Gemma prompt, g116p launched 2109 kernels, including 197 Q8_0 tiled products. llmp launched 1466. Summed kernel times were close at 844.87 and 846.40 ms, but attention, mask and RoPE accounted for 140.19 and 85.21 ms respectively. These are separate profiles, with overlaps and gaps. Use interleaved server runs to measure parity.
 
+### Gemma expert fusion on the current base
+
+On spark, `replay253/measure.sh` ran separate `mx` and `mxmore` screens of Gemma 4 26B A4B IT MXFP4_MOE on fast `3faaf76b9` (tb139). Each used two mirrored blocks of `batch75/quick.py` at C1, 4096 input tokens, 17 outputs, batch and microbatch 4096, F16 cache and FlashAttention. The first C1 pass was warmup. Each row below gives mean rates and the geometric mean of paired prefill ratios. The last column gives the change against the named build and the range across blocks.
+
+| First screen | Prefill t/s | Decode t/s | Prefill vs upstream | Incremental prefill |
+| --- | ---: | ---: | ---: | --- |
+| Upstream | 3504.29 | 47.65 | | |
+| tb139 | 3504.43 | 56.14 | 0.00% | |
+| Native MXFP4 expert tiles (n154) | 3745.57 | 56.13 | +6.89% | +6.88% vs tb139 (+6.85 to +6.91%) |
+| Fuse GEGLU (ng204) | 3892.48 | 56.13 | +11.08% | +3.92% vs n154 (+3.72 to +4.12%) |
+| Pack Q8_1 and reuse expert indices (np204) | 3979.84 | 56.10 | +13.57% | +2.24% vs ng204 (+2.09 to +2.40%) |
+| Parallel post-norm (p156) | 3589.56 | 56.10 | +2.43% | +2.43% vs tb139 (+2.39 to +2.47%) |
+| Ordered attention (fo163) | 3695.19 | 56.12 | +5.45% | +5.44% vs tb139 (+5.25 to +5.63%) |
+| Pipeline ordered attention (fp163) | 3723.39 | 56.05 | +6.25% | +0.76% vs fo163 (+0.73 to +0.79%) |
+| Earlier combined kernels with pipelined attention (pp163) | 5179.49 | 55.89 | +47.80% | +47.80% vs tb139 (+47.51 to +48.09%) |
+
+The pp163 build uses the earlier expert and dense products, paired gate and up projections, dense GEGLU fused into Q8_1 packing, direct scale lookup, shared activation preparation, parallel post-norm and pipelined attention. The ng204 and np204 patches fuse work on the expert path and are absent from pp163. Its decode throughput was 0.45% below tb139 across the two blocks (-0.61% and -0.29%). Isolate the paired projections, dense GEGLU and shared activation preparation before attributing the combined gain.
+
+In the second screen, upstream and tb139 gave 3498.72 and 3500.37 prefill t/s. Direct expert scale lookup with its guard (si153) gave 3831.62 (+9.51% vs upstream). Q8_0 dense products alone (d155) gave 3598.10 (+2.84% vs upstream). Adding them to the native expert tiles and parallel post-norm (np157 -> dn160) raised throughput from 3870.57 to 3994.14 t/s (+3.19% against np157, +14.16% against upstream).
+
+The isolated trials use llmp `c252511d0` under `src/kernels/ggml/`, including `mxfp4_mxfp8_mma.cu`, `q4k_q80_int8_mma_common.cuh`, `llmp_fused.cu`, `rms_norm_order.cuh` and `fattn_owner_{range,kernel}.cuh`. The earlier combined trial also uses the sources listed above. These two timing screens establish neither quality nor a release gate.
+
 ### Attention quality
 
 On the initial four chat-formatted 4096-token chunks, perplexity was 22.0270 for g97p and 21.6055 for g116p. On 48 further paired chunks it was 27.58948 and 27.57315. Each trial won 24 of those chunks. The difference was +0.059% for g97p, with a paired bootstrap 95% interval of -0.310% to +0.434%. Across all 52 chunks (106444 scored targets), the difference was +0.203%, or +0.002033 nats per token. The 95% interval was -0.177% to +0.588%. The larger sample does not establish a material loss. The chat-formatted point estimate exceeds the screening limit.
@@ -86,9 +108,30 @@ On spark-b, `gdn143/study.sh "" joined161 brief ha161 ho161 hg161 hc161` ran the
 
 The Qwen4 change of -0.01381 nats/token and almost all the observed decode gain were already present in ha161. The two llmp arithmetic variants raised Qwen4 loss by 0.0048 and 0.0120 nats/token against ho161, while lowering Qwen3.5 loss. Carry the llama.cpp order into the isolated test. Check both models over more text before choosing on quality.
 
+### Revised recurrent kernel on GB10
+
+On spark-b, `integ240/gdn.sh "" gb` repeated both full models in a single comparison per model with the previous fork, the earlier builds and a revised 16-row kernel. The revision uses the eligibility check of the stock MMA implementation. The ranges span three mirrored blocks.
+
+| Model | Build | Prefill t/s | Decode t/s | Prefill vs upstream | Incremental prefill |
+| --- | --- | ---: | ---: | ---: | --- |
+| Qwen4-35B-A3B | Upstream | 2572.76 | 51.09 | | |
+| | tb139 | 2582.05 | 52.57 | +0.36% | |
+| | Revised kernel alone (k214) | 2922.94 | 52.46 | +13.61% | +13.20% vs tb139 (+12.88 to +13.64%) |
+| | ha161 | 3669.16 | 52.38 | +42.62% | |
+| | Revised kernel on ha161 (kh214) | 3987.63 | 52.40 | +54.99% | +8.68% vs ha161 (+8.30 to +8.94%) |
+| | Earlier kernel on ha161 (ho161) | 3969.36 | 52.26 | +54.28% | +8.18% vs ha161 (+7.59 to +8.58%) |
+| Qwen3.5-4B | Upstream | 5166.29 | 46.87 | | |
+| | tb139 | 5177.20 | 47.65 | +0.21% | |
+| | k214 | 6348.52 | 47.54 | +22.88% | +22.62% vs tb139 (+21.93 to +23.43%) |
+| | ha161 | 5648.51 | 47.57 | +9.34% | |
+| | kh214 | 6369.43 | 47.52 | +23.29% | +12.76% vs ha161 (+12.32 to +13.65%) |
+| | ho161 | 6337.68 | 47.56 | +22.68% | +12.20% vs ha161 (+12.16 to +12.24%) |
+
+On Qwen4, perplexity at 512 tokens was 8.8346 for upstream, tb139 and k214, and 8.7134 for ha161, kh214 and ho161. On Qwen3.5 all six builds gave 17.1868. The short test leaves quality at the timed microbatch open. Qwen4 traces recorded 150 chunk calls in each revised build. The GB10 checks passed all 11 cases with fusion enabled and disabled on tb139, k214 and kh214. At each of 16, 32, 48 and 64 value heads, 16 of 60 reset and output cases took the fused path in each revision and matched the reference exactly.
+
 ### RTX 3080 Ti isolation
 
-`integ214/screen.sh x- rtx` measured a revised 16-row kernel on Qwen3.5-4B Q8_0. This version uses the stock MMA eligibility check. The GB10 table above measures the earlier ho161 implementation. It gives no result for the revised k214 or kh214. All arms printed perplexity 17.1617. The range in parentheses spans the three paired block ratios. It is not a confidence interval.
+`integ214/screen.sh x- rtx` measured the same revised kernel on Qwen3.5-4B Q8_0. All arms printed perplexity 17.1617. The range in parentheses spans the three paired block ratios.
 
 | Build | Prefill t/s | Prefill comparison | Decode comparison |
 | --- | ---: | --- | ---: |

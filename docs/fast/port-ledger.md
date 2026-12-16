@@ -138,7 +138,7 @@ Section 1 covers the patches on top of ggml. Track the separate llmp kernels in 
 
 The [custom CUDA trials](custom-trials.md) separate native expert products, ordered attention, hyperconnection reductions and paired projections from their combined results. They include paths that ran and lost speed or accuracy.
 
-The [GDN trials](custom-trials.md#recurrent-prefill-on-qwen) isolate the contribution of a chunk kernel from the convolution and gate it absorbs. The [attention scan](custom-trials.md#skipping-masked-attention-blocks) still needs checks on fallback shapes, full masks and slice decode. Hold the [paired Q4_0 prefill trial](custom-trials.md#q4_0-pairing-and-output-packing) after the confirmed RTX control losses. The [TriLM width comparison](custom-trials.md#trilm-prefill-at-four-slots) measures repeated weight conversions at four slots.
+The [Gemma expert tests](custom-trials.md#gemma-expert-fusion-on-the-current-base) separate native products, GEGLU and direct packing. Keep the earlier combined kernels separate from that sequence. The [GDN trials](custom-trials.md#revised-recurrent-kernel-on-gb10) now cover the isolated and combined chunk kernels on both full GB10 models. Check quality at the timed microbatch and confirm server timings. The [attention scan](custom-trials.md#skipping-masked-attention-blocks) still needs checks on fallback shapes, full masks and slice decode. Hold the [paired Q4_0 prefill trial](custom-trials.md#q4_0-pairing-and-output-packing) after the confirmed RTX control losses. The [TriLM width comparison](custom-trials.md#trilm-prefill-at-four-slots) measures repeated weight conversions at four slots.
 
 ### Scheduling and CUDA graphs
 
