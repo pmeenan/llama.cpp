@@ -67,6 +67,25 @@ One forward and one reverse pass of `llama-batched-bench`, F16 KV, FlashAttentio
 
 At 512, the fused gate/up path alone gave +22.92% on Qwen at C4. A separate 512-token server capture showed 885 -> 693 launches in a typical C4 Qwen decode step. This includes 248 -> 0 separate scaling kernels, 64 -> 0 `quantize_q8_1` launches and 184 new MMA activation packs. One `quantize_mmq_few_q8_1` launch remained in each build. Llama went from 868 to 676 launches. These are kernel counts. They do not measure DRAM traffic. Single-sequence perplexity over four 512-token chunks with microbatch sizes 2 / 4 gave mean negative log likelihood changes of -0.00035 / -0.00033 nats per token on Qwen and -0.00081 / -0.00087 on Llama. A 1024-token Qwen screen with 96 decode steps on RTX 4080 SUPER gave -0.70% / -0.94% at C2 / C4. Check where the added work outweighs the gain before selection.
 
+#### Fold scales and reuse activations
+
+An alternative keeps the existing Q8_1 integer dot product. It converts the packed E4M3 scales in registers, then folds each output scale into the final store. The third trial shares the gate and up activation pack and computes SwiGLU in the same kernel. The rows below are cumulative. Each column gives aggregate decode t/s for one forward and reverse sweep at depth 1024, 64 generated tokens, F16 KV. The Qwen3.5-4B fixture has 248 missing unit scales restored. All arms use the same file.
+
+| RTX 3080 Ti, model and changes | C1 | C2 | C4 | C8 |
+| --- | ---: | ---: | ---: | ---: |
+| Llama 3.1 8B, upstream | 134.76 | 229.01 | 342.84 | 449.40 |
+| Convert scales in registers | 135.06 | 239.42 | 374.64 | 539.41 |
+| Also fold output scales | 135.28 | 253.21 | 384.27 | 526.62 |
+| Also pair gate and up at C2-C4 | 135.22 | 246.75 | 425.85 | 526.68 |
+| Qwen3.5, upstream | 191.29 | 281.37 | 382.50 | 426.93 |
+| Convert scales in registers | 206.08 | 363.92 | 522.28 | 704.32 |
+| Also fold output scales | 206.04 | 393.64 | 552.20 | 700.66 |
+| Also pair gate and up at C2-C4 | 206.06 | 383.66 | 621.18 | 701.61 |
+
+At C4 the stack gained 24.2% on Llama and 62.4% on Qwen. Pairing lost ground to folding alone at C2. The fold lost ground to scale conversion alone at C8. A separate Qwen C4 trace of an earlier paired integer implementation counted 885 -> 573 launches, removing 248 scale passes and 32 each of the separate projections and gated activations. It still ran 64 Q8_1 packs.
+
+On GB10 the earlier small-matrix trial on Qwen lost 21.96% at C4 (266.71 -> 208.13 t/s). Keeping the ordinary dot product and folding scales instead gave 276.57 t/s (+3.70%). Keep these paths separate when evaluating the benefit of individual changes.
+
 ### Routed prefill on GB10
 
 One 4096-token prompt and 17 generated tokens, four paired blocks. The wide configuration uses batch and microbatch 4096. The first comparison changes both the kernel and the batch sizes from upstream defaults (2048 / 512). The second holds the sizes fixed and compares to the same scratch build without the change. The two gains overlap.
@@ -79,6 +98,42 @@ One 4096-token prompt and 17 generated tokens, four paired blocks. The wide conf
 At matched default sizes, the Qwen trial changed prefill by -0.09% [-0.45%, +0.27%] and the Gemma trial by +7.20% [+6.46%, +7.95%] against their respective scratch controls.
 
 The Qwen decode loss versus defaults had a 95% interval of [-1.19%, -0.30%]. The matched-size interval included zero. Qwen used the 0025 code base. The Gemma control also included trial KV, Lightning Indexer and ternary changes. Keep those dependencies out of an individual claim until isolated. Smaller Gemma 4 E2B runs lost prefill throughput with a wider batch.
+
+#### Qwen4 expert and hyperconnection fusions
+
+The Qwen4-35B-A3B Q8_0 stack combines llmp's packed gather and expert tiles with reductions and hyperconnection (HC) operations. The HC kernels come from llmp `52d11ae8d` and the packed tiles from `c80403980`. Each row has its own unmodified llama.cpp control. Same protocol as above, with four paired blocks at each batch setting.
+
+| Stack | Prefill t/s at matched 4096 / 4096 | Change (95% interval) | Prefill t/s vs 2048 / 512 defaults |
+| --- | --- | --- | --- |
+| Packed gather, expert tiles, reductions, HC fold and post, gated delta net and host checkpoint changes | 2393.54 -> 3145.45 | +31.41% [+30.75%, +32.08%] | 1706.88 -> 3144.78 (+84.24%) |
+| Also keep down projections in BF16 | 2400.10 -> 3250.94 | +35.45% [+34.88%, +36.02%] | 1708.13 -> 3257.74 (+90.72%) |
+| Also fuse HC preparation with expert reduction or post-processing | 2397.33 -> 3737.78 | +55.91% [+55.20%, +56.63%] | 1707.89 -> 3740.42 (+119.01%) |
+
+The last build decoded at 50.30 vs 49.97 t/s at matched sizes. The interval included parity. Traces counted 304 combined expert and HC tiles, 312 HC and post-processing tiles and 16 initial tiles per request. These rows rank experiments only. A cancellation test exposed a sign change in the BF16 path. A nested view could read skipped rows in the HC fusion. The narrower reader check passed the alias test on RTX 4080 SUPER. Retest with the guard and full precision before selecting a patch.
+
+### Ternary GPU placement on RTX 3080 Ti
+
+TriLM 1.1B, TQ1_0 and a lossless repack into TQ2_0. Both represent the same weights. Upstream put 71.04 MiB of model data on CUDA. The trial raised this to 265.96 / 309.27 MiB, respectively. The gains include avoiding CPU fallback. The trial also contains the Lightning Indexer candidate, which TriLM does not use.
+
+| Format | Single request prefill t/s | Fixed decode C1 / C2 / C4 | Concurrent server decode at 1 / 2 / 4 requests |
+| --- | --- | --- | --- |
+| TQ1_0 | 38.23 -> 5108.95 | 17.08x / 24.46x / 27.33x | 14.40x / 21.12x / 26.50x |
+| TQ2_0 | 88.28 -> 4349.40 | 9.86x / 13.10x / 13.73x | 8.49x / 11.68x / 13.13x |
+
+Ratios use unmodified llama.cpp at the same concurrency. Prompts have 64 tokens. The fixed test generates 32 tokens per sequence and server requests generate 33. Short contexts leave long-context speed and quality open.
+
+### Separating history prediction from kernel gains
+
+RTX 3080 Ti, Q8_0, one request, 1024 input and 128 output tokens. Three samples after warmup. These are llmp measurements against upstream for phase 2 attribution. The fresh prompts use distinct corpus windows, with the final 32 token IDs checked for reuse. The rates are median decode t/s.
+
+| Model | Prompts | Upstream | llmp history off | llmp 15 history rows |
+| --- | --- | ---: | ---: | ---: |
+| MiniCPM5 2B | Repeated | 224.4 | 226.8 | 382.1 |
+| MiniCPM5 2B | Fresh | 225.2 | 231.0 | 398.5 |
+| Granite 4.2 8B | Repeated | 80.8 | 81.8 | 645.3 |
+| Granite 4.2 8B | Fresh | 80.8 | 80.4 | 80.7 |
+
+Across the whole run, including warmup, priming and one-token probes, Granite accepted 284 of 339 proposed tokens on repeated inputs and 29 of 75 on fresh windows. A kernel comparison should disable prediction on both sides. When evaluating the predictor, report both prompt patterns.
 
 ## Selecting future patches
 
