@@ -147,35 +147,52 @@ Section 1 covers the patches on top of ggml. Track the separate llmp kernels in 
 | `engine/wave_composer.cc`, `planner/owner_products.cc`, `kernels/ggml/mul_mat_q.cu` | [Dense activation sharing](dispatch-trials.md#activation-and-sampling-trials) gave +1.65% Qwen3 prefill on GB10. Check scratch size, lifetime and graph reuse. |
 | `kernels/ggml/norm_fused.cu`, `kernels/ggml/llmp_fused.cu`, `kernels/ggml/rms_norm_order.cuh` | [Explicit F32 FMA](dispatch-trials.md#activation-and-sampling-trials) preserved short Gemma 4 E2B NLL on both RTX GPUs. Check GB10. Two other rounding choices missed the limit. |
 | `execution/sampling.cc`, `kernels/ggml/llmp_ops.cu` | [Keep existing sampling](dispatch-trials.md#activation-and-sampling-trials). Wide ARGMAX won in isolation. Short controls and split top-k lost speed. Verify mixed-slot probabilities. |
+| `kernels/ggml/hc_norm.cc`, `kernels/ggml/llmp_fused.cu`, `kernels/ggml/lower.cc` | [Qwen4 L2 tiling](dense-trials.md#sharing-work-and-l2) spans two projections and a fold. The RTX 3080 Ti budget is too small for both matrices. Check the complete chain separately from 0014. |
+| `kernels/ggml/capabilities.cc`, `kernels/ggml/measured_ranks.h` | [Row dispatch](dense-trials.md#few-rows-and-prefetch) already sends eligible Qwen3 Q8_0 products to few-row MMQ at two columns on GB10 and five on RTX 3080 Ti. Check exact shapes and launches before adjusting cutoffs. |
 
-[Architecture trials](dispatch-trials.md#architecture-specific-follow-ups) cover gated delta net, absorbed MLA, Qwen4 sparse attention and Kimi Delta Attention. Direct history writes and compact Qwen4 lists warrant independent tests. The MLA C4 and Kimi fallback losses remain open.
+### Dense matrix products
+
+[Integer matrix trials](dense-trials.md#integer-matrix-products) compare the asynchronous kernels with llama.cpp's MMQ. Paths are relative to llmp `src/kernels/ggml/` at `c80403980`.
+
+| llmp source | Outcome |
+| --- | --- |
+| `q4k_q80_int8_mma.cu`, `q4k_q80_int8_mma_common.cuh` | Initial Q8_0 trial missed GB10 quality. Preserving scale and partial sum order gave Qwen3 prefill +5.45% on RTX 3080 Ti and +4.56% on RTX 4080 SUPER in historical comparisons. Verify GB10 speed, fallback controls and current dispatch. |
+| `q2k_q3k_int8_mma.cu` | Check Q2_K at real down projection shapes. One Q3_K square sample at 4096 columns gave 0.750 on RTX 4080 SUPER. |
+| `q4k_q80_int8_mma.cu`, `q5k_q6k_int8_mma.cu`, `iq4_int8_mma.cu` | Keep ordinary dispatch. Q4_K results changed sign with shape and device. The multi-type trial missed Gemma 4 E2B quality on GB10. Verify eligible Q5 and IQ4 calls separately. |
 
 ### Decode products
 
-[Decode coverage](decode-coverage.md) maps the weight formats to models, gives the measurements behind these decisions and lists the remaining tests. Paths are relative to llmp `src/kernels/` at `02315a7c5`.
+[Decode coverage](decode-coverage.md) maps weight types to observed models. [Dense product trials](dense-trials.md) give the follow-up comparisons. Paths are relative to llmp `src/kernels/` at `c80403980`.
 
 | llmp source | Fork location under `ggml/src/ggml-cuda/` | Status |
 | --- | --- | --- |
-| `ggml/vecq.cu`, `ggml/mmvq_rows.cu` | `mmvq.cu`, `mmq-few.cu` | All 21 types exercised. Reject the broad Q4_K dispatch and the unconditional four-row warp. Check narrower schedules, routed products and inline prefetch separately. |
+| `ggml/vecq.cu`, `ggml/mmvq_rows.cu` | `mmvq.cu`, `mmq-few.cu` | All 21 types exercised. Reject broad Q4_K dispatch. The narrower four-column warp trial changed Gemma 4 E2B fixed C4 by +9.75% on RTX 3080 Ti and -1.35% on GB10. Check inline prefetch, routed reads and 9-16 columns. |
+| `ggml/mmvq_rows.cu` | `mmvf.cu` | [F16 and BF16 streaming](dense-trials.md#floating-point-vectors) helped short dot products in isolation. Some long dot products lost speed. Check selected model paths and F16 accumulation. |
 | `ggml/l2_prefetch.cu` | CUDA graph launch and `mmvq.cu` | Reject the separate stream for attention output weights. Use [inline prefetch with 0009](mmvq-pdl.md) for eligible dense products. |
 | `decode/i16_products.cu` | `quantize.cu`, `mmvq.cu` | Reject the tested Q8_0 producer and schedule combination. |
-| `decode/decode_q8_0.cu`, `decode/decode_iq1.cu` | `mmvq.cu`, `mmvf.cu`, `mmq-few.cu` and fallback products | Check direct inputs, low-bit and ternary products. |
+| `decode/decode_q8_0.cu`, `decode/decode_iq1.cu`, `decode/decode_iq1_pipe.cu` | `mmvq.cu`, `mmvf.cu`, `mmq-few.cu` and fallback products | Check direct F32 inputs for Q8_0 and IQ1_M. Q1_0 and native Q2_0 improved on wide outputs with transposed packs. Narrow controls lost speed. Check real models and ternary products separately. |
 
 ### Architecture-specific blocks
 
-The last column gives the fork counterpart in `ggml/src/ggml-cuda/`.
+[Architecture trials](architecture-trials.md) give the workloads, controls and limits. Paths are relative to llmp `c80403980` under `src/kernels/ggml/` and the fork under `ggml/src/ggml-cuda/` unless qualified. These are experimental results.
 
-| Block | Families | llmp kernel | llama.cpp counterpart at the fork head |
+| Block | Fork families or callers | llmp source | Fork comparison and disposition |
 | --- | --- | --- | --- |
-| Gated DeltaNet | qwen35, qwen35moe, clef, qwen4exp | `gdn_chunked.cu` and fused `gdn_*` ops | `gated_delta_net.cu`, `gated-delta-net-mma.cu`, and fused GDN chains |
-| Mamba-2 state-space scan | nemotron_h | `ssm_chunked.cu` | `ssm-scan.cu`, `ssm-conv.cu` |
-| Hyper-connections ("hc", Sinkhorn mix) | deepseek4, qwen4exp, glm5_next | `sinkhorn.cu`, `sinkhorn_corridor.cu` | `dsv4-hc.cu`, with fused pre/post weights |
-| Compressed-KV attention and the lightning indexer | deepseek4 | `mqa_sparse.cu`, `ds4_attention.cu` (ds4 origin, MIT) | `lightning-indexer.cu` (see patch 0031) |
-| Sparse top-k attention (QSA) | qwen4exp | `qsa_sparse.cu` | K/V row lists in flash attention (#33007) |
-| MLA attention | deepseek2, mistral4, kimi-linear, glm5_next | `fattn_mla_decode.cu`, `fattn_mma_mla.cu` | The MMA flash attention has an MLA case (K and V share data, `fattn-mma-f16.cuh`); no separate MLA kernel found |
-| Kimi Delta Attention | kimi-linear, glm5_next | `kda.cu` | `gated_delta_net.cu`: the op takes a per-channel gate, which `ggml.h` labels KDA |
-| Looped stage, relative-position bias | inkling2_loop | block-mix ops, `biased_attn.cu` | `inkling2.cu`, with a fused relative-position bias |
-| Gated short convolution | lfm2, lfm2moe | `gated_short_conv` | Not determined |
+| Gated DeltaNet | qwen35, qwen35moe, clef, qwen4exp | `llmp_fused.cu`, `gdn_chunked.cu` | [Direct four-tap history](architecture-trials.md#recurrent-state) in `ssm-conv.cu` matched full Qwen4 GB10 NLL. RTX 4080 SUPER slice prefill +2.85% at C1 vs upstream. Verify against previous fast. Clef omits the store. Park the 32-token recurrence. |
+| Mamba-2 | nemotron_h, nemotron_h_moe, mamba2 | `ssm_chunked.cu`, `llmp_fused.cu` | [Nano 9B](architecture-trials.md#recurrent-state) width 80 excludes the combined convolution plus scan. Keep cuBLAS SSD in `ssm-scan.cu`. Check short F32 scan and biased history at model level. |
+| Kimi Delta Attention | kimi-linear, glm5-next | `kda.cu` | [Vector gate](architecture-trials.md#recurrent-state) in `gated_delta_net.cu`. Both chunk builds failed edge decay and lost Kimi slice prefill. Check the separate F32 step and GLM5 Next. |
+| LFM2 gated convolution | lfm2, lfm2moe | `src/components/short_conv.cc`, `llmp_ops.cu` | [Three taps](architecture-trials.md#recurrent-state) in `ssm-conv.cu` for `src/models/lfm-base.cpp`. Full LFM2.5-8B-A1B GB10 NLL +0.0023629 at microbatch one. Keep existing graph. |
+| Absorbed MLA | deepseek2, mistral4, kimi-linear, glm5-next | `fattn_mla_decode.cu`, `fattn_mma_mla.cu`, `mla_kv_prep.cu` | [GLM](architecture-trials.md#absorbed-mla) D576/V512 in `fattn.cu` gained C1 and lost C4 on GB10. Two revised schedules missed long NLL. Check latent preparation and other widths. |
+| DeepSeek compressed attention | deepseek4 | `mqa_fast.cu`, `mqa_sparse.cu`, `fattn_owner_common.cu`, `outa.cu`, `ds4_attention.cu` | [1x64 sparse](architecture-trials.md#sparse-attention-and-per-layer-embeddings) missed full DeepSeek GB10 NLL. Test aliased reads and dense split. Literal ds4 HCA is benchmark-only. See [0031](attention-trials.md#0031-lightning-indexer). |
+| Sinkhorn | deepseek4, glm5-next, qwen4exp | `sinkhorn.cu`, `sinkhorn_corridor.cu` | [DeepSeek slice](architecture-trials.md#sparse-attention-and-per-layer-embeddings) post variants missed NLL. No resolved combine or pre-normalization gain over `dsv4-hc.cu`. Track Qwen4 separately. |
+| Qwen4 sparse attention | qwen4exp | `qsa_sparse.cu`, `llmp_fused.cu` | [Four-query gather](architecture-trials.md#sparse-attention-and-per-layer-embeddings) lost to the existing grouped lists. Check compact lists, pooling, selected rows and split decode independently. |
+| Qwen4 per-layer embedding | qwen4exp | `src/components/ple.cc`, `llmp_ops.cu`, `llmp_fused.cu` | [IQ4_NL lookup](architecture-trials.md#sparse-attention-and-per-layer-embeddings) in `getrows.cu` gave no resolved speed gain with changed placement. Verify paired convolution at microbatch one. |
+| Grouped attention | gemma4, qwen3 | `fattn_owner_common.cu`, `fattn_mma.cu` | [Keep F16 MMA grouping](architecture-trials.md#grouped-attention-and-packed-caches). Gemma 4 E2B and Qwen3-1.7B lost C1 decode on RTX 4080 SUPER. |
+| FlashAttention-2 prefill | gemma4, qwen3 | `fa2_prefill.cu`, `fa2_prefill_kernels.cu` | [Native MMA trial](architecture-trials.md#grouped-attention-and-packed-caches) missed Qwen3 and Gemma NLL. Keep current dispatch. Preserve FlashAttention BSD-3-Clause notices on derived work. |
+| Packed KV reads | qwen3 | `fattn_vec_quant.cu`, `kv_fp8.cu` | [Qwen3-8B Q8_0 KV](architecture-trials.md#grouped-attention-and-packed-caches) C4 gained 8.64% on RTX 4080 SUPER. Broad prefill lost speed and missed NLL. Check short queries and the separate two-stage reader. |
+| Embeddings and projectors | gemma4, gemma-embedding2 | `llmp_fused.cu`, `stateless_attn.cu`, `src/components/per_layer.cc` | [Vectorized casts](architecture-trials.md#encoders-and-speech) in `cpy.cu` improved two BF16 Gemma projector rates on both RTX GPUs. Check current builds and packed sequence isolation. |
+| Audio and speech | gemma4, qwen3tts, kokoro | `attention_f32.cu`, `media_ops.cu`, `conv2d_tiled.cc` | [Operator checks](architecture-trials.md#encoders-and-speech) cover depthwise and transposed convolutions. Gemma audio, Qwen3-TTS and Kokoro model checks remain open. |
+| Looped stage and relative position bias | inkling2_loop | `llmp_ops.cu`, `biased_attn.cu` | Check the existing `inkling2.cu` bias fusion, the two output gates and the short convolution separately. |
 
 ### Quantized cache writes
 

@@ -156,6 +156,20 @@ The server used one request, F16 KV, FlashAttention and normally four ABBA block
 | Four-tap convolution, Qwen4-35B-A3B Q8_0 | GB10 | 4096 / 17 wide | Prefill | +2.89 [+2.64, +3.13] | - | Isolate history stores from replay. |
 | Absorbed MLA, GLM | GB10 | 8064 / 97 | Decode | +3.93 [+3.48, +4.38] | - | Fixed C4 lost 1.83% in 11 completed blocks. |
 
+### Dense products and architecture trials
+
+These screens use the 0025 runtime as the control. They do not establish a gain on the current fork. Follow the linked measurements for shapes and quality checks.
+
+| Change | Workload | GPU | Change vs control | What to verify |
+| --- | --- | --- | --- | --- |
+| [Two-stage Q8_0 tiles](dense-trials.md#integer-matrix-products) | Qwen3-1.7B prefill | GB10 | +18.04% | NLL increased by 0.002161. Reject this version. |
+| Same | Qwen3-1.7B prefill | RTX 3080 Ti | +7.13% | NLL decreased by 0.002221. |
+| [Preserve scale and partial sum order](dense-trials.md#integer-matrix-products) | Qwen3-1.7B prefill | RTX 3080 Ti / 4080 SUPER | +5.45% / +4.56% | Check GB10 and interaction with 0029. |
+| [Independent Q4_K warps](dense-trials.md#few-rows-and-prefetch) | Gemma 4 E2B C4 decode, 4096 tokens | GB10 / RTX 3080 Ti | -1.35% / +9.75% | Reject this schedule. Check sharing the weight across columns. |
+| [Two-stage Q4_0 cache reads](architecture-trials.md#grouped-attention-and-packed-caches) | Qwen3-8B Q4_0 decode, 17 outputs | RTX 4080 SUPER | +1.65% | Windowed operator lost speed. Compare with 0024. |
+| [Vectorized casts](architecture-trials.md#encoders-and-speech) | Gemma 4 E2B BF16 projector | RTX 3080 Ti / 4080 SUPER | +2.26% / +4.23% | Isolate cast savings from encoder graph changes. |
+| Same | EmbeddingGemma 2 BF16 projector | RTX 3080 Ti / 4080 SUPER | +2.33% / +3.48% | Check packed inputs independently. |
+
 ## Selecting future patches
 
 Screen related llmp kernels, fusions and dispatch together. Use traces to verify the active path and count the work removed. Remove one component at a time from a winning bundle. Record the full result once and mark any joint dependency. A change in batch size, precision, cache policy or prompt reuse needs a matched control. Keep exploratory numbers separate until the quality and speed gates pass.

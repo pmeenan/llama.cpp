@@ -48,8 +48,9 @@ Exit when all 25 patches have a disposition with evidence, including the existin
 
 - [x] Map the vector weight types to [observed decode workloads](decode-coverage.md). Keep kernel selection and model speed as separate checks.
 - [x] Compare [Q8_0 and Q4_0 cache writes](cache-stores.md) with serial block quantization and check the stored bytes.
-- [ ] Compare llmp's integer tensor-core products, few-row kernels, prefetch, L2 tiling and F16/BF16 vector products with the current MMQ, MMVQ and MMVF choices.
-- [ ] Evaluate grouped and sparse attention, split-KV MLA, mask construction, FlashAttention-2 prefill and MoE routing and expert kernels. Resolve [question 12](features.md#open) per applicable low-precision family without CUTLASS.
+- [ ] Repeat the [dense product trials](dense-trials.md) on the current fork. Check Q8_0 accumulation, eligible low-bit shapes, few-row selection, inline prefetch, L2 tiling and short F16 / BF16 vectors.
+- [x] Compare [grouped attention, split-KV MLA, FlashAttention-2 prefill, recurrent layers and encoders](architecture-trials.md) with existing dispatch.
+- [ ] Verify the remaining sparse attention, mask, encoder and packed cache cases in the [architecture trials](architecture-trials.md). Check MoE routing and expert kernels. Resolve [question 12](features.md#open) per applicable low-precision family without CUTLASS.
 
 Exit with an itemized ledger covering [the confirmed families](features.md#phase-1---faster-paths-for-the-formats-llamacpp-already-runs), measurements on selected paths and reasons for exclusions.
 
