@@ -248,4 +248,6 @@ These screens use the 0025 runtime as the control. They do not establish a gain 
 
 ## Selecting future patches
 
+Use the [phase-wide inventory and ranking](plan.md#order-of-work-in-every-phase) to choose the next change. Compare [absolute rates and remaining headroom](measurements.md#ranking-and-combined-throughput) on the same workload. Entries above span different builds and settings and cannot be added together.
+
 Screen related llmp kernels, fusions and dispatch together. Use traces to verify the active path and count the work removed. Remove one component at a time from a winning bundle. Record the full result once and mark any joint dependency. A change in batch size, precision, cache policy or prompt reuse needs a matched control. Keep exploratory numbers separate until the quality and speed gates pass.

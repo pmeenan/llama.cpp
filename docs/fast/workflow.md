@@ -4,6 +4,12 @@ How AI agents and the owner collaborate on the `fast` branch. Complements the fo
 
 This is a single-developer fork that feeds upstream pull requests and may be used by others. The process is sized for that: the default path from idea to commit is **one agent builds, a second agent reviews, the main agent commits** (D-005).
 
+## Before the loop
+
+Follow the [phase-wide order of work](plan.md#order-of-work-in-every-phase) (D-027). First make quick scratch ports across all milestones in the active phase. Use steps 1 and 2 of [Test order](#test-order) for these screens. Do only enough work to establish selection, detect bad output and estimate impact. Record blocked trials and move on. Keep the known failures visible.
+
+Measure [combined throughput](measurements.md#ranking-and-combined-throughput) and rank the whole inventory before spending time on production fixes, tuning, long tests or reviews of candidate code. At each handoff record the current stage, gaps and next comparison in the plan or its linked inventory. Once ranked, apply the loop to the largest remaining opportunity first, then recheck the ranking.
+
 ## The loop
 
 Update [measured wins by patch](wins.md) with each accepted optimization. Include the upstream and incremental results, affected workloads, quality, review status and dependencies. Keep combined gains separate from individual gains. Use the commit subject until the hash is available.

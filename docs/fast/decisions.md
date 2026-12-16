@@ -15,6 +15,18 @@ Decision / Context / Consequences / Reopen if
 
 ---
 
+## D-027: Measure and rank the whole phase before polishing ports  (2026-12-16, status: accepted)
+
+**Decision.** The owner wants quick imports and measurements across the whole phase first. Record an impact estimate for each applicable optimization, measure compatible changes together and rank the remaining opportunities across milestones. Only then spend time on production correctness work, tuning, full qualification and landing, highest impact first.
+
+**Context.** Deep work on the first promising ports left large parts of the inventory without comparable measurements. Multiple optimizations can remove the same work. Adding individual gains overstates the available improvement.
+
+**Consequences.** Track upstream, current fork and combined trial rates on matched workloads, with llmp alongside where comparable. Use the combined result as the measured upper-end target for that set of trials. Show missing coverage and failed checks. Refresh the ranking as changes land. Screens never qualify a port or relax a gate.
+
+**Reopen if** the owner changes the order of work or the basis for ranking it.
+
+---
+
 ## D-026: Accept one Q4_0 decode tradeoff on the same request  (2026-12-16, status: accepted, amends D-020)
 
 **Decision.** The owner accepts the [observed loss in early decode](q4-projections.md#server-check-of-the-narrower-rule) for the paired Q4_0 prefill kernel on RTX 3080 Ti, provided the same requests gain both prefill and wall throughput and all other checks pass. This covers only Qwen3-8B Q4_0 with one slot, 4096 prompt tokens, 65 outputs and a 512-token microbatch against the previous fork.

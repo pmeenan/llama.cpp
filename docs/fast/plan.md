@@ -8,6 +8,15 @@ Check a box only when the item is done and verified; partially done items stay u
 
 **Naming.** P1-P3 are the owner's three phases (D-017). M0 is the planning milestone below. The milestones inside a phase are named in M0.
 
+## Order of work in every phase
+
+**Finish the phase 1 inventory and ranking first.** P1b, P1c and P1d form one queue. Their order below groups related work. Hold further polishing, qualification and landing until the phase-wide comparison is ready. Apply this order again in phases 2 and 3 (D-027).
+
+1. Inventory all applicable llmp changes at the donor commit, including custom kernels and scheduling outside the patch series. Map each to a workload and record exclusions, dependencies and alternatives in the [port ledger](port-ledger.md).
+2. Make quick scratch ports and run short matched comparisons. Check that the path ran and the output is usable. Record the measured or estimated impact, evidence and uncertainty for each item. Flag missing measurements, inactive paths and correctness failures. Move on when a trial needs substantial repair.
+3. Measure the compatible changes together for each workload. Track absolute prefill and decode tokens/s for upstream, current fork and the combined trial, plus llmp where comparable. Use the [combined results](measurements.md#ranking-and-combined-throughput) as the practical upper bound for the tested set. List omissions and competing implementations. Never add individual gains.
+4. Rank the whole phase by remaining impact on real workloads. Only after this inventory and comparison are complete, take the highest-impact item through [production work, qualification and review](workflow.md#the-loop). Land it if it passes. Update the rates, remaining gap and ranking before choosing the next item.
+
 ## M0 - Baseline and gates  `done`
 
 - [x] Scaffold and owner triage (D-008 to D-017). The owner requested phase 1 implementation on 2026-12-15, including measurement of 0022 and 0027. A slowdown on either requires approval. Keep third-party notices under `licenses/`.
@@ -18,6 +27,14 @@ Check a box only when the item is done and verified; partially done items stay u
 ## Phase 1 - CUDA  `in progress`
 
 Every slice follows [the workflow](workflow.md). Evaluate every applicable llmp optimization with a representative model that exercises it, including specialized architectures outside the small matrix. One repeatable target gain qualifies if no other measured configuration shows a statistically significant loss against the previous fork (D-020, D-022). D-026 records one exception for Q4_0. A measured quality improvement at unchanged speed also qualifies (D-019). Ask before accepting a slowdown for quality or correctness. A candidate is resolved by a reviewed, gated commit or by recorded evidence for skipping it. Record both outcomes in the [ledger](port-ledger.md). A parked candidate with an unresolved parity gap still blocks phase close.
+
+### Phase 1 inventory and priority  `in progress`
+
+- [ ] Reconcile the carried patches and custom paths across P1b-P1d with llmp HEAD. Give each an impact estimate from a quick trial or an explicit evidence gap or exclusion.
+- [ ] Record matched individual and combined rates by workload and GPU. Check for overlap, shared work and missing combinations.
+- [ ] Publish one impact ranking across P1b-P1d, with the remaining gap in tokens/s. Resolve gaps that could change the order before selecting a port.
+
+The checklist below records coverage and past decisions. A checked item can include an evidence-based rejection. Count progress toward the measured throughput targets separately.
 
 ### P1a - Prove the loop  `done`
 
@@ -43,7 +60,7 @@ Exit after the first qualifying performance change is committed with both review
 - [x] Compare [0014, 0016 and 0021 with upstream column order and occupancy](mmq-trials.md). Reject broad grouping and the fixed launch bound.
 - [ ] Verify the causal tail for 0026 and test the remaining expert grouping cases.
 - [x] Separate the [0029 packing and residual paths](mmq-trials.md#separate-packing-and-residual-tests-on-3faaf76b9) and check native FP4 fallback. Hold both residual variants.
-- [ ] Qualify direct Q8_1 output on Qwen3-1.7B Q8_0 and test GLU during packing on Qwen3-8B Q4_0. Check the 341-token control and real-model dispatch.
+- [ ] Rank direct Q8_1 output on Qwen3-1.7B Q8_0 and GLU during packing on Qwen3-8B Q4_0. Include the 341-token control and real-model dispatch.
 
 Exit when all 25 patches have a disposition with evidence, including the existing exclusions for build glue.
 
@@ -53,11 +70,11 @@ Exit when all 25 patches have a disposition with evidence, including the existin
 - [x] Compare [Q8_0 and Q4_0 cache writes](cache-stores.md) with serial block quantization and check the stored bytes.
 - [x] Adapt [NVFP4 scale conversion, paired reads and final scaling](nvfp4-weights.md) for the existing packed vector product.
 - [x] Run [dense TQ1_0 and TQ2_0 products](ternary.md) on CUDA. Separate placement from direct reads and check conversion beyond the F16 range.
-- [ ] Recheck [paired Q4_0 projections](q4-projections.md) only where ordinary MMQ also uses 128 columns. Check the first 288-token prompt after 289 tokens. Apply D-026 only to the approved request.
+- [ ] Rank [paired Q4_0 projections](q4-projections.md) with matched tile widths. Include the first 288-token prompt after 289 tokens and report losses on subsequent requests separately. Apply D-026 only to the approved request.
 - [ ] Repeat the [dense product trials](dense-trials.md) on the current fork. Check Q8_0 accumulation, eligible low-bit shapes, few-row selection, inline prefetch, L2 tiling and short F16 / BF16 vectors.
 - [x] Compare [grouped attention, split-KV MLA, FlashAttention-2 prefill, recurrent layers and encoders](architecture-trials.md) with existing dispatch.
 - [x] Fuse [Gated DeltaNet prefill](recurrent-prefill.md) on the existing CUDA MMA path. Check the state, history, cache moves, partial chunks and real-model continuation.
-- [ ] Check [extreme decay on valid rows](rough-edges.md#re-008) against the scalar recurrence in both standalone and fused CUDA paths.
+- [ ] Check [extreme decay on valid rows](rough-edges.md#re-008) against the scalar recurrence in both standalone and fused CUDA paths. Track this separately from the measured prefill gain.
 - [x] Fill [packed encoder masks](encoder-masks.md) by visible range and check document isolation on EmbeddingGemma 2 and dense masks on FLAN-T5.
 - [x] Remove redundant [Gemma 4 audio window copies](gemma-audio.md) and check streaming output and first logits.
 - [ ] Verify the remaining sparse attention, mask, projector and packed cache cases in the [architecture trials](architecture-trials.md). Check MoE routing and expert kernels. Resolve [question 12](features.md#open) per applicable low-precision family without CUTLASS.
@@ -71,7 +88,7 @@ The [custom-kernel comparisons](custom-trials.md) track single changes and combi
 - [x] Check [CUDA graph reuse, launch gaps and the products shared across requests](graph-reuse.md). Compare the existing prompt sizes with wider batches on dense and routed models.
 - [ ] Measure activation preparation, graph fusions, row-band dispatch and further work shared across slots. The [decode sweep](measurements.md#decode-concurrency) covers C1, C2 and C4 throughout phase 1.
 - [x] Compare [llmp prompt ordering and separate decode waves](scheduling.md) independently and together on GB10 and RTX 3080 Ti (D-023).
-- [ ] Qualify [separate decode waves](port-ledger.md#server-request-scheduling) on Qwen3-1.7B Q8_0. Target four simultaneous 4096-token prompts with 65 outputs and separate KV streams. Require a mean completion speed ratio of at least 1.01 with a 95% lower bound above 1 against the prior fork. Check C1/C2/C4, [mixed and staggered arrivals](measurements.md#server-scheduling), matched and automatic slots, and both separate and shared KV. Track gaps and cancellation timing under D-025.
+- [ ] Rank [separate decode waves](port-ledger.md#server-request-scheduling) by individual prompt completion time on Qwen3-1.7B Q8_0. For qualification, target four simultaneous 4096-token prompts with 65 outputs and separate KV streams. Require a mean completion speed ratio of at least 1.01 with a 95% lower bound above 1 against the prior fork. Check C1/C2/C4, [mixed and staggered arrivals](measurements.md#server-scheduling), matched and automatic slots, and both separate and shared KV. Track gaps and cancellation timing under D-025.
 - [x] Compare [device-side sampling and host-side argmax](dispatch-trials.md) with upstream. Retain the existing sampling path.
 - [ ] Check generalization of tuned rules on eligible hardware with different budgets.
 
@@ -79,11 +96,15 @@ Exit after measuring the remaining host and dispatch gaps and resolving the asso
 
 ### Phase close  `pending`
 
+Reconcile each combined target with the rates the fork now delivers. Explain remaining headroom and give every candidate a disposition. The comparisons below still determine phase close.
+
 - [ ] Repeat the full [three-way comparison](measurements.md#speed) with llmp at its then-current head, verify cumulative non-regression against upstream and meet the parity bound on each comparable cell.
 - [ ] Resolve [Qwen3.5 server decode uncertainty](recurrent-prefill.md#verdict) against upstream at four simultaneous requests on GB10 and at two and four on the RTX 3080 Ti.
 - [ ] Run [full-corpus quality](measurements.md#quality). Explain remaining differences and track any blocking gap here.
 
 ## Later phases  `pending`
+
+Start each phase with its own inventory, quick individual and combined measurements and impact ranking. Apply the same order before production work on any backend. Keep rates separate by backend and workload.
 
 - **P2 - Cache and prediction.** Measure each confirmed feature against llama.cpp's existing equivalent and on at least one non-CUDA backend (D-004).
 - **P3 - Other backends.** Metal and WebGPU, then other selected backends on available hardware.

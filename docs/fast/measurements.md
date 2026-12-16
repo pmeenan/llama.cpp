@@ -39,6 +39,16 @@ On upstream `a10292098`, `io194/start.sh` ran `llama-server` in auto / direct / 
 
 Use direct I/O on the large DeepSeek file for new server comparisons on spark-b. It cut the mean by 66.16 s per load. Keep auto for the other four cases measured here. Recheck after a change of host, storage or file.
 
+## Ranking and combined throughput
+
+Use short, mirrored comparisons for the [phase inventory](plan.md#order-of-work-in-every-phase). Save the actual builds, workload, which paths ran, quick output check and spread across blocks. Distinguish a direct measurement from an estimate, an operator result, a model slice and an unmeasured case. Never treat missing evidence as zero gain.
+
+For each model and GPU, hold the weights, context, prompt and output lengths, batch, microbatch, KV format, concurrency and timing method fixed. Report **absolute prefill and decode tokens/s** for unmodified upstream, the current fork and a build with all compatible optimizations enabled. Include comparable llmp rates. Keep separate rows for conflicting alternatives. Record the combined build's contents and omissions. If incomplete, label the target partial. For scheduling use [per-request completion time](#server-scheduling) as the primary measure and keep throughput alongside it.
+
+The combined rate is an empirical upper-end target for the measured set. It can change with the mix of optimizations. Never sum or multiply individual speedups, or combine the best prefill from one build with the best decode from another. Measure a component's additional value with it enabled and disabled in the same combination where gains overlap. Count a dependent group once.
+
+For each throughput metric report remaining tokens/s as `combined - current`. Where the combined improvement over upstream is clear and the builds are comparable, also show the share captured as `(current - upstream) / (combined - upstream)`. Keep regressions visible. If the denominator is small, noisy or negative, report the raw rates alone. Rank by additional benefit on real workloads and state the workload and metric behind each rank. Keep prompt lengths, hardware and concurrency visible instead of averaging unrelated percentages. Refresh the comparison after each landing. The [verdict rules](#verdict) apply separately to production candidates.
+
 ## Speed
 
 The small matrix uses Qwen3-1.7B Q8_0 and Gemma 4 E2B IT Q4_K_M at 1024 and 4096 prompt tokens on GB10 and RTX 3080 Ti. Use one slot, all layers on GPU, flash attention, F16 KV, batch 2048, microbatch 512 and 97 greedy output tokens with EOS ignored. Disable llmp history prediction and the server RAM prompt cache (RE-002). For each applicable llmp optimization select a model and workload that exercise the changed path, verify dispatch and include a relevant fallback or dense control. For the wider matrix also include Qwen3-1.7B at two and four concurrent requests, Qwen3-8B Q4_0 and Llama 3.1 8B Instruct NVFP4 where supported, Gemma 4 26B A4B IT MXFP4_MOE and Qwen4-35B-A3B Q8_0 on GB10, and the targets of landed optimizations. Report any unavailable or incomparable cell with its reason.

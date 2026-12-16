@@ -6,7 +6,7 @@ See [measured wins by patch](wins.md) for the upstream and incremental results t
 
 **Inventory taken 2026-12-14.** Fork head `a10292098` (upstream `master`, build b13278). llmp head `3e68c222`, which pins llama.cpp b13046 (`90cbf22e`, 232 commits behind the fork head). Later rows record the llmp commit they were ported from (D-010).
 
-**How to update.** When a slice lands, record the fork commit (subject until its hash is available), the measured result with its host and the upstream PR if there is one. Add a row when a slice ports something that is not listed. Retain skipped items with reasons. Log improvements over llmp under [Backport candidates](#backport-candidates-for-llmp), including the source, what changed, comparative evidence and what still needs checking in llmp.
+**How to update.** Add the item at inventory time. Track its source, workload, incremental impact or evidence gap, overlapping work and [combined throughput](measurements.md#ranking-and-combined-throughput). Follow the [phase-wide ranking](plan.md#order-of-work-in-every-phase) before choosing a port. When a slice lands, record the fork commit (subject until its hash is available), the measured result with its host and the upstream PR if there is one. Retain skipped items with reasons. Log improvements over llmp under [Backport candidates](#backport-candidates-for-llmp), including the source, what changed, comparative evidence and what still needs checking in llmp.
 
 Paths are relative to `~/src/llmp` unless they name a llama.cpp file.
 
