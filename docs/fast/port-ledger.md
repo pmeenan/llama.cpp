@@ -2,6 +2,8 @@
 
 One row per llmp item, with the baseline comparison and the outcome of the port (D-016). Blank result columns indicate pending work.
 
+See [measured wins by patch](wins.md) for the upstream and incremental results to use when selecting individual changes.
+
 **Inventory taken 2026-12-14.** Fork head `a10292098` (upstream `master`, build b13278). llmp head `3e68c222`, which pins llama.cpp b13046 (`90cbf22e`, 232 commits behind the fork head). Later rows record the llmp commit they were ported from (D-010).
 
 **How to update.** When a slice lands, record the fork commit (subject until its hash is available), the measured result with its host and the upstream PR if there is one. Add a row when a slice ports something that is not listed. Retain skipped items with reasons. Log improvements over llmp under [Backport candidates](#backport-candidates-for-llmp), including the source, what changed, comparative evidence and what still needs checking in llmp.
@@ -175,6 +177,7 @@ These are changes measured in llama.cpp. A backport still needs a comparison aga
 
 | llmp source | Fork change | Evidence and follow-up |
 | --- | --- | --- |
+| `c80403980`, `src/kernels/decode/sm86_kernels.cu`, `Nvfp4Sm86SmallMMmaKernel` | Trial only. Split activations across two exponent ranges in otherwise unused MMA columns at C2/C4. Keep weights packed until the register unpack and accumulate in F32. | [Initial combined measurements](wins.md#nvfp4-decode-on-rtx-3080-ti). Compare the split to llmp's current range guard, count replays and check extreme inputs, conversion cost and the Ada result. The measured bundle also contains fused gate/up. |
 | `02315a7c5`, `third_party/patches/ggml/0009-llmp-immutable-mmvq-pdl.patch` | Infer a safe row limit for prefetch from the ordinary dense product's weight tensor and skip the extra kernel lookup on pre-Hopper hardware. | [Prefetch and signaling](mmvq-pdl.md#selection-and-correctness) sped up Gemma 4 E2B on GB10. Check whether any llmp products still use the ordinary entry point before extending its prepared-only path. No measured gain over llmp's prepared path. |
 | `02315a7c5`, `third_party/patches/ggml/0006-llmp-softmax-empty-rows.patch` | Seed a nonzero denominator and use a finite shift only when the maximum including sinks is negative infinity. | [FLAN-T5 and operator checks](empty-softmax.md#reproduction). Avoids the invalid subtraction and keeps NaNs observable on CUDA. Check llmp's broader nonfinite-input contract before changing the policy. |
 | `02315a7c5`, `third_party/patches/ggml/0012-llmp-f32-f16-binbcast.patch` | Share the CUDA operand dispatcher between single operations and fused chains. | [Mixed-width checks](mixed-broadcast.md#checks) exercise the same F16 operand width for both. Check the fused caller on llmp's pin. This simplifies maintenance without a claim of higher throughput. |

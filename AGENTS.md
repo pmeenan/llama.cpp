@@ -43,6 +43,7 @@ Always read (it's short): [docs/fast/workflow.md](docs/fast/workflow.md) - the b
 | [docs/fast/vision.md](docs/fast/vision.md) | Why the fork exists, who it's for, success criteria, non-goals |
 | [docs/fast/features.md](docs/fast/features.md) | The scope ledger: confirmed items with their llmp sources, proposed additions, open questions |
 | [docs/fast/port-ledger.md](docs/fast/port-ledger.md) | Item by item: each llmp patch, encoding and architecture, how it stands against the fork, and what became of it. Update it in every porting slice |
+| [docs/fast/wins.md](docs/fast/wins.md) | Measured gains and tradeoffs by patch for choosing individual upstream submissions |
 | [docs/fast/architecture.md](docs/fast/architecture.md) | What the fork adds to llama.cpp's structure; facts about both codebases |
 | [docs/fast/decisions.md](docs/fast/decisions.md) | Settled choices (D-NNN). Scan headings; read only the entries your task touches |
 | [docs/fast/rough-edges.md](docs/fast/rough-edges.md) | Findings log (RE-NNN). Grep before adding a finding or debugging weirdness |
