@@ -984,6 +984,10 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
     const __hip_fp8_e4m3_fnuz xf = *reinterpret_cast<const __hip_fp8_e4m3_fnuz *>(&bits);
     return static_cast<float>(xf);
+#elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_ADA_LOVELACE
+    // Without native FP8 conversion, place E4M3 in a half. The bias difference gives x / 256, including subnormals.
+    const uint16_t bits = (x & 0x7f) == 0x7f ? 0 : ((x & 0x80) << 8) | ((x & 0x7f) << 7);
+    return __half2float(__ushort_as_half(bits)) * 128.0f;
 #else
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP)
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.

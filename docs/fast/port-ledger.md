@@ -166,6 +166,7 @@ Section 1 covers the patches on top of ggml. Track the separate llmp kernels in 
 
 | llmp source | Fork location under `ggml/src/ggml-cuda/` | Status |
 | --- | --- | --- |
+| `decode/sm86_kernels.cu` | `common.cuh`, `vecdotq.cuh`, `mmvq.cu`, `fusion.cu`, `ggml-cuda.cu` | [Adapt the E4M3 conversion, paired scale reads and output scaling](nvfp4-weights.md) under D-006. At C4, Llama 3.1 8B NVFP4 gained 2.12% on GB10 and 19.09% on RTX 3080 Ti against upstream. Keep native conversion where available. Reject the extra SwiGLU fusion. |
 | `ggml/vecq.cu`, `ggml/mmvq_rows.cu` | `mmvq.cu`, `mmq-few.cu` | All 21 types exercised. Reject broad Q4_K dispatch. The narrower four-column warp trial changed Gemma 4 E2B fixed C4 by +9.75% on RTX 3080 Ti and -1.35% on GB10. Check inline prefetch, routed reads and 9-16 columns. |
 | `ggml/mmvq_rows.cu` | `mmvf.cu` | [F16 and BF16 streaming](dense-trials.md#floating-point-vectors) helped short dot products in isolation. Some long dot products lost speed. Check selected model paths and F16 accumulation. |
 | `ggml/l2_prefetch.cu` | CUDA graph launch and `mmvq.cu` | Reject the separate stream for attention output weights. Use [inline prefetch with 0009](mmvq-pdl.md) for eligible dense products. |
@@ -206,6 +207,7 @@ These are changes measured in llama.cpp. A backport still needs a comparison aga
 
 | llmp source | Fork change | Evidence and follow-up |
 | --- | --- | --- |
+| `c80403980`, `src/kernels/decode/sm86_kernels.cu` | Check for a separate scalar scale pass on dense Q8_1 products at multiple columns. Keep single reads when the hardware converts FP8. | [Folding the scale](nvfp4-weights.md#work-removed) saved 224 launches per Llama token step in ggml. Check dispatch first. Some llmp kernels apply the scale already. |
 | `c80403980`, `src/kernels/decode/sm86_kernels.cu`, `Nvfp4Sm86SmallMMmaKernel` | Trial only. Split activations across two exponent ranges in otherwise unused MMA columns at C2/C4. Keep weights packed until the register unpack and accumulate in F32. | [Initial combined measurements](wins.md#nvfp4-decode-on-rtx-3080-ti). Compare the split to llmp's current range guard, count replays and check extreme inputs, conversion cost and the Ada result. The measured bundle also contains fused gate/up. |
 | `02315a7c5`, `src/kernels/ggml/kv_quant.cuh` | Use the first matching lane from a ballot to get the sign of the Q4_0 maximum. Store bytes directly for Q8_0 and Q4_0. | [Cache writes](cache-stores.md) preserve the serial output bytes. Compare both choices inside llmp's grouped store, keeping its rounding rules. |
 | `02315a7c5`, `third_party/patches/ggml/0009-llmp-immutable-mmvq-pdl.patch` | Infer a safe row limit for prefetch from the ordinary dense product's weight tensor and skip the extra kernel lookup on pre-Hopper hardware. | [Prefetch and signaling](mmvq-pdl.md#selection-and-correctness) sped up Gemma 4 E2B on GB10. Check whether any llmp products still use the ordinary entry point before extending its prepared-only path. No measured gain over llmp's prepared path. |

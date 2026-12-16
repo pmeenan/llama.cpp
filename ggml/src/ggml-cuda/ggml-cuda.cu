@@ -2353,7 +2353,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
-        const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+        const bool fold = scale_fold && (ggml_cuda_should_fuse_mul_mat_vec_q(dst) || ggml_cuda_should_fold_mmvq_scale(dst));
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;
     }

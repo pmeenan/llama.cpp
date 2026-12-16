@@ -7257,6 +7257,40 @@ struct test_mul_mat_w4a8 : public test_mul_mat {
     }
 };
 
+// One row per finite UE4M3 scale. The reference encoder does not emit all of them.
+struct test_mul_mat_nvfp4_scales : public test_mul_mat_w4a8 {
+    test_mul_mat_nvfp4_scales()
+        : test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 2, 256) {}
+
+    std::string vars() override { return test_mul_mat::vars() + ",ue4m3=all"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat::initialize_tensors(ctx);
+        ggml_tensor * a = ggml_get_tensor(ctx, "a");
+        ggml_tensor * b = ggml_get_tensor(ctx, "b");
+        std::vector<uint8_t> w(ggml_nbytes(a));
+        for (int r = 0; r < 127; ++r) {
+            const int s = r % 4;
+            w[r*a->nb[1] + s]       = uint8_t(r);
+            w[r*a->nb[1] + 4 + 8*s] = 0xa2; // E2M1 +1 and -1 in this sub-block
+        }
+        std::vector<float> x(k*n);
+        for (int i = 0; i < 64; i += 16) {
+            x[i]     = x[k + i + 8] = 1.0f;
+            x[i + 1] = x[k + i + 9] = 127.0f; // unit Q8 scale, with zero weights at these indices
+        }
+        const float scale = 1.0f;
+        ggml_backend_tensor_set(a, w.data(), 0, ggml_nbytes(a));
+        ggml_backend_tensor_set(b, x.data(), 0, ggml_nbytes(b));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "s"), &scale, 0, sizeof(scale));
+    }
+
+    // Each product is exact in F16, BF16 and F32. A global NMSE would hide errors in the subnormal scales.
+    double err(const float * a, const float * b, size_t count) override {
+        return std::equal(a, a + count, b) ? 0.0 : 1.0;
+    }
+};
+
 // src1 GGML_PREC_BF16: the implementation may keep src1 in F32 or BF16, but must not convert it down to F16,
 // which cannot hold the src1 values that the BF16 range allows
 struct test_mul_mat_prec_src1_bf16 : public test_mul_mat {
@@ -14872,6 +14906,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // FP4 activation precision (default = native W4A4, src1 GGML_PREC_Q8 = W4A8)
+    test_cases.emplace_back(new test_mul_mat_nvfp4_scales());
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32,  1, 256));
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_NVFP4, GGML_TYPE_F32, 64, 16, 512));
@@ -15013,6 +15048,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 16, 64, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 0, offset_a));
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 16, 16, 64, {2, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 17, 4));
+    // Per-tensor NVFP4 scales on dense MMVQ, with per-channel scales and BF16 results as controls
+    for (int64_t n : {2, 3, 4, 5, 6, 7, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 130, n, 2112, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true, 1));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 130, n, 2112, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 2));
+        test_cases.emplace_back(new test_mul_mat_compute_type(GGML_TYPE_BF16, GGML_TYPE_NVFP4, GGML_TYPE_F32, 130, n, 2112, {1, 1}, {1, 1}, 1));
+    }
+
     // scaled weights sliced out of a larger tensor
     for (ggml_type type : {GGML_TYPE_F8_E4M3, GGML_TYPE_NVFP4}) {
         for (int scale_gran : {1, 2}) {

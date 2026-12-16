@@ -48,6 +48,7 @@ Exit when all 25 patches have a disposition with evidence, including the existin
 
 - [x] Map the vector weight types to [observed decode workloads](decode-coverage.md). Keep kernel selection and model speed as separate checks.
 - [x] Compare [Q8_0 and Q4_0 cache writes](cache-stores.md) with serial block quantization and check the stored bytes.
+- [x] Adapt [NVFP4 scale conversion, paired reads and final scaling](nvfp4-weights.md) for the existing packed vector product.
 - [ ] Repeat the [dense product trials](dense-trials.md) on the current fork. Check Q8_0 accumulation, eligible low-bit shapes, few-row selection, inline prefetch, L2 tiling and short F16 / BF16 vectors.
 - [x] Compare [grouped attention, split-KV MLA, FlashAttention-2 prefill, recurrent layers and encoders](architecture-trials.md) with existing dispatch.
 - [ ] Verify the remaining sparse attention, mask, encoder and packed cache cases in the [architecture trials](architecture-trials.md). Check MoE routing and expert kernels. Resolve [question 12](features.md#open) per applicable low-precision family without CUTLASS.

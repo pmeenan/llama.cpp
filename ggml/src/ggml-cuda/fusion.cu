@@ -1386,6 +1386,14 @@ static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor *
     return a0 < b1 && b0 < a1;
 }
 
+bool ggml_cuda_should_fold_mmvq_scale(const ggml_tensor * dst) {
+    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
+    // A separate pass rounds BF16 results before scaling.
+    return dst->src[0]->type == GGML_TYPE_NVFP4 && dst->type == GGML_TYPE_F32 && dst->ne[1] > 1 &&
+           ggml_cuda_mm_weight_scale_fusable(dst) && ggml_cuda_is_aligned(scale, sizeof(float)) &&
+           !ggml_cuda_tensors_overlap(scale, dst);
+}
+
 // a dimension of src broadcasts to dst if it is 1 or equal
 static bool ggml_cuda_can_bcast_to(const ggml_tensor * src, const ggml_tensor * dst, int first_dim) {
     for (int d = first_dim; d < GGML_MAX_DIMS; ++d) {

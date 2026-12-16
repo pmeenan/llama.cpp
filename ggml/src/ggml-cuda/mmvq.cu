@@ -883,6 +883,10 @@ static __global__ void mul_mat_vec_q(
                 }
             }
         }
+    } else if constexpr (type == GGML_TYPE_NVFP4 && ncols_dst > 1) {
+        if (fusion.x_scale && threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block) {
+            x_scales = *(const float *) fusion.x_scale;
+        }
     }
 
     // partial sum for each thread
@@ -1017,6 +1021,10 @@ static __global__ void mul_mat_vec_q(
                                     result = result * gate_value;
                                     break;
                             }
+                        }
+                    } else if constexpr (type == GGML_TYPE_NVFP4 && ncols_dst > 1) {
+                        if (fusion.x_scale) {
+                            result *= x_scales;
                         }
                     }
                     dst_row0[j*stride_col_dst + i] = ggml_cuda_cast<dst_t>(result);
@@ -1252,7 +1260,10 @@ static void mul_mat_vec_q_switch_fusion(
         }
     }
 
-    GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
+    // A scalar weight scale uses the ordinary MMVQ kernel and its original reduction.
+    GGML_ASSERT(!has_fusion || (type == GGML_TYPE_NVFP4 && c_ncols_dst > 1 &&
+                !ids && type_dst == GGML_TYPE_F32 && fusion.x_scale && !fusion.gate && !fusion.gate_scale &&
+                !fusion.x_bias && !fusion.gate_bias && !fusion.shared_up));
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
     const auto kernel = mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters>;
@@ -1687,7 +1698,8 @@ void ggml_cuda_mul_mat_vec_q(
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
-        GGML_ASSERT(  ids || dst->ne[1] == 1);
+        GGML_ASSERT(ids || dst->ne[1] == 1 || (src0->type == GGML_TYPE_NVFP4 && dst->type == GGML_TYPE_F32 &&
+                    !fusion->x_bias && !fusion->gate_bias && !fusion->gate && fusion->x_scale));
         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
         // non-negligible for some models such as gpt-oss-20b
         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);
@@ -1790,7 +1802,7 @@ void ggml_cuda_mul_mat_vec_q(
 
     mmvq_src0 vx{src0->data, 0};
 #if defined(GGML_CUDA_USE_PDL)
-    if (ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_HOPPER && !ids && !fusion && usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+    if (ggml_cuda_info().devices[ctx.device].cc >= GGML_CUDA_CC_HOPPER && !ids && (!fusion || ne11 > 1) && usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
             src0->op == GGML_OP_NONE && !src0->view_src && !(src0->flags & (GGML_TENSOR_FLAG_PARAM | GGML_TENSOR_FLAG_INPUT)) &&
             src0->buffer != src1->buffer && src0->buffer != dst->buffer &&
             ggml_is_matrix(src0) && ggml_is_matrix(dst) && ggml_is_contiguous(src0) &&

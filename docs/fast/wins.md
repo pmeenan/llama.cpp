@@ -18,6 +18,10 @@ The server results below use one active request. Changes are percentages of thro
 | 0009, same | RTX 3080 Ti | -0.08 | 238.40 -> 238.27 | -0.06 [-0.26, +0.15] | +0.07 |
 | [Quantized cache writes](cache-stores.md), Qwen3-1.7B Q8_0, Q8_0 KV, 4096 | GB10 | +3.70 | 96.74 -> 99.72 | +3.08 [+2.78, +3.38] | +0.53 |
 | Cache writes, same | RTX 3080 Ti | +2.52 | 251.34 -> 255.68 | +1.73 [+1.39, +2.07] | +1.45 |
+| [NVFP4 scales](nvfp4-weights.md), Llama 3.1 8B, F16 KV, 1024 | GB10 | +0.01 | 47.23 -> 47.43 | +0.42 [+0.15, +0.69] | +0.10 |
+| NVFP4, Qwen3.5 4B fixture, F16 KV, 1024 | GB10 | +0.97 | 81.44 -> 82.99 | +1.90 [+1.68, +2.13] | +0.10 |
+| [NVFP4 scales](nvfp4-weights.md), Llama 3.1 8B, F16 KV, 1024 | RTX 3080 Ti | +6.69 | 132.04 -> 134.03 | +1.50 [+1.20, +1.81] | +1.41 |
+| NVFP4, Qwen3.5 4B fixture, F16 KV, 1024 | RTX 3080 Ti | +11.49 | 183.32 -> 202.08 | +10.24 [+9.91, +10.56] | +9.94 |
 
 Fixed concurrency keeps C1, C2 or C4 sequences active together. Each triple gives aggregate decode throughput changes in that order, in percent. These runs have a different request schedule from the server runs. The evidence links above also report per-sequence rates and simultaneous server requests.
 
@@ -31,13 +35,18 @@ Fixed concurrency keeps C1, C2 or C4 sequences active together. Each triple give
 | 0009 | 4096 | RTX 3080 Ti | -0.09 / +0.03 / +0.12 | +0.03 / +0.10 / +0.11 |
 | Cache writes | 4096 | GB10 | +2.67 / +2.64 / +4.46 | +0.37 / +0.89 / +1.45 |
 | Cache writes | 4096 | RTX 3080 Ti | +1.78 / +3.43 / +5.75 | +1.28 / +2.97 / +4.07 |
+| NVFP4 Llama 3.1 8B | 1024 | GB10 | +0.53 / +2.45 / +2.12 | -0.05 / +2.05 / +2.45 |
+| NVFP4 Qwen3.5 4B fixture | 1024 | GB10 | +1.98 / +6.16 / +6.08 | -0.09 / +5.20 / +4.80 |
+| NVFP4 Llama 3.1 8B | 1024 | RTX 3080 Ti | +1.33 / +12.62 / +19.09 | +1.24 / +12.52 / +19.18 |
+| NVFP4 Qwen3.5 4B fixture | 1024 | RTX 3080 Ti | +10.84 / +44.38 / +57.07 | +10.64 / +44.41 / +56.98 |
 
 ### What to isolate
 
 - **0025** (`116e95386`, concurrency in `f2d44588c`) was the first runtime change. It skips whole masked warps and reuses mask values. Skipping needs fully masked groups on the vector path. Mask reuse can help even with all keys visible. Default F16 controls saw little change. Quality held. llmp could not run this shared-KV configuration.
 - **0024** (`cd0fd208b`) keeps Q in F32 and unpacks Q4_0 pairs in registers. Relative RMS error fell from 0.0131 to about 0.0000003 in the oracle. Test separately from 0025, which touches the same loop. On GB10 most of the fixed-concurrency speedup was already present. The owner accepted small losses on unchanged F16 controls.
 - **0009** (`ee712b1df`) prefetches immutable weights before the PDL wait and signals completion early. It needs programmatic dependent launch support. The RTX 3080 Ti ran the fallback. Quality held. The pooled RTX two-request control at 4096 was -0.52% [-1.09, +0.06] versus the previous fork.
-- **Cache writes** can be tested independently of attention changes. The 1024-column, 512-row Q8_0 store was 6.53x as fast on GB10 and 4.65x on RTX against upstream. Single-request Qwen3 prefill gained 2.64% and 2.33% against the previous runtime. The GB10 single-request decode interval against that runtime includes zero change.
+- **Cache writes** (`8359f7b0f`) can be tested independently of attention changes. The 1024-column, 512-row Q8_0 store was 6.53x as fast on GB10 and 4.65x on RTX against upstream. Single-request Qwen3 prefill gained 2.64% and 2.33% against the previous runtime. The GB10 single-request decode interval against that runtime includes zero change.
+- **NVFP4 scales** share the ordinary MMVQ kernel with 0009 and can be ported independently of PDL. The [three component trials](nvfp4-weights.md#which-parts-matter) separate conversion, paired reads and folding. Llama at four simultaneous requests gained 18.47% on RTX against upstream. The Qwen3.5 fixture fills 248 missing scales with ones. Perplexities and sample hashes matched on both models. Keep the native FP8 reads on GB10.
 
 ## Landed correctness changes
 
