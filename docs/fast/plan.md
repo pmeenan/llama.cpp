@@ -17,7 +17,7 @@ Check a box only when the item is done and verified; partially done items stay u
 
 ## Phase 1 - CUDA  `in progress`
 
-Every slice follows [the workflow](workflow.md). Evaluate every applicable llmp optimization with a representative model that exercises it, including specialized architectures outside the small matrix. One repeatable target gain qualifies if no other measured configuration shows a statistically significant loss against the previous fork (D-020, D-022). A measured quality improvement at unchanged speed also qualifies (D-019). Ask before accepting a slowdown for quality or correctness. A candidate is resolved by a reviewed, gated commit or by recorded evidence for skipping it. Record both outcomes in the [ledger](port-ledger.md). A parked candidate with an unresolved parity gap still blocks phase close.
+Every slice follows [the workflow](workflow.md). Evaluate every applicable llmp optimization with a representative model that exercises it, including specialized architectures outside the small matrix. One repeatable target gain qualifies if no other measured configuration shows a statistically significant loss against the previous fork (D-020, D-022). D-026 records one exception for Q4_0. A measured quality improvement at unchanged speed also qualifies (D-019). Ask before accepting a slowdown for quality or correctness. A candidate is resolved by a reviewed, gated commit or by recorded evidence for skipping it. Record both outcomes in the [ledger](port-ledger.md). A parked candidate with an unresolved parity gap still blocks phase close.
 
 ### P1a - Prove the loop  `done`
 
@@ -51,6 +51,7 @@ Exit when all 25 patches have a disposition with evidence, including the existin
 - [x] Compare [Q8_0 and Q4_0 cache writes](cache-stores.md) with serial block quantization and check the stored bytes.
 - [x] Adapt [NVFP4 scale conversion, paired reads and final scaling](nvfp4-weights.md) for the existing packed vector product.
 - [x] Run [dense TQ1_0 and TQ2_0 products](ternary.md) on CUDA. Separate placement from direct reads and check conversion beyond the F16 range.
+- [ ] Recheck [paired Q4_0 projections](q4-projections.md) only where ordinary MMQ also uses 128 columns. Check the first 288-token prompt after 289 tokens. Apply D-026 only to the approved request.
 - [ ] Repeat the [dense product trials](dense-trials.md) on the current fork. Check Q8_0 accumulation, eligible low-bit shapes, few-row selection, inline prefetch, L2 tiling and short F16 / BF16 vectors.
 - [x] Compare [grouped attention, split-KV MLA, FlashAttention-2 prefill, recurrent layers and encoders](architecture-trials.md) with existing dispatch.
 - [x] Fill [packed encoder masks](encoder-masks.md) by visible range and check document isolation on EmbeddingGemma 2 and dense masks on FLAN-T5.

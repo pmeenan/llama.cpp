@@ -15,6 +15,16 @@ Decision / Context / Consequences / Reopen if
 
 ---
 
+## D-026: Accept one Q4_0 decode tradeoff on the same request  (2026-12-16, status: accepted, amends D-020)
+
+**Decision.** The owner accepts the [observed loss in early decode](q4-projections.md#server-check-of-the-narrower-rule) for the paired Q4_0 prefill kernel on RTX 3080 Ti, provided the same requests gain both prefill and wall throughput and all other checks pass. This covers only Qwen3-8B Q4_0 with one slot, 4096 prompt tokens, 65 outputs and a 512-token microbatch against the previous fork.
+
+**Context.** The confirmed result was +6.00% prefill, -0.34% decode and +3.43% wall throughput. A separate timing run found lower GPU clocks during the first 64 decode steps. The 288-token slowdown affected a different request.
+
+**Consequences.** Keep the harness verdict, all samples and the usual confirmation rule. Report any use of this exception alongside the result. Fix the 288-token slowdown and repeat the checks on the revised build. All other controls, quality checks and phase-close bounds stand.
+
+**Reopen if** the decode loss grows, persists beyond early decode or extends to another workload.
+
 ## D-025: Prioritize completion time for ordinary requests  (2026-12-16, status: accepted, amends D-023)
 
 **Decision.** Judge llmp scheduling trials first by the time each ordinary request takes from send to last token. Include queue time. Show the effect on long and short prompts and on requests already generating when a new prompt arrives.
@@ -65,7 +75,7 @@ Decision / Context / Consequences / Reopen if
 
 **Reopen if** a group hides a regression on a workload that takes only part of the new path.
 
-## D-020: One platform or configuration can establish a speed gain  (2026-12-15, status: accepted, amends D-018)
+## D-020: One platform or configuration can establish a speed gain  (2026-12-15, status: accepted, amends D-018, amended by D-026)
 
 **Decision.** A repeatable gain on one declared platform and workload is sufficient for a performance change. A statistically significant slowdown in any measured configuration against the previous fork blocks that change. Use the paired per-cell intervals in [measurements.md](measurements.md#verdict).
 

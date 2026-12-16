@@ -140,7 +140,7 @@ The [custom CUDA trials](custom-trials.md) separate native expert products, orde
 
 The [Gemma expert tests](custom-trials.md#gemma-expert-fusion-on-the-current-base) separate native products, GEGLU and direct packing. Keep the earlier combined kernels separate from that sequence. The [GDN trials](custom-trials.md#revised-recurrent-kernel-on-gb10) now cover the isolated and combined chunk kernels on both full GB10 models. Check quality at the timed microbatch and confirm server timings. The [attention scan](custom-trials.md#skipping-masked-attention-blocks) still needs checks on fallback shapes, full masks and slice decode. Hold the [paired Q4_0 prefill trial](custom-trials.md#q4_0-pairing-and-output-packing) after the confirmed RTX control losses. The [TriLM width comparison](custom-trials.md#trilm-prefill-at-four-slots) measures repeated weight conversions at four slots.
 
-The [standalone Q4_0 kernel](q4-projections.md) takes the packed tile and output path from `src/kernels/ggml/q4k_q80_int8_mma.cu` and `q4k_q80_int8_mma_common.cuh` at llmp `c252511d0` (MIT on port). Hold `qt261` for excess work on partial tiles. Investigate the 288-token fallback and the decode loss after faster prefill with `qt329` before reconsidering it.
+The [standalone Q4_0 kernel](q4-projections.md) takes the packed tile and output path from `src/kernels/ggml/q4k_q80_int8_mma.cu` and `q4k_q80_int8_mma_common.cuh` at llmp `c252511d0` (MIT on port). Hold `qt261` for excess work on partial tiles. Keep `qt329` on hold for the 288-token fallback loss after paired prefill. Test matching the ordinary tile width. D-026 covers only slower early decode on the same RTX request.
 
 ### Scheduling and CUDA graphs
 

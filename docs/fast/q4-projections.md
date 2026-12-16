@@ -162,7 +162,7 @@ The result varied with the preceding prompt and sweep direction. After 272 token
 
 ### Server check of the narrower rule
 
-On the 3080 Ti, `regate330/run.sh rtx B-target` used the same 4096-token prefill target and 65 outputs. Decode lost speed in both orders. This blocks the revision under D-020 and D-022. The remaining RTX gate runs stopped here.
+On the 3080 Ti, `regate330/run.sh rtx B-target` used the same 4096-token prefill target and 65 outputs. Decode lost speed in both orders. The harness reported a regression under D-020 and D-022. The remaining RTX gate runs stopped here. The owner later accepted this decode cost on the same requests under D-026, conditional on fixing the 288-token slowdown and passing the remaining checks.
 
 | Metric | First 4 blocks % [95%] | Reverse 12 % [95%] | All 16 % [95%] |
 | --- | --- | --- | --- |
@@ -171,3 +171,16 @@ On the 3080 Ti, `regate330/run.sh rtx B-target` used the same 4096-token prefill
 | Wall | +3.370 [+3.135, +3.606] | +3.452 [+3.344, +3.560] | +3.432 [+3.344, +3.519] |
 
 On the 3080 Ti, `qt329` passed 24/24 GLU cases and 316/316 in the combined set with fusion on and off, 14 architecture tests and the same three CTest entries as `qt261`. Compute Sanitizer memcheck and synccheck each passed six shapes with zero errors. The generic fusion debugging API was unavailable. Perplexity matched upstream at 20.8349 and 21.9396 for the two inputs above. The 4080 SUPER passed both runs of 24/24 and matched the short perplexity of 20.8305.
+
+### Time after the paired prefill
+
+On the RTX 3080 Ti, `q4diag335/timeline.py rtx` compared `x-r285-bin` with `x-qt329-bin` on Qwen3-8B Q4_0 at 4096 tokens with F16 KV and a single slot. We restarted the server for each visit, warmed it up, then used 65 outputs without streaming and 193 with streaming. Each microbatch size has four paired blocks in alternating ABBA and BAAB order. NVML sampled the device at a median interval of 16.44 ms. This run investigates the timing difference and leaves the earlier gate results in place.
+
+| Microbatch | Prefill ms, 65 outputs | Decode ms, 64 steps | First 64 streamed steps ms | GPU clock during those steps, MHz |
+| --- | --- | --- | --- | --- |
+| 512, paired eligible | 758.893 -> 715.433 | 483.002 -> 483.132 | 482.511 -> 483.377 | 1761 -> 1738 |
+| 256, both ordinary | 818.804 -> 818.628 | 483.603 -> 482.721 | 483.499 -> 484.332 | 1768 -> 1768 |
+
+The first 64 streamed steps took longer in all four blocks after paired prefill (+0.33 to +1.56 ms). On the next 64 steps, the mean clocks were 1829 and 1831 MHz and the time difference ranged from -4.80 to +4.64 ms. At microbatch 256, the change on the first 64 steps ranged from -2.87 to +5.91 ms. At that size, ordinary MMQ also uses 128 columns, but 192 tiles fill only 80% of three waves on 80 SMs, so both builds take the ordinary path. The clock difference is consistent with a transient after prefill. These measurements cannot isolate its contribution.
+
+Each 512-token microbatch visit also followed a 272- or 289-token prompt with three consecutive 288-token prompts. Each sequence ran twice per visit in balanced order. The first 288-token prefill took 0.303 ms longer after 289 tokens (+0.13 to +0.58 ms across blocks), then 0.037 and 0.073 ms longer on the next two. After 272 tokens the differences were -0.113, -0.082 and -0.044 ms. The preceding paired request saved 0.734 ms at 289 tokens. Keep the 288-token control separate when judging fallback costs.
