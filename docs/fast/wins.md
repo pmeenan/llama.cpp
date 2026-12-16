@@ -230,6 +230,8 @@ The server used one request, F16 KV, FlashAttention and normally four ABBA block
 | Four-tap convolution, Qwen4-35B-A3B Q8_0 | GB10 | 4096 / 17 wide | Prefill | +2.89 [+2.64, +3.13] | - | Isolate history stores from replay. |
 | Absorbed MLA, GLM | GB10 | 8064 / 97 | Decode | +3.93 [+3.48, +4.38] | - | Fixed C4 lost 1.83% in 11 completed blocks. |
 
+In a separate [three-block 0029 screen](mmq-trials.md#separate-packing-and-residual-tests-on-3faaf76b9), direct packing improved GB10 Qwen3-1.7B Q8_0 prefill by 8.33% [6.73, 9.95] against `3faaf76b9`. Adding the residual to that path cost 1.85% [0.96, 2.73]. GLU during packing improved Qwen3-8B Q4_0 prefill by 4.41% [2.42, 6.43]. All RTX 4080 SUPER intervals against the fork included parity. These runs used `llama-batched-bench` at 4096 / 17. Current-fork qualification is open.
+
 ### Dense products and architecture trials
 
 These screens use the 0025 runtime as the control. They do not establish a gain on the current fork. Follow the linked measurements for shapes and quality checks.

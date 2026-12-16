@@ -1,8 +1,8 @@
 # CUDA MMQ scheduling and fusion trials
 
-The source is llmp `c80403980`, `third_party/patches/ggml/` and callers in `src/kernels/ggml/mul_mat_q.cu` and `mul_mat_q_glu.cu`. These files match the trial pin `02315a7c5`. The patches against ggml `90cbf22e` credit the ggml authors and llmpalooza contributors under MIT AND Apache-2.0. D-006 covers the owner's contribution.
+The early trials use llmp `c80403980`, `third_party/patches/ggml/` and callers in `src/kernels/ggml/mul_mat_q.cu` and `mul_mat_q_glu.cu`. These files match the trial pin `02315a7c5`. The patches against ggml `90cbf22e` credit the ggml authors and llmpalooza contributors under MIT AND Apache-2.0. D-006 covers the owner's contribution.
 
-U is unmodified llama.cpp `a10292098`. B is fast `116e95386` with 0025. The trial builds add each row's change to B. Ratios divide trial throughput by the indicated control. Brackets show paired 95% intervals. These early trials use the [pinned models and corpus](measurements.md). Acceptance requires separate runs against the current fork.
+In the early comparisons, U is unmodified llama.cpp `a10292098`. B is fast `116e95386` with 0025. The trial builds add each row's change to B. Ratios divide trial throughput by the indicated control. Brackets show paired 95% intervals. These early trials use the [pinned models and corpus](measurements.md). Acceptance requires separate runs against the current fork.
 
 Q is Qwen3-1.7B Q8_0, G is Gemma 4 E2B IT Q4_K_M and E is Qwen3-8B Q4_0. D is a four-layer slice of DeepSeek V4 Flash IQ2_XXS. T counts tokens per call and J counts columns per tile.
 
@@ -61,3 +61,45 @@ Earlier four-block server comparisons used 4096 prompt tokens, 2048 / 512 batch 
 GB10 baseline traces counted 216 fused outputs packed per Q prompt and 120 per G prompt. RTX 3080 Ti E ran 280 separate gate/up pairs. With dense Q4_0 pairing enabled, direct output reduced the pack count from 1712 to 1432 while MMQ stayed at 1712. Both pairing builds passed 34 graph cases and matched U on four 512-token chunks. Direct output and GLU during packing matched short NLL on GB10 Q/G and RTX 3080 Ti Q/G/E. Add passed 10 focused cases with fusion on and off and 2326 wider cases on both RTX GPUs. The generic fusion test lacks CUDA hooks.
 
 Retest with zero-amplitude groups, down shape checks, layout changes, extra readers and aliasing. The revised writer gave 0.99418 [0.99266, 0.99571] on a T341 Q8_0 control on RTX 3080 Ti. Keep the asynchronous INT8 kernel separate. It raised GB10 Q NLL by +0.0013180 before and after adding direct output.
+
+### Separate packing and residual tests on 3faaf76b9
+
+Take direct Q8_1 output to qualification on Q. Test GLU during packing separately on E. Hold both residual variants. Adding the residual to direct output slowed Q prefill on GB10 by 1.85% [0.96, 2.73]. None of these builds has passed the full gate.
+
+These trials use llmp `c252511d0`, `third_party/patches/ggml/0029-llmp-mmq-add-glu-q8.patch` and `src/kernels/ggml/mul_mat_q.cu`. Both files are unchanged through `1aba1b5df` and credit the ggml authors and llmpalooza contributors under MIT AND Apache-2.0. D-006 covers the owner's contribution. Each trial starts from fast `3faaf76b9` (tb139).
+
+| Trial | Change |
+| --- | --- |
+| dn251 | The fused gate and up projections write the Q8_1 blocks for the sole down projection directly into the GLU buffer. Use the down product's D4, DS4 or D2S6 layout. |
+| dp251 | Compute GLU while packing the separate projection results for the down product. |
+| da251 | Add a dense F32 residual once, after fixup when Stream-K splits a tile. |
+| dd251 | Combine dn251 and da251. |
+
+#### Native FP4 controls
+
+On GB10 the tests-only build tt251 passed 211/213 cases with fusion on. For MXFP4 down weights the two SwiGLU comparisons to CPU gave NMSE 0.02438 and 0.02288 against a limit of 0.02. CUDA used native FP4 activations and CPU used Q8_0. Both CUDA paths agreed.
+
+The revised tests (`gluref280`) require exact agreement between the fused and materialized CUDA outputs, including zero inputs. They compare the visible GLU and a separate forced-Q8 projection with CPU. The latter has a 0.005 NMSE limit. The native projection still needs a model quality check. The tests use the same five CUDA libraries on GB10 with one relinked test executable.
+
+All five builds passed `GLU_MUL_MAT,MUL_MAT_ADD` with fusion both on and off. Each run passed 218/218 on GB10 and RTX 3080 Ti and 213/213 with the original tests on RTX 4080 SUPER. The GB10 and 3080 Ti traces cover 22 synthetic graphs each. With native MXFP4 on GB10, the direct and GLU packing trials each kept both native packs and the separate Q8 reference pack. With Q8 forced, the direct trial skipped one pack and the other trial evaluated GLU in one pack. These paths also ran with default MXFP4 weights on the 3080 Ti. The residual variants removed one add from the tested chains.
+
+#### Batched throughput
+
+`direct251/run-parent.sh` used `batch75/quick.py` with `llama-batched-bench`, one sequence, 4096 prompt tokens, 17 generated tokens, batch 2048, microbatch 512, F16 KV, FlashAttention, full GPU offload and one CPU thread. Each process ran a warmup and a measured sequence. Each of three blocks ran upstream, tb139 and the four trials in table order, then in reverse. The upstream columns use the archived upstream tools. The logs do not pin those binaries. Each cell gives paired geometric prefill / decode ratios. Intervals use the three block log ratios.
+
+| GPU | Trial | Q / tb139 | G / tb139 | E / tb139 | Q / upstream | G / upstream | E / upstream |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| GB10 | dn251 | 1.08327 / 1.00062 | 1.04709 / 0.99599 | 1.00674 / 0.99479 | 1.08440 / 1.02320 | 1.04604 / 1.05907 | 1.00879 / 1.01453 |
+| GB10 | dp251 | 1.00321 / 0.99977 | 1.00437 / 0.99866 | 1.04407 / 1.00175 | 1.00426 / 1.02234 | 1.00336 / 1.06191 | 1.04619 / 1.02162 |
+| GB10 | da251 | 0.99072 / 1.00300 | 1.00887 / 0.99812 | 1.00540 / 1.00149 | 0.99175 / 1.02563 | 1.00787 / 1.06134 | 1.00745 / 1.02136 |
+| GB10 | dd251 | 1.06325 / 1.00150 | 1.02803 / 0.99656 | 1.00558 / 0.99412 | 1.06436 / 1.02410 | 1.02701 / 1.05968 | 1.00762 / 1.01384 |
+| RTX 4080 SUPER | dn251 | 1.00333 / 1.00736 | 1.00704 / 1.01185 | 0.99535 / 0.99852 | 0.99998 / 1.01583 | 1.10090 / 1.01181 | 0.99843 / 1.01331 |
+| RTX 4080 SUPER | dp251 | 1.00364 / 0.99266 | 0.99225 / 1.00678 | 1.01530 / 0.99983 | 1.00029 / 1.00101 | 1.08474 / 1.00674 | 1.01844 / 1.01464 |
+| RTX 4080 SUPER | da251 | 1.00315 / 0.99039 | 0.98874 / 1.00307 | 1.00656 / 0.99843 | 0.99980 / 0.99872 | 1.08089 / 1.00303 | 1.00967 / 1.01321 |
+| RTX 4080 SUPER | dd251 | 0.99854 / 0.98084 | 0.98559 / 1.00135 | 1.00156 / 0.99483 | 0.99521 / 0.98909 | 1.07745 / 1.00131 | 1.00466 / 1.00956 |
+
+The declared target was GB10 Q prefill at least 1.01x tb139 with a lower limit above 1. Direct output reached 1.08327 [1.06726, 1.09952] on Q and 1.04709 [1.02182, 1.07298] on G. GLU during packing missed the Q target and gave 1.04407 [1.02418, 1.06435] on E. Residual alone gave 0.99072 [0.97568, 1.00599] on Q. On sm_121a the ordinary Q8_0 J128 Stream-K kernel went from 4/12 to 24/24 bytes of spill stores/loads with residual support. The timing effect of these spills is unknown.
+
+All RTX 4080 SUPER intervals against tb139 include parity. The first upstream G prefill ran at 25563 t/s and the other five at 42896 to 44244 t/s. Keeping all six gives a wide interval for direct output against upstream [0.75044, 1.61502].
+
+All six builds matched upstream Q perplexity at printed precision over four 512-token chunks, 27.6001 on GB10 and 27.6430 on RTX 4080 SUPER. Check G and E quality, real-model dispatch, the 341-token control and unfused paths on the current fork with matched compilers. Run the [per-slice gate](measurements.md#verdict) separately from these screens.

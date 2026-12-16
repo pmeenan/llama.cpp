@@ -41,7 +41,9 @@ Exit after the first qualifying performance change is committed with both review
 - [x] Adapt [0009 to the live dense MMVQ path](mmvq-pdl.md) and measure prefetch and signaling separately.
 - [x] Check [0013 on Gemma 2 and 0026 on GLM](attention-trials.md). Keep the ordinary softcap.
 - [x] Compare [0014, 0016 and 0021 with upstream column order and occupancy](mmq-trials.md). Reject broad grouping and the fixed launch bound.
-- [ ] Verify the causal tail for 0026, test the remaining expert grouping cases and check [0029](mmq-trials.md) separately with fusion tests.
+- [ ] Verify the causal tail for 0026 and test the remaining expert grouping cases.
+- [x] Separate the [0029 packing and residual paths](mmq-trials.md#separate-packing-and-residual-tests-on-3faaf76b9) and check native FP4 fallback. Hold both residual variants.
+- [ ] Qualify direct Q8_1 output on Qwen3-1.7B Q8_0 and test GLU during packing on Qwen3-8B Q4_0. Check the 341-token control and real-model dispatch.
 
 Exit when all 25 patches have a disposition with evidence, including the existing exclusions for build glue.
 
