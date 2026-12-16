@@ -34,7 +34,8 @@ Exit after the first qualifying performance change is committed with both review
 - [x] Reproduce and fix [0012 on mixed F32 and F16 broadcasts](mixed-broadcast.md) on CPU, CUDA and SYCL.
 - [x] Reproduce the 0024 offset error and [keep the query in F32 for Q4_0 vector attention](q4-attention.md).
 - [x] Check the [0001 buffer guards and FP4 activation choices, including 0015 and 0028](fp4-activations.md). Keep the upstream behavior.
-- [ ] Check 0003, 0008, 0018, 0019 and 0031 against upstream and measured attention work.
+- [x] Check [0008 on widened attention](attention-192.md). Revisit with a native 192/192 caller.
+- [ ] Check 0003, 0018, 0019 and 0031 against upstream and measured attention work.
 - [ ] Check dispatch-dependent changes 0013 and 0026. Compare 0014 and 0016 with upstream column ordering. Evaluate 0009, 0021 and 0029 with their callers, keeping the original fallback. Address 0029 separately with fusion tests.
 
 Exit when all 25 patches have a disposition with evidence, including the existing exclusions for build glue.
