@@ -214,6 +214,8 @@ The separate fixed-concurrency run on Qwen3-8B with 64 decode steps gave the fol
 
 Comparing x-tb139 and x-qp198 with `integ229/classcmp.py` found identical compiled code for all 363 vector product and 1606 attention kernels. The MMQ interfaces and packing kernels changed. Keep the paired projection separate from the ordinary MMQ path in the next trial.
 
+The [subsequent paired trials](q4-projections.md) left the ordinary kernels intact and added support for partial prompt tiles. Both remain on hold after tests at more prompt lengths and a single-request decode confirmation.
+
 ## TriLM prefill at four slots
 
 `tq209/width.py` compared microbatches 512 and 2048 with batch 2048, four 512-token prompts and the same RTX 3080 Ti binary (tf128, the ternary implementation in `3faaf76b9`). Across four mirrored blocks aggregate prefill rose 12.28% [8.53%, 16.16%] for TriLM 1.1B TQ1_0 and 8.74% [8.17%, 9.31%] for TQ2_0. Brackets give paired 95% intervals. Decode intervals included zero. The trace showed 330 dequantizations in place of 660. Dequantization time fell from 27.39 to 13.73 ms and 21.08 to 10.57 ms respectively. Matrix products took about 127 ms in both configurations. The llmp capture used 165 tile launches and no separate conversion. This identifies repeated conversion as one cost to test with packed prefill. It does not apportion the whole gap.

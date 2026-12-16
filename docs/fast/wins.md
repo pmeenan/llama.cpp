@@ -117,6 +117,8 @@ In the [recurrent prefill repeat](custom-trials.md#revised-recurrent-kernel-on-g
 
 The [Q4_0 pairing trial](custom-trials.md#q4_0-pairing-and-output-packing) passed its prefill target but lost Q8_0 decode and wall throughput, plus Q4_0 decode with two simultaneous requests. Keep the residual and decode packing results separate.
 
+The [separate Q4_0 kernel](q4-projections.md) in `qt261` raised Qwen3-8B prefill at 4096 tokens by 23.47% on GB10 and 6.05% on RTX 3080 Ti against the previous fork. It lost speed at 257 and 288 tokens on both RTX GPUs. On the 3080 Ti the narrower `qt329` gained 6.00% prefill and 3.43% wall throughput at 4096, but decode fell 0.34% at that depth. Prefill at 288 tokens fell 0.25%. Hold both.
+
 [Separate decode waves](scheduling.md) cut average completion time per request by 3.57% on GB10 and 4.18% on RTX 3080 Ti for four simultaneous Qwen3-1.7B Q8_0 prompts of 4096 tokens with separate KV streams. This is a two-block screen against the same fork with its usual scheduler. Token gaps grew. The cause of longer replacement times after cancellation is unresolved. Confirm completion times with matched slots and with shared KV.
 
 ### NVFP4 decode on RTX 3080 Ti
