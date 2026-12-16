@@ -65,7 +65,8 @@ The [custom-kernel comparisons](custom-trials.md) track single changes and combi
 
 - [x] Check [CUDA graph reuse, launch gaps and the products shared across requests](graph-reuse.md). Compare the existing prompt sizes with wider batches on dense and routed models.
 - [ ] Measure activation preparation, graph fusions, row-band dispatch and further work shared across slots. The [decode sweep](measurements.md#decode-concurrency) covers C1, C2 and C4 throughout phase 1.
-- [ ] Evaluate [llmp request scheduling](port-ledger.md#server-request-scheduling) in `llama-server` (D-023). Compare shortest remaining prompt first with bounded waiting, and separately test how llmp chooses between prompt work and a wave of ready decodes. Use [mixed and staggered C1/C2/C4 tests](measurements.md#server-scheduling) on GB10 and RTX 3080 Ti.
+- [x] Compare [llmp prompt ordering and separate decode waves](scheduling.md) independently and together on GB10 and RTX 3080 Ti (D-023).
+- [ ] Qualify [separate decode waves](port-ledger.md#server-request-scheduling) on Qwen3-1.7B Q8_0. Target four simultaneous 4096-token prompts with 65 outputs and separate KV streams. Require a mean completion speed ratio of at least 1.01 with a 95% lower bound above 1 against the prior fork. Check C1/C2/C4, [mixed and staggered arrivals](measurements.md#server-scheduling), matched and automatic slots, and both separate and shared KV. Track gaps and cancellation timing under D-025.
 - [x] Compare [device-side sampling and host-side argmax](dispatch-trials.md) with upstream. Retain the existing sampling path.
 - [ ] Check generalization of tuned rules on eligible hardware with different budgets.
 

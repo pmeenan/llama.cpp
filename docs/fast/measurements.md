@@ -77,7 +77,9 @@ Also use `bench.py --slots 2` and `--slots 4` on the target to check simultaneou
 
 For P1d (D-023), hold the kernels fixed and compare the same arrivals on upstream, the previous fork and the scheduling trial. Use C1 as a control, then C2 and C4 with equal prompts, short and long prompts together, and new prompts arriving during decode. Include repeated short arrivals while a long prompt waits. Check progress, cancellation, cache reuse and output quality.
 
-Record time to first token, gaps between streamed tokens, completion time for each request and total wall throughput. Check slot timing and the batch sizes that actually ran. A prompt-only request can use a different kernel from a mixed batch. Keep the wall-based decode estimate and report directly observed generation times alongside it.
+Use the time from each client's send to receipt of that request's last token as the primary scheduling metric. Include queue time. Average these durations within a visit before pairing the blocks. Report short and long prompts separately and distinguish new arrivals from requests already decoding. Keep the slowest request and whole-group wall throughput visible. Match [slot placement](rough-edges.md#re-007) across builds and check normal automatic assignment separately. Test both separate KV streams and the shared cache used with automatic slot count. Use control time divided by trial time for the speed ratio.
+
+Record time to first token, gaps between streamed tokens and the time to finish a replacement request after cancellation as secondary results under [D-025](decisions.md). Take confirmed secondary losses to the owner before landing. Confirm that cancellation releases the slot and other requests complete. Check the batch sizes that actually ran. A prompt-only request can use a different kernel from a mixed batch. Keep the wall-based decode estimate and report directly observed generation times alongside it.
 
 ### Verdict
 

@@ -117,6 +117,8 @@ In the [recurrent prefill repeat](custom-trials.md#revised-recurrent-kernel-on-g
 
 The [Q4_0 pairing trial](custom-trials.md#q4_0-pairing-and-output-packing) passed its prefill target but lost Q8_0 decode and wall throughput, plus Q4_0 decode with two simultaneous requests. Keep the residual and decode packing results separate.
 
+[Separate decode waves](scheduling.md) cut average completion time per request by 3.57% on GB10 and 4.18% on RTX 3080 Ti for four simultaneous Qwen3-1.7B Q8_0 prompts of 4096 tokens with separate KV streams. This is a two-block screen against the same fork with its usual scheduler. Token gaps grew. The cause of longer replacement times after cancellation is unresolved. Confirm completion times with matched slots and with shared KV.
+
 ### NVFP4 decode on RTX 3080 Ti
 
 The small-matrix path in llmp `c80403980`, `src/kernels/decode/sm86_kernels.cu` (see also `c8c9d21ba`), unpacks packed weights in registers. The trial combines an adaptation to interleaved GGUF blocks with a fused gate/up product that shares quantized activations. Only two and four columns select these paths. The trial uses spare MMA columns for small activations. See the [llmp follow-up](port-ledger.md#backport-candidates-for-llmp).

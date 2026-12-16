@@ -18,6 +18,13 @@ Newest first. RE-numbers are never reused.
 
 ---
 
+<a id="re-007"></a>
+## RE-007: Slot placement changes the number of decode microbatches  (2026-12-16, status: open)
+
+In the [server trials](scheduling.md) on Qwen3-1.7B Q8_0 with four slots and separate KV streams, two active sequences could take twice as many microbatches depending on which slots they got. With sequential splitting, `llama_batch_allocr::split_equal` accepts another sequence only if its ID follows the previous one. Compare slots 0 and 1 with slots 0 and 2.
+
+With two equal prompts, median decode step time for adjacent and separated slots was 4.91 and 9.27 ms on RTX 3080 Ti and 13.68 and 21.99 ms on GB10. Separated slots occurred in 12 of 32 RTX groups and 9 of 32 GB10 groups across builds. The control or upstream got 11 of the 12 separated RTX groups, favoring the trials. Record the actual slot IDs. Check the same slot assignments in each build before crediting a scheduling change.
+
 <a id="re-006"></a>
 ## RE-006: Graph copies can change fusion in determinism tests  (2026-12-16, status: worked-around)
 

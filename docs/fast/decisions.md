@@ -15,6 +15,16 @@ Decision / Context / Consequences / Reopen if
 
 ---
 
+## D-025: Prioritize completion time for ordinary requests  (2026-12-16, status: accepted, amends D-023)
+
+**Decision.** Judge llmp scheduling trials first by the time each ordinary request takes from send to last token. Include queue time. Show the effect on long and short prompts and on requests already generating when a new prompt arrives.
+
+**Context.** The owner values finishing individual prompts over smooth token delivery and gives rare cancellation cases less weight. [Separate decode waves](scheduling.md) can finish four requests sooner while increasing the longest gap between tokens.
+
+**Consequences.** Use this priority to select trials for qualification. Report first-token latency, streaming gaps and cancellation timing separately. Check that replacement requests complete. The speed and quality gates still apply. Under D-020, a significant loss in any measured configuration, including a secondary result, blocks landing. Bring such tradeoffs to the owner. Incorrect output, starvation or broken cancellation always blocks a change.
+
+**Reopen if** interactive streaming or frequent cancellations become primary workloads.
+
 ## D-024: Confirm linked decode and wall losses together  (2026-12-16, status: accepted, amends D-022)
 
 **Decision.** The owner approved the same single reverse-order repeat when the only two losing controls are decode and wall throughput from the same generation requests at one prompt depth.
@@ -25,7 +35,7 @@ Decision / Context / Consequences / Reopen if
 
 **Reopen if** the harness stops measuring decode and wall throughput on the same requests.
 
-## D-023: Include llmp request scheduling in phase 1  (2026-12-16, status: accepted, amends D-016)
+## D-023: Include llmp request scheduling in phase 1  (2026-12-16, status: accepted, amends D-016, priority amended by D-025)
 
 **Decision.** The owner opened `llama-server` scheduling to optimizations that llmp also implemented. Evaluate them in P1d and record each donor implementation and outcome in the [port ledger](port-ledger.md#server-request-scheduling).
 

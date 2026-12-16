@@ -162,8 +162,8 @@ The owner reopened scheduling for llmp optimizations in P1d (D-023). The source 
 
 | llmp behavior | Fork status |
 | --- | --- |
-| `NextCohortUnit` prefers the fewest remaining prompt rows after reuse, then the oldest admission. At the starvation bound it favors the longest-waiting prompt, unless the shortest has started and is close to finishing. | Pending. Measure short requests behind long ones and progress for the long request under repeated arrivals. |
-| A due generation takes priority over any prompt. Ready decodes also run when no prompt is runnable. | Pending. Compare prompt and decode scheduling with continuous batching, including mixed batches that lose fusion on a partial tile. |
+| `NextCohortUnit` prefers the fewest remaining prompt rows after reuse, then the oldest admission. At the starvation bound it favors the longest-waiting prompt, unless the shortest has started and is close to finishing. | [Prompt ordering alone](scheduling.md) increased average completion time for four equal prompts on both GPUs. All four slots participated. Slot placement complicates the staggered case. |
+| A due generation takes priority over any prompt. Ready decodes also run when no prompt is runnable. | [Separate decode waves](scheduling.md) finished four equal prompts sooner with longer gaps while streaming. Measure per-request completion with matched slots, including short prompts, and verify progress under repeated arrivals. |
 
 `SelectCompatibleCohortGroup` limits a decode wave by capacity and memory budget. The separate `RunCausalWave` trial mixes prompt and decode rows when `supports_causal_waves()` is enabled. It is off by default in llmp and remains excluded under D-016.
 
