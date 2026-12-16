@@ -59,4 +59,18 @@ Test the other implementation in llmp's `src/kernels/ggml/mxfp4_mxfp8_mma.cu` se
 | Pipelined | 0.95107 [0.94528, 0.95690] | 0.86997 [0.86730, 0.87264] | 0.82531 [0.82339, 0.82723] |
 | Repeat | 0.95543 [0.94912, 0.96178] | 0.87055 [0.86486, 0.87627] | 0.82265 [0.82024, 0.82507] |
 
-Both builds passed 341 operator cases, 10 tail cases and 16 cases each for auto, Q4 and Q8. They reproduced the MXFP8 perplexities above, including the GPT-OSS loss. GPT-OSS decode in the first run rose to 1.00968 [1.00357, 1.01583]. All six wall throughput upper limits were below 0.98. These model timings include changing activation precision and the existing fallback. The pipeline does not qualify. Test llmp's `ExpertColumnsOpt` in `src/kernels/ggml/mul_mat_q.cu` separately. It adds `max(8, mean/2)` to the rounded-up mean when the column grouping override is off.
+Both builds passed 341 operator cases, 10 tail cases and 16 cases each for auto, Q4 and Q8. They reproduced the MXFP8 perplexities above, including the GPT-OSS loss. GPT-OSS decode in the first run rose to 1.00968 [1.00357, 1.01583]. All six wall throughput upper limits were below 0.98. These model timings include changing activation precision and the existing fallback. The pipeline does not qualify.
+
+### Routed tile estimate
+
+Test llmp's `ExpertColumnsOpt` from `src/kernels/ggml/mul_mat_q.cu` at the same pin. It adds `max(8, mean/2)` to the rounded-up mean number of columns per expert when the column grouping override is off. Apply the estimate only to routed MXFP8 products in the pipeline above. On GB10, two ABBA blocks per case comparing this estimate with the rounded-up mean gave ratios of 0.89851 to 1.33813 across 36 operator cases. Paired 95% intervals were above one for 22 and below one for five. Treat this small survey as diagnostic.
+
+Measure the combined pipeline and estimate against the same fork with 4096 input tokens, 33 generated tokens and four ABBA blocks. Rates are tokens/s. Ratios include paired 95% intervals.
+
+| Model | Prefill fork / trial | Prefill ratio | Decode ratio | Wall ratio |
+| --- | ---: | --- | --- | --- |
+| Gemma | 3021.32 / 2950.60 | 0.97659 [0.96967, 0.98357] | 0.99982 [0.99534, 1.00433] | 0.98342 [0.97885, 0.98801] |
+| GLM | 2354.36 / 2115.17 | 0.89841 [0.89026, 0.90663] | 1.00419 [0.99981, 1.00858] | 0.92171 [0.91484, 0.92862] |
+| GPT-OSS | 4702.77 / 4176.57 | 0.88811 [0.88234, 0.89391] | 0.99454 [0.98928, 0.99982] | 0.91932 [0.91454, 0.92413] |
+
+All three models lost prefill and wall throughput. Keep the current path. These results cover MXFP8 only. Evaluate other expert products with their own routing distributions.
