@@ -171,6 +171,12 @@ The last column gives the fork counterpart in `ggml/src/ggml-cuda/`.
 | Looped stage, relative-position bias | inkling2_loop | block-mix ops, `biased_attn.cu` | `inkling2.cu`, with a fused relative-position bias |
 | Gated short convolution | lfm2, lfm2moe | `gated_short_conv` | Not determined |
 
+### Quantized cache writes
+
+| llmp source under `src/kernels/ggml/` | Fork location under `ggml/src/ggml-cuda/` | Status |
+| --- | --- | --- |
+| `02315a7c5`, `kv_quant_store.cu`, `kv_quant.cuh` | `set-rows.cu` | [One warp per Q8_0 or Q4_0 block](cache-stores.md) on contiguous F32 rows with I64 indices. Keep separate K and V graph nodes. |
+
 ## Backport candidates for llmp
 
 These are changes measured in llama.cpp. A backport still needs a comparison against llmp's current implementation using its own workloads and gates.
@@ -178,6 +184,7 @@ These are changes measured in llama.cpp. A backport still needs a comparison aga
 | llmp source | Fork change | Evidence and follow-up |
 | --- | --- | --- |
 | `c80403980`, `src/kernels/decode/sm86_kernels.cu`, `Nvfp4Sm86SmallMMmaKernel` | Trial only. Split activations across two exponent ranges in otherwise unused MMA columns at C2/C4. Keep weights packed until the register unpack and accumulate in F32. | [Initial combined measurements](wins.md#nvfp4-decode-on-rtx-3080-ti). Compare the split to llmp's current range guard, count replays and check extreme inputs, conversion cost and the Ada result. The measured bundle also contains fused gate/up. |
+| `02315a7c5`, `src/kernels/ggml/kv_quant.cuh` | Use the first matching lane from a ballot to get the sign of the Q4_0 maximum. Store bytes directly for Q8_0 and Q4_0. | [Cache writes](cache-stores.md) preserve the serial output bytes. Compare both choices inside llmp's grouped store, keeping its rounding rules. |
 | `02315a7c5`, `third_party/patches/ggml/0009-llmp-immutable-mmvq-pdl.patch` | Infer a safe row limit for prefetch from the ordinary dense product's weight tensor and skip the extra kernel lookup on pre-Hopper hardware. | [Prefetch and signaling](mmvq-pdl.md#selection-and-correctness) sped up Gemma 4 E2B on GB10. Check whether any llmp products still use the ordinary entry point before extending its prepared-only path. No measured gain over llmp's prepared path. |
 | `02315a7c5`, `third_party/patches/ggml/0006-llmp-softmax-empty-rows.patch` | Seed a nonzero denominator and use a finite shift only when the maximum including sinks is negative infinity. | [FLAN-T5 and operator checks](empty-softmax.md#reproduction). Avoids the invalid subtraction and keeps NaNs observable on CUDA. Check llmp's broader nonfinite-input contract before changing the policy. |
 | `02315a7c5`, `third_party/patches/ggml/0012-llmp-f32-f16-binbcast.patch` | Share the CUDA operand dispatcher between single operations and fused chains. | [Mixed-width checks](mixed-broadcast.md#checks) exercise the same F16 operand width for both. Check the fused caller on llmp's pin. This simplifies maintenance without a claim of higher throughput. |

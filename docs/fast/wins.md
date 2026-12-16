@@ -4,7 +4,7 @@ Use this index to pick individual changes for upstream. Each evidence link gives
 
 ## Landed speed changes
 
-All three passed the fork checks, independent review and Gemini 4 Neon review. Upstream is unmodified llama.cpp `a10292098` (b13278). The previous fork includes earlier commits. Use the previous-fork comparison to estimate what one patch adds. Recheck it in isolation on the intended upstream base before submission.
+Each entry requires the fork checks, independent review and Gemini 4 Neon review. Upstream is unmodified llama.cpp `a10292098` (b13278). The previous fork includes earlier commits. Use the previous-fork comparison to estimate what one patch adds. Recheck it in isolation on the intended upstream base before submission.
 
 The server results below use one active request. Changes are percentages of throughput. The interval is the paired 95% interval on decode versus upstream. A positive number means faster.
 
@@ -16,6 +16,8 @@ The server results below use one active request. Changes are percentages of thro
 | 0024, same | RTX 3080 Ti | -0.08 | 231.07 -> 240.85 | +4.23 [+3.73, +4.73] | +4.16 |
 | [0009 MMVQ prefetch](mmvq-pdl.md), Gemma 4 E2B IT Q4_K_M, F16 KV, 1024 | GB10 | +0.71 | 109.71 -> 116.23 | +5.95 [+5.39, +6.51] | +6.17 |
 | 0009, same | RTX 3080 Ti | -0.08 | 238.40 -> 238.27 | -0.06 [-0.26, +0.15] | +0.07 |
+| [Quantized cache writes](cache-stores.md), Qwen3-1.7B Q8_0, Q8_0 KV, 4096 | GB10 | +3.70 | 96.74 -> 99.72 | +3.08 [+2.78, +3.38] | +0.53 |
+| Cache writes, same | RTX 3080 Ti | +2.52 | 251.34 -> 255.68 | +1.73 [+1.39, +2.07] | +1.45 |
 
 Fixed concurrency keeps C1, C2 or C4 sequences active together. Each triple gives aggregate decode throughput changes in that order, in percent. These runs have a different request schedule from the server runs. The evidence links above also report per-sequence rates and simultaneous server requests.
 
@@ -27,12 +29,15 @@ Fixed concurrency keeps C1, C2 or C4 sequences active together. Each triple give
 | 0024 | 8192 | RTX 3080 Ti | +4.44 / +8.94 / +12.67 | +4.22 / +5.92 / +9.23 |
 | 0009 | 4096 | GB10 | +6.10 / +10.67 / +7.71 | +6.08 / +10.76 / +8.00 |
 | 0009 | 4096 | RTX 3080 Ti | -0.09 / +0.03 / +0.12 | +0.03 / +0.10 / +0.11 |
+| Cache writes | 4096 | GB10 | +2.67 / +2.64 / +4.46 | +0.37 / +0.89 / +1.45 |
+| Cache writes | 4096 | RTX 3080 Ti | +1.78 / +3.43 / +5.75 | +1.28 / +2.97 / +4.07 |
 
 ### What to isolate
 
 - **0025** (`116e95386`, concurrency in `f2d44588c`) was the first runtime change. It skips whole masked warps and reuses mask values. Skipping needs fully masked groups on the vector path. Mask reuse can help even with all keys visible. Default F16 controls saw little change. Quality held. llmp could not run this shared-KV configuration.
 - **0024** (`cd0fd208b`) keeps Q in F32 and unpacks Q4_0 pairs in registers. Relative RMS error fell from 0.0131 to about 0.0000003 in the oracle. Test separately from 0025, which touches the same loop. On GB10 most of the fixed-concurrency speedup was already present. The owner accepted small losses on unchanged F16 controls.
 - **0009** (`ee712b1df`) prefetches immutable weights before the PDL wait and signals completion early. It needs programmatic dependent launch support. The RTX 3080 Ti ran the fallback. Quality held. The pooled RTX two-request control at 4096 was -0.52% [-1.09, +0.06] versus the previous fork.
+- **Cache writes** can be tested independently of attention changes. The 1024-column, 512-row Q8_0 store was 6.53x as fast on GB10 and 4.65x on RTX against upstream. Single-request Qwen3 prefill gained 2.64% and 2.33% against the previous runtime. The GB10 single-request decode interval against that runtime includes zero change.
 
 ## Landed correctness changes
 

@@ -80,6 +80,45 @@ static __global__ void k_set_rows_quant(const src_t * __restrict__ src0,
     GGML_UNUSED(ne13);
 }
 
+// One warp quantizes a block of 32 consecutive values.
+template <typename block_t>
+static __global__ void k_set_rows_quant_warp(const float * src, const int64_t * ids, block_t * dst, int64_t ncols) {
+    static_assert(QK8_0 == WARP_SIZE && QK4_0 == WARP_SIZE);
+    const int64_t col = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (col >= ncols) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    const int lane = threadIdx.x % WARP_SIZE;
+    const float x = src[blockIdx.y*ncols + col];
+    const float amax = warp_reduce_max<WARP_SIZE>(fmaxf(0.0f, fabsf(x)));
+    block_t * block = dst + ids[blockIdx.y]*(ncols/WARP_SIZE) + col/WARP_SIZE;
+
+    if constexpr (std::is_same_v<block_t, block_q8_0>) {
+        const float d  = amax / 127.0f;
+        const float id = d ? 1.0f/d : 0.0f;
+        if (lane == 0) {
+            block->d = d;
+        }
+        block->qs[lane] = roundf(x*id);
+    } else {
+        // Match the serial loop when the largest magnitude occurs with both signs.
+        const int first = __ffs((unsigned int) ggml_cuda_ballot(fabsf(x) == amax)) - 1;
+        const float vmax = amax ? ggml_cuda_shfl(x, first) : 0.0f;
+        const float d  = vmax / -8.0f;
+        const float id = d ? 1.0f/d : 0.0f;
+        if (lane == 0) {
+            block->d = d;
+        }
+        const int q = min(15, (int8_t) (x*id + 8.5f));
+        const int hi = ggml_cuda_shfl_xor(q, QK4_0/2);
+        if (lane < QK4_0/2) {
+            block->qs[lane] = q | (hi << 4);
+        }
+    }
+}
+
 // Template dispatch function for quantized set_rows
 template<typename src_t, typename idx_t, typename block_type, int qk, void (*quantize_func)(const float*, block_type*)>
 static void set_rows_cuda_quant(
@@ -92,6 +131,18 @@ static void set_rows_cuda_quant(
         cudaStream_t stream) {
 
     GGML_ASSERT(ne00 % qk == 0);
+    if constexpr (std::is_same_v<src_t, float> && std::is_same_v<idx_t, int64_t> &&
+                  (std::is_same_v<block_type, block_q8_0> || std::is_same_v<block_type, block_q4_0>)) {
+        if (ne02 == 1 && ne03 == 1 && ne00 > 0 && ne00 <= UINT32_MAX && ne01 > 0 && ne01 <= UINT16_MAX &&
+                nb01 == ne00*sizeof(float) && nb10 == sizeof(int64_t) && nb1 == (ne00/qk)*sizeof(block_type) &&
+                ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size == WARP_SIZE) {
+            static_assert(CUDA_SET_ROWS_BLOCK_SIZE % WARP_SIZE == 0);
+            const dim3 grid((ne00 + CUDA_SET_ROWS_BLOCK_SIZE - 1)/CUDA_SET_ROWS_BLOCK_SIZE, ne01);
+            k_set_rows_quant_warp<<<grid, CUDA_SET_ROWS_BLOCK_SIZE, 0, stream>>>(src0_d, src1_d, dst_d, ne00);
+            return;
+        }
+    }
+
     const int64_t ne_total = (ne00 * ne01 * ne02 * ne03) / qk;
     const int num_blocks = (ne_total + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE;
     const dim3 block_size(CUDA_SET_ROWS_BLOCK_SIZE);

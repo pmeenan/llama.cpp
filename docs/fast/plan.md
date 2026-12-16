@@ -44,6 +44,7 @@ Exit when all 25 patches have a disposition with evidence, including the existin
 ### P1c - Existing GGUF kernels  `in progress`
 
 - [x] Map the vector weight types to [observed decode workloads](decode-coverage.md). Keep kernel selection and model speed as separate checks.
+- [x] Compare [Q8_0 and Q4_0 cache writes](cache-stores.md) with serial block quantization and check the stored bytes.
 - [ ] Compare llmp's integer tensor-core products, few-row kernels, prefetch, L2 tiling and F16/BF16 vector products with the current MMQ, MMVQ and MMVF choices.
 - [ ] Evaluate grouped and sparse attention, split-KV MLA, mask construction, FlashAttention-2 prefill and MoE routing and expert kernels. Resolve [question 12](features.md#open) per applicable low-precision family without CUTLASS.
 

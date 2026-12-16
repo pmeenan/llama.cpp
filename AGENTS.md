@@ -64,7 +64,7 @@ Always read (it's short): [docs/fast/workflow.md](docs/fast/workflow.md) - the b
 
 ## Current status
 
-**P1b through P1d (CUDA)** are in progress. CUDA vector attention skips fully masked keys and keeps F32 queries for Q4_0 keys. Eligible dense CUDA vector products prefetch constant weights with programmatic dependent launch. CPU and CUDA handle empty softmax rows. CPU, CUDA and SYCL support mixed F32 and F16 broadcasts. The [port ledger](docs/fast/port-ledger.md) tracks coverage, outcomes and improvements to bring back to llmp. Each phase 1 optimization needs independent Gemini 4 Neon review with medium reasoning after regular review passes. See [workflow.md](docs/fast/workflow.md) and [plan.md](docs/fast/plan.md).
+**P1b through P1d (CUDA)** are in progress. CUDA vector attention skips fully masked keys and keeps F32 queries for Q4_0 keys. Eligible dense CUDA vector products prefetch constant weights with programmatic dependent launch. CUDA writes Q8_0 and Q4_0 cache blocks one warp at a time. CPU and CUDA handle empty softmax rows. CPU, CUDA and SYCL support mixed F32 and F16 broadcasts. The [port ledger](docs/fast/port-ledger.md) tracks coverage, outcomes and improvements to bring back to llmp. Each phase 1 optimization needs independent Gemini 4 Neon review with medium reasoning after regular review passes. See [workflow.md](docs/fast/workflow.md) and [plan.md](docs/fast/plan.md).
 
 <!-- END fast-fork block -->
 
