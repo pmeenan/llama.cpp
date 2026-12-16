@@ -35,9 +35,12 @@ Exit after the first qualifying performance change is committed with both review
 - [x] Reproduce the 0024 offset error and [keep the query in F32 for Q4_0 vector attention](q4-attention.md).
 - [x] Check the [0001 buffer guards and FP4 activation choices, including 0015 and 0028](fp4-activations.md). Keep the upstream behavior.
 - [x] Check [0008 on widened attention](attention-192.md). Revisit with a native 192/192 caller.
-- [ ] Check 0003, 0018, 0019 and 0031 against upstream and measured attention work.
+- [x] Compare 0003, 0018, 0019 and 0031 against [measured attention work](attention-trials.md). Reject blanket sparse widening and the measured dense-row specialization.
+- [ ] Verify the x4 load simplification and qualify the F16 Lightning Indexer on the current fork.
 - [x] Adapt [0009 to the live dense MMVQ path](mmvq-pdl.md) and measure prefetch and signaling separately.
-- [ ] Check dispatch-dependent changes 0013 and 0026. Compare 0014 and 0016 with upstream column ordering. Evaluate 0021 and 0029 with their callers, keeping the original fallback. Address 0029 separately with fusion tests.
+- [x] Check [0013 on Gemma 2 and 0026 on GLM](attention-trials.md). Keep the ordinary softcap.
+- [x] Compare [0014, 0016 and 0021 with upstream column order and occupancy](mmq-trials.md). Reject broad grouping and the fixed launch bound.
+- [ ] Verify the causal tail for 0026, test the remaining expert grouping cases and check [0029](mmq-trials.md) separately with fusion tests.
 
 Exit when all 25 patches have a disposition with evidence, including the existing exclusions for build glue.
 
@@ -54,7 +57,8 @@ Exit with an itemized ledger covering [the confirmed families](features.md#phase
 
 - [x] Check [CUDA graph reuse, launch gaps and the products shared across requests](graph-reuse.md). Compare the existing prompt sizes with wider batches on dense and routed models.
 - [ ] Measure activation preparation, graph fusions, row-band dispatch and further work shared across slots without changing server request scheduling. The [decode sweep](measurements.md#decode-concurrency) covers C1, C2 and C4 throughout phase 1.
-- [ ] Compare device-side sampling and host-side argmax work with upstream. Check generalization of tuned rules on eligible hardware with different budgets.
+- [x] Compare [device-side sampling and host-side argmax](dispatch-trials.md) with upstream. Retain the existing sampling path.
+- [ ] Check generalization of tuned rules on eligible hardware with different budgets.
 
 Exit after measuring the remaining host and dispatch gaps and resolving the associated ledger entries. Work tied to a P1b or P1c kernel belongs with that kernel.
 

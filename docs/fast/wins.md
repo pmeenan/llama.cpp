@@ -135,6 +135,27 @@ RTX 3080 Ti, Q8_0, one request, 1024 input and 128 output tokens. Three samples 
 
 Across the whole run, including warmup, priming and one-token probes, Granite accepted 284 of 339 proposed tokens on repeated inputs and 29 of 75 on fresh windows. A kernel comparison should disable prediction on both sides. When evaluating the predictor, report both prompt patterns.
 
+### Attention and dispatch candidates
+
+The [attention](attention-trials.md), [MMQ](mmq-trials.md) and [dispatch](dispatch-trials.md) trials compare a candidate with its own scratch control and, where available, unmodified `a10292098`. A dash means no paired upstream result. The controls used the early fork `116e95386` with 0025. The 0018 control also included preliminary MMVQ prefetch and the 0031 register-K control included prefetch and KV writes. Only the incremental column isolates the trial change.
+
+The server used one request, F16 KV, FlashAttention and normally four ABBA blocks. Brackets give paired 95% intervals. Each wide run used batch and microbatch 4096 on both sides. Other rows used 2048 / 512. DeepSeek is V4 Flash IQ2_XXS. GLM is GLM-4.7-Flash MXFP4_MOE.
+
+| Candidate and model | GPU | Prompt / outputs | Phase | Incremental change (%) | vs upstream (%) | What still matters |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0019 x4 index, full DeepSeek | GB10 | 12288 / 17 | Prefill | +1.91 [+1.54, +2.28] | - | Full SWA. Check Qwen4 gated delta net. |
+| 0018 dense rows, GLM | GB10 | 4096 / 65 | Prefill | +4.94 [+4.44, +5.44] | +4.61 | Confirmed Qwen3 control loss blocks this build. |
+| 0026 causal tiles, GLM | GB10 | 4096 / 33 wide | Prefill | +17.35 [+16.82, +17.88] | - | Verify the ordered tail when reusing a graph. |
+| 0031 register K, DeepSeek four layers | RTX 3080 Ti | 8192 / 33 | Prefill | +0.89 [+0.69, +1.10] | +0.88 | Operator 3.79x. Full-model check open. |
+| 0016 whole tiles, DeepSeek four layers | RTX 4080 SUPER | 4096 / 17 wide | Prefill | +2.84 [+2.52, +3.16] | +2.81 | Two blocks. Smaller IQ2 control lost. |
+| 0029 direct GLU output, Qwen3-1.7B Q8_0 | GB10 | 4096 / 33 | Prefill | +7.89 [+7.01, +8.77] | - | Recheck down layout and zero groups. |
+| 0029 GLU during packing, Qwen3-8B Q4_0 | RTX 3080 Ti | 4096 / 33 | Prefill | +2.05 [+1.84, +2.26] | - | Separate gate and up projections. |
+| Gate/up pairing, Qwen3-8B Q4_0 | RTX 4080 SUPER | 4096 / 17 | Prefill | +4.07 [+1.13, +7.10] | +4.26 | Two blocks. Adding direct output gave +0.75% [-0.46, +1.97] vs pairing. |
+| Dense MMQ pack reuse, Qwen3-1.7B Q8_0 | RTX 4080 SUPER | 4096 / 129 | Prefill | +1.15 [+0.32, +2.00] | +1.03 | More scratch. GB10 +1.65% incrementally. |
+| Two norms and residual, Gemma 4 E2B IT Q4_K_M | RTX 4080 SUPER | 4096 / 97 | Decode | +2.71 [+0.64, +4.83] | +3.17 | Explicit F32 FMA. GB10 quality open. |
+| Four-tap convolution, Qwen4-35B-A3B Q8_0 | GB10 | 4096 / 17 wide | Prefill | +2.89 [+2.64, +3.13] | - | Isolate history stores from replay. |
+| Absorbed MLA, GLM | GB10 | 8064 / 97 | Decode | +3.93 [+3.48, +4.38] | - | Fixed C4 lost 1.83% in 11 completed blocks. |
+
 ## Selecting future patches
 
 Screen related llmp kernels, fusions and dispatch together. Use traces to verify the active path and count the work removed. Remove one component at a time from a winning bundle. Record the full result once and mark any joint dependency. A change in batch size, precision, cache policy or prompt reuse needs a matched control. Keep exploratory numbers separate until the quality and speed gates pass.

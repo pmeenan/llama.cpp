@@ -18,7 +18,7 @@ Paths in the notes are relative to `~/src/llmp` unless they name a llama.cpp fil
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Forward-port llmp's 25 carried ggml patches | confirmed | `third_party/patches/ggml/0001..0031`, diffs against llama.cpp b13046. Inventoried one by one in [port-ledger.md](port-ledger.md): 18 merge cleanly as text and 7 conflict; 9 are inert until llmp's build guard is removed; 4 are llmp build glue and are not ported; the idea of 0014 is already upstream (#32921). 0025 matches the existing branch `origin/pr/cuda-fattn-vec-skip-masked` |
+| Forward-port llmp's 25 carried ggml patches | confirmed | `third_party/patches/ggml/0001..0031`, diffs against llama.cpp b13046. In the [port ledger](port-ledger.md), 18 apply cleanly as text, seven conflict, nine need the llmp build guard removed and four are build glue. Upstream #32921 covers [part of 0014](mmq-trials.md#0014-and-0016-column-groups). 0025 matches the existing branch `origin/pr/cuda-fattn-vec-skip-masked` |
 | INT8 tensor-core GEMMs for Q4_K and Q8_0, and their siblings (Q2_K..Q6_K, IQ4_NL, IQ4_XS, Q4_0..Q5_1) | confirmed | `src/kernels/ggml/q4k_q80_int8_mma.cu` and related; include ggml's `mmq.cuh`. llmp recorded +32-46% and +18-25% against ggml `mul_mat_q` in a microbenchmark, +8.8% 8K prefill on a 27B Q4_K_M |
 | Decode-time (few-row) products for every GGML encoding | confirmed | `src/kernels/ggml/vecq.cu`, `mmvq_rows.cu`; includes IQ2/IQ3 prefetch. llmp reports 90-98.8% of GB10 memory bandwidth at decode across formats |
 | Fused MMQ epilogues (residual add, GLU, Q8 writeback) | confirmed | Patch 0029; llmp recorded +4.1% / +6.4% prefill. Must fit llama.cpp's own fusion support (`ggml/src/ggml-cuda/fusion.cu`, `tests/fusion`) |
