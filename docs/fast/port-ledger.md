@@ -138,6 +138,8 @@ Section 1 covers the patches on top of ggml. Track the separate llmp kernels in 
 
 The [custom CUDA trials](custom-trials.md) separate native expert products, ordered attention, hyperconnection reductions and paired projections from their combined results. They include paths that ran and lost speed or accuracy.
 
+The [GDN trials](custom-trials.md#recurrent-prefill-on-qwen) isolate the contribution of a chunk kernel from the convolution and gate it absorbs. The [attention scan](custom-trials.md#skipping-masked-attention-blocks) still needs checks on fallback shapes, full masks and slice decode. Hold the [paired Q4_0 prefill trial](custom-trials.md#q4_0-pairing-and-output-packing) after the confirmed RTX control losses. The [TriLM width comparison](custom-trials.md#trilm-prefill-at-four-slots) measures repeated weight conversions at four slots.
+
 ### Scheduling and CUDA graphs
 
 [Graph reuse and dispatch](graph-reuse.md) compares llmp's direct step driver, graph keys and prefill sizing with llama.cpp. Paths below are relative to llmp's `src/`.
@@ -208,7 +210,7 @@ The [custom CUDA trials](custom-trials.md) separate native expert products, orde
 
 These are changes measured in llama.cpp. A backport still needs a comparison against llmp's current implementation using its own workloads and gates.
 
-Two unlanded experiments merit a comparison in llmp. Check ordered attention from [the Gemma trials](custom-trials.md#attention-quality) against llmp on the same 52 chunks. It matched upstream perplexity on both raw and chat-formatted inputs. The earlier trial moved in opposite directions across formats. Establish the llmp baseline before choosing an order. For Q4_0, compare the residual write in the [paired projection](custom-trials.md#qwen3-8b-q4_0) with llmp's existing epilogue. Omitting it cost 91.95 t/s of prefill at C1 on RTX 3080 Ti.
+Three unlanded experiments merit a comparison in llmp. Check ordered attention from [the Gemma trials](custom-trials.md#attention-quality) against llmp on the same 52 chunks. It matched upstream perplexity on both raw and chat-formatted inputs. The earlier trial moved in opposite directions across formats. Establish the llmp baseline before choosing an order. For Q4_0, compare the residual write in the [paired projection](custom-trials.md#qwen3-8b-q4_0) with llmp's existing epilogue. Omitting it cost 91.95 t/s of prefill at C1 on RTX 3080 Ti. For [GDN](custom-trials.md#recurrent-prefill-on-qwen), compare the 16-row MMA order with the blocked solve on longer Qwen4 and Qwen3.5 inputs. The short quality results differ in direction across models.
 
 | llmp source | Fork change | Evidence and follow-up |
 | --- | --- | --- |

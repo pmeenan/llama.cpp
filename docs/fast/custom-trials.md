@@ -60,3 +60,92 @@ Two 4096-token prefill traces per arm gave the same counts. The combination cut 
 - Gemma 4 26B A4B IT MXFP4_MOE, 12-layer slice, same settings. C1 prefill rose from 15640.86 t/s upstream to 16689.60 with pipelined ordered attention and 17546.01 with the combined trial (+12.18%).
 - Llama 3.1 8B NVFP4, 4096 / 17 tokens. Four lanes per packed weight block brought C1 prefill to 4766.99 t/s from 4222.85 upstream and 4487.01 on the previous fork. All three printed perplexity 23.3455 on four 512-token chunks. The first operator screen lost 2.83% on a 32-row projection. Restricting the change to full tiles and using two lanes each introduced further losses. Keep the existing implementation until the crossover is explained.
 - Gemma 4 E2B Q4_K_M, 1024 / 65 tokens. Broad use of integer MMA for K-quant vector products improved C4 decode from 677.17 to 733.65 t/s. C1 fell from 257.99 to 235.22 and C2 from 479.95 to 429.73. Reject broad dispatch. Check projection shape, reuse across columns and the arithmetic of the activation sum separately.
+
+## Recurrent prefill on Qwen
+
+These trials use fast `3faaf76b9` (tb139) as their starting point. Unless noted, `batch75/quick.py` ran `llama-batched-bench` at C1 with 4096 input tokens, 17 outputs, batch and microbatch 4096, F16 cache and FlashAttention. Each of three blocks ran all arms in both orders. Tables comparing pairs of builds use geometric means of paired ratios when the individual blocks are available. Perplexity here uses four 512-token chunks. These short screens cannot establish a quality improvement.
+
+The fused gated delta network (GDN) follows `GdnChunkedKernel` and `rms_norm_order.cuh` from llmp `c252511d0`, under `src/kernels/ggml/`. One kernel handles the convolution, Q and K normalization, gates, recurrent update and gated output norm. A separate store updates history.
+
+### GB10 full models
+
+On spark-b, `gdn143/study.sh "" joined161 brief ha161 ho161 hg161 hc161` ran the following four builds on Q8_0 models against upstream. The common build (ha161) combines hyperconnection and expert changes where applicable, four-tap convolution and output gate fusion. The three other builds add a GDN kernel. The 16-row version ho161 follows the order of llama.cpp's `gated-delta-net-mma.cu`. The 32-row hg161 uses llmp's blocked solve, which splits the linear system into smaller parts. The 16-row hc161 uses a single diagonal block. The log retains means only. There is no unmodified tb139 arm in this run.
+
+| Model | Build | Prefill t/s | vs upstream | vs ha161 | Decode t/s | Perplexity |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B | Upstream | 2590.27 | | | 51.22 | 8.8346 |
+| | ha161 | 3676.95 | +41.95% | | 52.49 | 8.7134 |
+| | ho161 | 3970.87 | +53.30% | +7.99% | 52.50 | 8.7134 |
+| | hg161 | 4017.11 | +55.08% | +9.25% | 52.47 | 8.7556 |
+| | hc161 | 4015.47 | +55.02% | +9.21% | 52.44 | 8.8189 |
+| Qwen3.5-4B | Upstream | 5180.91 | | | 46.97 | 17.1868 |
+| | ha161 | 5677.10 | +9.58% | | 47.60 | 17.1868 |
+| | ho161 | 6308.10 | +21.76% | +11.11% | 47.55 | 17.1868 |
+| | hg161 | 6389.50 | +23.33% | +12.55% | 47.69 | 17.1463 |
+| | hc161 | 6345.94 | +22.49% | +11.78% | 47.59 | 17.1579 |
+
+The Qwen4 change of -0.01381 nats/token and almost all the observed decode gain were already present in ha161. The two llmp arithmetic variants raised Qwen4 loss by 0.0048 and 0.0120 nats/token against ho161, while lowering Qwen3.5 loss. Carry the llama.cpp order into the isolated test. Check both models over more text before choosing on quality.
+
+### RTX 3080 Ti isolation
+
+`integ214/screen.sh x- rtx` measured a revised 16-row kernel on Qwen3.5-4B Q8_0. This version uses the stock MMA eligibility check. The GB10 table above measures the earlier ho161 implementation. It gives no result for the revised k214 or kh214. All arms printed perplexity 17.1617. The range in parentheses spans the three paired block ratios. It is not a confidence interval.
+
+| Build | Prefill t/s | Prefill comparison | Decode comparison |
+| --- | ---: | --- | ---: |
+| Upstream | 9166.33 | | |
+| tb139 | 9180.64 | +0.16% vs upstream | +0.07% |
+| Revised kernel alone (k214) | 9656.40 | +5.18% vs tb139 (+4.33 to +5.87%) | -0.04% |
+| ha161 | 9598.19 | +4.55% vs tb139 (+3.87 to +4.95%) | +0.40% |
+| Revised kernel on ha161 (kh214) | 9672.18 | +0.77% vs ha161 (+0.45 to +1.15%) | -0.21% |
+| Earlier kernel on ha161 (ho161) | 9503.74 | -0.98% vs ha161 (-1.02 to -0.92%) | +0.13% |
+
+The two gains overlap. In the combined trace the chunk and history store took 329.36 ms against 332.49 ms for the operations they replaced in ha161. All three of tb139, k214 and kh214 passed 11/11 targeted cases with fusion on and off. The reset and output checks covered 60 cases at each of 16, 32, 48 and 64 value heads. Each candidate took the new path in 16 cases per head count (64 total) with zero maximum absolute difference. A separate four-layer Qwen4 slice run had large stalls. Exclude it from the speed claim and keep the samples for diagnosis.
+
+## Skipping masked attention blocks
+
+On RTX 3080 Ti, `fat197/run.sh` and `fat197/models.sh x- rtx` compared tb139 with a first and last visible block scan. The port follows llmp `c252511d0` in `src/kernels/ggml/fattn_owner_{range,kernel}.cuh` and ggml patch 0026 (`llmp-fattn-whole-tiles-sync`). It keeps stream-K cuts and the original key order. The condition for splitting tiles was at least four tiles per block (fr197) or two (fs197). An ascending traversal (fa197) lost to descending on causal inputs. All three matched tb139 on all 216 output checks.
+
+At 4096 / 17 tokens with the same settings as the Qwen run, fr197 and fs197 raised Gemma 4 E2B IT Q4_K_M prefill against tb139 by 6.51% (three-block range +2.02 to +10.74%) and 9.07% (+5.30 to +13.30%). The tb139 vs upstream control ranged from -0.63 to +3.91%. The arithmetic means were 23447.55 t/s upstream, 25176.41 with fr197 (+7.37%) and 25769.60 with fs197 (+9.90%). The two variants used the same path here. In two warm requests attention fell from 39.26 / 39.44 ms to 9.77 / 10.23 ms and 10.21 / 10.19 ms respectively. The fixed order always put fs197 in the middle of the block. These traces do not explain the 2.40% difference between variants. All arms printed perplexity 220.9224 on three 4096-token chunks.
+
+On the 12-layer Gemma 4 MoE slice, the same changes gained 7.04% and 7.56% prefill against tb139. Decode lost 0.87% and 0.81% respectively across three blocks. Investigate the loss before accepting either path. The lower threshold also lost on some full masks. At head size 256, five KV heads, grouping factor two, 2304 keys and 2112 queries it ran at 0.898x with the full mask and 1.422x with a 1024-key window. The amount of skipped work matters.
+
+The expected fallbacks also lost speed in the two-block probe. At the same dimensions fr197 lost 5.5% on the window and 3.1% on a causal mask. The ascending variant lost 6.0% and 4.2%. At head size 512, two KV heads, grouping factor eight, 2304 keys and 1023 queries all three variants lost 1.5% on the window. Check the cost of selection and the moved `KV_max` launch on the fallback before tuning the split threshold.
+
+## Q4_0 pairing and output packing
+
+On RTX 3080 Ti, `q4pair198/screen-parent.sh x- rtx` and `join212/screen.sh x- rtx` separated three changes from the [earlier Qwen3-8B run](#qwen3-8b-q4_0) with the same 4096 / 33 tokens and 2048 / 512 batch sizes. The sources are llmp `c252511d0`, `src/kernels/ggml/q4k_q80_int8_mma.cu`, its common header and `vecq.cu` (`VecQGluQ8Kernel`). The first three rows isolate one change at a time. The last row compares the combined build with tb139. The first two use three mirrored blocks, the last two use two.
+
+| Change | Prefill C1 / C2 / C4 | Decode C1 / C2 / C4 |
+| --- | --- | --- |
+| Pair gate and up, write Q8_1 directly (qp198 vs tb139) | +5.82 / +5.81 / +5.83% | -0.07 / 0.00 / +0.31% |
+| Add residual in the epilogue (qpr198 vs qp198) | +1.60 / +1.59 / +1.54% | +0.10 / +0.36 / +0.11% |
+| Pack GLU output in decode (ju212 vs qpr198) | 0.00 / -0.05 / -0.02% | +0.61 / +2.23 / +2.21% |
+| All three (ju212 vs tb139) | +7.56 / +7.39 / +7.46% | +0.45 / +2.25 / +2.34% |
+
+Prefill launches fell from 7985 to 6865 with qp198, to 6305 with qpr198 and to 6304 with ju212. Upstream and all candidates printed perplexity 17.7607 on three 512-token chunks and 21.3579 on two 4096-token chunks.
+
+**Hold qp198.** The separate server gate (`gate213/run.sh x- qp198 tb139`, 4096 / 65 tokens) confirmed the target in four ABBA blocks. Prefill rose from 5401.08 to 5703.64 t/s against upstream (+5.60%, 95% interval +5.38 to +5.82%) and from 5417.27 to 5719.59 against tb139 (+5.58%, +5.44 to +5.73%). Two Qwen3-1.7B Q8_0 controls at 1024 tokens still showed losses against tb139. The server lost decode and wall throughput. A separate fixed-concurrency run with 64 decode steps gained at C1 and lost at C2 and C4. Each comparison includes all 16 blocks after the single reverse-order repeat (D-022).
+
+| Control | Previous t/s | qp198 t/s | Change | 95% interval |
+| --- | ---: | ---: | ---: | ---: |
+| Server decode | 284.17 | 282.47 | -0.60% | -1.08 to -0.12% |
+| Wall throughput | 2889.57 | 2876.25 | -0.46% | -0.90 to -0.02% |
+| Fixed decode C1 | 296.99 | 297.95 | +0.32% | +0.12 to +0.52% |
+| Fixed decode C2 | 540.87 | 539.42 | -0.27% | -0.49 to -0.05% |
+| Fixed decode C4 | 859.19 | 854.73 | -0.52% | -0.56 to -0.48% |
+
+On Qwen3-8B itself, two simultaneous server requests also lost 0.72% decode throughput against tb139 (214.11 to 212.56 t/s, 95% interval -1.03 to -0.41%) after 16 blocks. Prefill gained 5.74% and wall throughput gained 3.84% in that run. At four simultaneous requests decode was 0.66% lower against tb139 (95% interval -1.50 to +0.19%) and 1.00% lower against upstream (-1.59 to -0.41%), with 12 blocks per comparison. The two-request comparison against upstream gave -0.21% (-0.90 to +0.48%, 12 blocks).
+
+The separate fixed-concurrency run on Qwen3-8B with 64 decode steps gave the following aggregate rates in tokens/s. Each comparison used four blocks. Parentheses show the per-sequence rates.
+
+| Sequences | Upstream | qp198 in upstream pair | tb139 | qp198 in tb139 pair |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 134.96 | 134.87 | 135.27 | 135.22 |
+| 2 | 238.29 (119.14) | 238.07 (119.04) | 238.48 (119.24) | 238.12 (119.06) |
+| 4 | 360.24 (90.06) | 361.76 (90.44) | 360.97 (90.24) | 362.51 (90.63) |
+
+Comparing x-tb139 and x-qp198 with `integ229/classcmp.py` found identical compiled code for all 363 vector product and 1606 attention kernels. The MMQ interfaces and packing kernels changed. Keep the paired projection separate from the ordinary MMQ path in the next trial.
+
+## TriLM prefill at four slots
+
+`tq209/width.py` compared microbatches 512 and 2048 with batch 2048, four 512-token prompts and the same RTX 3080 Ti binary (tf128, the ternary implementation in `3faaf76b9`). Across four mirrored blocks aggregate prefill rose 12.28% [8.53%, 16.16%] for TriLM 1.1B TQ1_0 and 8.74% [8.17%, 9.31%] for TQ2_0. Brackets give paired 95% intervals. Decode intervals included zero. The trace showed 330 dequantizations in place of 660. Dequantization time fell from 27.39 to 13.73 ms and 21.08 to 10.57 ms respectively. Matrix products took about 127 ms in both configurations. The llmp capture used 165 tile launches and no separate conversion. This identifies repeated conversion as one cost to test with packed prefill. It does not apportion the whole gap.

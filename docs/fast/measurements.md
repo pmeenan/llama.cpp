@@ -23,6 +23,22 @@ cmake --build "$build" --parallel "$jobs" --target llama-bench llama-batched-ben
 
 Use llmp's `tools/refbuild export` and `tools/refbuild build` at the recorded SHA with targets `llmp-runtime llmp`. On the Sparks select `spark-native`, on the workstation `native`. Set `LLMP_CUDA_ARCHITECTURES` to 121 or 86 respectively in the reference CMake cache to avoid building unused architectures. Import the same GGUF with `llmp import "$model" --store "$store"` and use the artifact directory it prints. The harness checks the multiset of GGUF source digests and rejects lossy transcodes. The fork itself has no llmp dependency.
 
+## Model loading
+
+Use the same load mode on both sides of a comparison. Keep it fixed across repeats. For a new large-file server comparison, time startup separately and check that each shard actually opened with direct I/O. The common argument is `--load-mode dio` or `LLAMA_ARG_LOAD_MODE=dio`. Keep the default on tools without this option. Load time is outside the prefill and decode measurements.
+
+On upstream `a10292098`, `io194/start.sh` ran `llama-server` in auto / direct / direct / auto order, reversing that order for the second block where present. Times below are mean seconds from the start of model loading to the server's model-loaded message. These are repeated launches without flushing the filesystem cache. Each direct run reported a direct open without fallback. A greedy nine-token request returned the same digest across modes for each file.
+
+| Host | GGUF | Runs per mode | Auto | Direct |
+| --- | --- | ---: | ---: | ---: |
+| spark-b, GB10 | DeepSeek-V4-Flash IQ2_XXS, 86.72 GB | 2 | 76.784 | 10.628 |
+| spark, GB10 | Gemma 4 26B A4B IT MXFP4_MOE | 2 | 2.040 | 2.983 |
+| spark, GB10 | Qwen3-1.7B Q8_0 | 4 | 0.460 | 0.731 |
+| RTX 3080 Ti | Qwen3-8B Q4_0 | 4 | 0.734 | 1.085 |
+| RTX 3080 Ti | Qwen3-1.7B Q8_0 | 4 | 0.354 | 0.659 |
+
+Use direct I/O on the large DeepSeek file for new server comparisons on spark-b. It cut the mean by 66.16 s per load. Keep auto for the other four cases measured here. Recheck after a change of host, storage or file.
+
 ## Speed
 
 The small matrix uses Qwen3-1.7B Q8_0 and Gemma 4 E2B IT Q4_K_M at 1024 and 4096 prompt tokens on GB10 and RTX 3080 Ti. Use one slot, all layers on GPU, flash attention, F16 KV, batch 2048, microbatch 512 and 97 greedy output tokens with EOS ignored. Disable llmp history prediction and the server RAM prompt cache (RE-002). For each applicable llmp optimization select a model and workload that exercise the changed path, verify dispatch and include a relevant fallback or dense control. For the wider matrix also include Qwen3-1.7B at two and four concurrent requests, Qwen3-8B Q4_0 and Llama 3.1 8B Instruct NVFP4 where supported, Gemma 4 26B A4B IT MXFP4_MOE and Qwen4-35B-A3B Q8_0 on GB10, and the targets of landed optimizations. Report any unavailable or incomparable cell with its reason.

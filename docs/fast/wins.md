@@ -94,9 +94,11 @@ Both passed independent review and Gemini 4 Neon review. The owner accepted the 
 
 ## Preliminary trials for prioritization
 
-These scratch builds have **no acceptance decision**. Results below are short screens. They have no independent review or phase-close quality result. Each GPU is measured separately.
+These scratch builds are **unmerged**. Results below are short screens unless a separate gate is recorded. The trial kernels still need independent review and phase-close quality checks. Each GPU is measured separately.
 
-See [custom CUDA kernel trials](custom-trials.md) for matched runs, individual components, launch counts, quality and rejected variants. On GB10 the Gemma 4 bundle with ordered attention gained 46.45% prefill. Fusing GEGLU and packing its output directly brought the combined gain to 58.90%. The Qwen4 F32 bundle gained 37.87%. On RTX 3080 Ti the paired Qwen3-8B Q4_0 path gained 7.52% prefill and 0.79% / 2.48% / 2.61% decode at C1 / C2 / C4. All three still need qualification.
+See [custom CUDA kernel trials](custom-trials.md) for matched runs, individual components, launch counts, quality and rejected variants. On GB10 the Gemma 4 bundle with ordered attention gained 46.45% prefill. Fusing GEGLU and packing its output directly brought the combined gain to 58.90%. The Qwen4 F32 bundle gained 37.87%. On RTX 3080 Ti the paired Qwen3-8B Q4_0 path gained 7.52% prefill and 0.79% / 2.48% / 2.61% decode at C1 / C2 / C4. See below for the later Q4_0 control results.
+
+The [recurrent prefill trials](custom-trials.md#recurrent-prefill-on-qwen) reached +53.30% on Qwen4-35B-A3B and +21.76% on Qwen3.5-4B on GB10 with the earlier ho161 kernel in llama.cpp's arithmetic order. Adding the chunk kernel to the shared stack accounted for +7.99% and +11.11% respectively. On RTX 3080 Ti, ho161 lost 0.98% against that stack on Qwen3.5. An isolated revision gained 5.18% over the fork there. The GB10 figures do not cover the revision. The [Q4_0 pairing trial](custom-trials.md#q4_0-pairing-and-output-packing) passed its prefill target but lost Q8_0 decode and wall throughput, plus Q4_0 decode with two simultaneous requests. Keep the residual and decode packing results separate.
 
 ### NVFP4 decode on RTX 3080 Ti
 
