@@ -90,7 +90,7 @@ The owner's list at kickoff. Details of the NVIDIA hosts are in llmp's `docs/env
 | workstation (local) | RTX 3080 Ti (12 GB) | Shared with other measurement work: wrap anything heavy in `hostlock shared --label "fast-llama.cpp: <what>" -- <command>` and never work around the wait |
 | `spark`, `spark-b` (ssh) | GB10 DGX Spark | llmp's primary target and the main place to compare against llmp. Shared with llmp work: everything runs through `spark-job` (D-009) - `--gpu` (exclusive) for timing, `--gpu-functional` for GPU tests, `--shared` for builds. Never plain ssh for work, never a build inside an exclusive job. Procedure: llmp's `docs/workflow-reference.md`, "Long runs on the Sparks" |
 | `wsl` (ssh) | RTX 4080 SUPER | Second discrete NVIDIA generation |
-| `plex` (ssh) | Intel Arc Pro B50 | Phase 3 |
+| `plex` (ssh) | Intel Arc Pro B50 | Reserve for SYCL builds and tests on the B50. Use the workstation or `wsl` for RTX builds. |
 | `m1` (ssh) | M1 Pro Mac | Phase 3 (Metal) |
 | `mac` (ssh) | M5 Max Mac | Phase 3 (Metal) |
 | Pixel 11 Pro (adb) | phone | Phase 3 |
