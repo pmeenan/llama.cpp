@@ -15,6 +15,16 @@ Decision / Context / Consequences / Reopen if
 
 ---
 
+## D-024: Confirm linked decode and wall losses together  (2026-12-16, status: accepted, amends D-022)
+
+**Decision.** The owner approved the same single reverse-order repeat when the only two losing controls are decode and wall throughput from the same generation requests at one prompt depth.
+
+**Context.** On the RTX Qwen3-1.7B control for the Lightning Indexer trial, 1024-token decode fell 0.74% and wall throughput fell 0.72% against the previous fork. Both rates include the time spent generating those same tokens.
+
+**Consequences.** Keep all samples and test both metrics separately on the pooled data. Either can block the change. Any target in that comparison must already pass. Other combinations of losses and comparisons with upstream or llmp have no such repeat.
+
+**Reopen if** the harness stops measuring decode and wall throughput on the same requests.
+
 ## D-023: Include llmp request scheduling in phase 1  (2026-12-16, status: accepted, amends D-016)
 
 **Decision.** The owner opened `llama-server` scheduling to optimizations that llmp also implemented. Evaluate them in P1d and record each donor implementation and outcome in the [port ledger](port-ledger.md#server-request-scheduling).
@@ -25,7 +35,7 @@ Decision / Context / Consequences / Reopen if
 
 **Reopen if** the owner wants a scheduling policy that llmp has not implemented.
 
-## D-022: Confirm an isolated speed loss once  (2026-12-15, status: accepted, amends D-020)
+## D-022: Confirm an isolated speed loss once  (2026-12-15, status: accepted, amends D-020, amended by D-024)
 
 **Decision.** The owner approved one fixed reverse-order repeat for an isolated slowdown. Keep every sample and judge the pooled data. Apply this to a single losing control cell in a speed comparison with the previous fork. A target in that run must already qualify.
 

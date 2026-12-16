@@ -48,6 +48,37 @@ class TestBenchmark(unittest.TestCase):
         self.assertEqual(len(report["blocks"]), 24)
         self.assertEqual(report["status"], "regression")
 
+    def test_linked_decode_and_wall(self):
+        for slow in (None, "tg1024", "wall1024"):
+            def sample(block, order):
+                def rate(name):
+                    return 0.99 if order[0] == "ref" or name == slow else 1.01
+
+                return [dict(wall1024=rate("wall1024"), tg1024=rate("tg1024"), pp1024=1.04) if arm == "fast"
+                        else dict(wall1024=1, tg1024=1, pp1024=1) for arm in order]
+
+            report = bench.compare_blocks(sample, "pp1024", speed_slice=True)
+            self.assertEqual(report["initial"]["count"], 4)
+            self.assertEqual(report["repeat"]["count"], 12)
+            self.assertEqual(len(report["blocks"]), 16)
+            self.assertEqual(report["status"], "regression" if slow else "pass")
+
+    def test_no_linked_confirmation(self):
+        for losses, target, speed in (
+            (("tg1024", "wall4096"), None, True),
+            (("pp1024", "wall1024"), None, True),
+            (("tg1024", "wall1024", "pp1024"), None, True),
+            (("tg1024", "wall1024"), "tg1024", True),
+            (("tg1024", "wall1024"), None, False),
+        ):
+            def sample(block, order):
+                return [dict.fromkeys(losses, 0.96 if arm == "fast" else 1) for arm in order]
+
+            report = bench.compare_blocks(sample, target, speed_slice=speed)
+            self.assertEqual(len(report["blocks"]), 4)
+            self.assertNotIn("repeat", report)
+            self.assertEqual(report["status"], "regression")
+
     def test_no_confirmation(self):
         for speed_slice, target, tg in ((False, None, 1), (True, "tg", 1), (True, None, 0.97)):
             def sample(block, order):

@@ -175,6 +175,16 @@ def verdict(cells, target, *, speed_slice=False, final=False):
     return "pass"
 
 
+def isolated_loss(cells):
+    losses = sorted(name for name, cell in cells.items() if cell["high"] < 1)
+    if len(losses) != 2:
+        return len(losses) == 1
+
+    # Decode and total time come from the same generation request at this depth.
+    decode, total = losses
+    return re.fullmatch(r"tg[0-9]+", decode) is not None and total == "wall" + decode[2:]
+
+
 def compare_blocks(sample, target, *, gate=True, speed_slice=False, initial=4):
     limit = 3 * initial if gate else initial
     blocks = []
@@ -186,8 +196,8 @@ def compare_blocks(sample, target, *, gate=True, speed_slice=False, initial=4):
     status = verdict(cells, target, speed_slice=speed_slice, final=len(blocks) == limit) if gate else "measurement"
     report = dict(blocks=blocks, cells=cells, status=status)
 
-    # Confirm a single control loss once. A missed target cannot qualify through a repeat.
-    if not speed_slice or status != "regression" or sum(x["high"] < 1 for x in cells.values()) != 1:
+    # A missed target cannot qualify through a repeat.
+    if not speed_slice or status != "regression" or not isolated_loss(cells):
         return report
     if target and verdict({target: cells[target]}, target, speed_slice=True) != "pass":
         return report
