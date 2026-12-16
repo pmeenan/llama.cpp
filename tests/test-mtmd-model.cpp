@@ -2140,6 +2140,7 @@ static bool make_mmproj_g4(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(fmt(TN_A_MM_INP_PROJ, "weight"), {hp.n_embd, hp.n_proj});
                 tm.audio  = true;
                 tm.stream = true;
+                tm.audio_seconds = {0.48f, 1.0f, 30.0f, 45.0f};
             } break;
         case PROJECTOR_TYPE_GEMMA4UA:
             {

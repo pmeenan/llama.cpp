@@ -49,6 +49,17 @@ The [no-cache mask change](encoder-masks.md) affects encoding only. The comparis
 | GB10 | 7.115 -> 9.048 | +27.16 [+25.46, +28.89] | +27.60 [+25.86, +29.37] |
 | RTX 3080 Ti | 8.633 -> 13.268 | +53.69 [+49.67, +57.82] | +48.28 [+45.62, +51.00] |
 
+### Gemma 4 audio
+
+[Reading overlapping audio windows directly](gemma-audio.md) removes 96 CUDA launches and 36 device copies for the two segments of Garden + forecast. The Gemma 4 E2B BF16 projector produced the same embeddings. The first-logit comparison uses the Garden recording alone. Rates are calls per second.
+
+| GPU | Workload | Upstream -> fork | Change vs upstream [95%] | Change vs previous [95%] |
+| --- | --- | --- | --- | --- |
+| GB10 | Two segments | 23.48 -> 24.50 | +4.35 [+3.81, +4.89] | +4.65 [+4.16, +5.14] |
+| RTX 3080 Ti | Two segments | 27.57 -> 28.68 | +4.04 [+3.47, +4.61] | +4.54 [+3.64, +5.44] |
+| GB10 | Through first logits | 15.64 -> 16.05 | +2.58 [+1.88, +3.29] | +1.69 [+0.38, +3.02] |
+| RTX 3080 Ti | Through first logits | 19.42 -> 19.63 | +1.07 [+0.38, +1.77] | +1.59 [+0.12, +3.08] |
+
 ### Dense ternary products
 
 On [TriLM 1.1B](ternary.md), upstream evaluated 168 ternary matrices on the CPU. Both CUDA paths keep the packed weights on device. TQ2_0 is a lossless repack of the TQ1_0 file. The table gives throughput multiples at depth 64 for prefill with one request, fixed decode at C1 / C2 / C4 and server decode with 1 / 2 / 4 simultaneous requests. Each reference ran at the same concurrency.

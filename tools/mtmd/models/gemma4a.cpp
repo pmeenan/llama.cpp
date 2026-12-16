@@ -165,13 +165,9 @@ ggml_cgraph * mtmd_graph_gemma4a::build() {
                 ggml_tensor * tail = ggml_view_3d(ctx0, t, d_head, n_head, P, t->nb[1], t->nb[2], n_pos * t->nb[2]);
                 state_out.push_back({name, ggml_reshape_2d(ctx0, ggml_cont(ctx0, tail), d_head * n_head, P)});
                 t = ggml_pad_ext(ctx0, t, 0, 0, 0, 0, 0, S * B - P - n_pos, 0, 0); // [D, H, S*B]
-                // Overlapping view: stride for B dim is C positions, not S
-                // ne = [D, H, S, B], data_size = D*H*S*B*sizeof = source_nbytes (exact fit)
-                // nb1=D*sizeof, nb2=D*H*sizeof, nb3=C*D*H*sizeof (overlap: C < S)
-                t = ggml_view_4d(ctx0, t, d_head, n_head, S, B,
+                // The permuted copies below read overlapping windows that start C positions apart.
+                return ggml_view_4d(ctx0, t, d_head, n_head, S, B,
                     t->nb[1], t->nb[2], C * t->nb[2], 0);
-                t = ggml_cont(ctx0, t);                       // materialize overlapping windows
-                return t;
             };
 
             ggml_tensor * Kblk = extract_blocks(Kcur, "k_" + std::to_string(il));
@@ -201,12 +197,9 @@ ggml_cgraph * mtmd_graph_gemma4a::build() {
                 // Blocked relative shift (appendix B of Transformer-XL)
                 {
                     matrix_bd = ggml_pad(ctx0, matrix_bd, S + 1 - R, 0, 0, 0); // [S+1, C, B, H]
-                    matrix_bd = ggml_reshape_3d(ctx0, matrix_bd, (S + 1) * C, B, n_head);
-                    matrix_bd = ggml_view_3d(ctx0, matrix_bd,
-                        C * S, B, n_head,
-                        matrix_bd->nb[1], matrix_bd->nb[2], 0);
-                    matrix_bd = ggml_cont(ctx0, matrix_bd);              // [C*S, B, H]
-                    matrix_bd = ggml_reshape_4d(ctx0, matrix_bd, S, C, B, n_head); // [S, C, B, H]
+                    // Advance by S within a block but keep the padded stride between blocks.
+                    matrix_bd = ggml_view_4d(ctx0, matrix_bd, S, C, B, n_head,
+                        S * matrix_bd->nb[0], matrix_bd->nb[2], matrix_bd->nb[3], 0); // [S, C, B, H]
                 }
 
                 matrix_ac = ggml_add(ctx0, matrix_ac, matrix_bd);
@@ -220,19 +213,15 @@ ggml_cgraph * mtmd_graph_gemma4a::build() {
             scores = ggml_scale(ctx0, scores, softcap);
 
             // Blocked attention mask: [S, C, B] broadcasts over H
-            scores = ggml_add(ctx0, scores, kq_mask);
-
-            ggml_tensor * attn = ggml_soft_max(ctx0, scores);
+            ggml_tensor * attn = ggml_soft_max_ext(ctx0, scores, kq_mask, 1.0f, 0.0f);
 
             // attn @ V: [S,C,B,H] @ [S,D,B,H] -> [D,C,B,H]
             ggml_tensor * x = ggml_mul_mat(ctx0, Vblk, attn);
 
             // [D,C,B,H] -> [D,H,C,B] via permute(0,2,3,1) -> flatten -> trim
-            x = ggml_cont(ctx0, ggml_permute(ctx0, x, 0, 2, 3, 1));
-            x = ggml_cont_2d(ctx0, x, d_head * n_head, C * B);
+            x = ggml_cont_2d(ctx0, ggml_permute(ctx0, x, 0, 2, 3, 1), d_head * n_head, C * B);
             if (pad_seq > 0) {
                 x = ggml_view_2d(ctx0, x, d_head * n_head, n_pos, x->nb[1], 0);
-                x = ggml_cont(ctx0, x);
             }
 
             x = build_mm(layer.o_w, x);
