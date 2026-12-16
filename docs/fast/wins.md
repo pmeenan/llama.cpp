@@ -40,13 +40,23 @@ Fixed concurrency keeps C1, C2 or C4 sequences active together. Each triple give
 | NVFP4 Llama 3.1 8B | 1024 | RTX 3080 Ti | +1.33 / +12.62 / +19.09 | +1.24 / +12.52 / +19.18 |
 | NVFP4 Qwen3.5 4B fixture | 1024 | RTX 3080 Ti | +10.84 / +44.38 / +57.07 | +10.64 / +44.41 / +56.98 |
 
+### Encoder throughput
+
+The [no-cache mask change](encoder-masks.md) affects encoding only. The comparison packs two documents of 2048 tokens each in one EmbeddingGemma 2 BF16 call with FlashAttention. Every CUDA output matched byte for byte. The previous measured runtime was `8359f7b0f`. The separate NVFP4 change does not apply to this model.
+
+| GPU | Calls/s upstream -> fork | Change vs upstream [95%] | Change vs previous [95%] |
+| --- | --- | --- | --- |
+| GB10 | 7.115 -> 9.048 | +27.16 [+25.46, +28.89] | +27.60 [+25.86, +29.37] |
+| RTX 3080 Ti | 8.633 -> 13.268 | +53.69 [+49.67, +57.82] | +48.28 [+45.62, +51.00] |
+
 ### What to isolate
 
 - **0025** (`116e95386`, concurrency in `f2d44588c`) was the first runtime change. It skips whole masked warps and reuses mask values. Skipping needs fully masked groups on the vector path. Mask reuse can help even with all keys visible. Default F16 controls saw little change. Quality held. llmp could not run this shared-KV configuration.
 - **0024** (`cd0fd208b`) keeps Q in F32 and unpacks Q4_0 pairs in registers. Relative RMS error fell from 0.0131 to about 0.0000003 in the oracle. Test separately from 0025, which touches the same loop. On GB10 most of the fixed-concurrency speedup was already present. The owner accepted small losses on unchanged F16 controls.
 - **0009** (`ee712b1df`) prefetches immutable weights before the PDL wait and signals completion early. It needs programmatic dependent launch support. The RTX 3080 Ti ran the fallback. Quality held. The pooled RTX two-request control at 4096 was -0.52% [-1.09, +0.06] versus the previous fork.
 - **Cache writes** (`8359f7b0f`) can be tested independently of attention changes. The 1024-column, 512-row Q8_0 store was 6.53x as fast on GB10 and 4.65x on RTX against upstream. Single-request Qwen3 prefill gained 2.64% and 2.33% against the previous runtime. The GB10 single-request decode interval against that runtime includes zero change.
-- **NVFP4 scales** share the ordinary MMVQ kernel with 0009 and can be ported independently of PDL. The [three component trials](nvfp4-weights.md#which-parts-matter) separate conversion, paired reads and folding. Llama at four simultaneous requests gained 18.47% on RTX against upstream. The Qwen3.5 fixture fills 248 missing scales with ones. Perplexities and sample hashes matched on both models. Keep the native FP8 reads on GB10.
+- **NVFP4 scales** (`4bdaee94d`) share the ordinary MMVQ kernel with 0009 and can be ported independently of PDL. The [three component trials](nvfp4-weights.md#which-parts-matter) separate conversion, paired reads and folding. Llama at four simultaneous requests gained 18.47% on RTX against upstream. The Qwen3.5 fixture fills 248 missing scales with ones. Perplexities and sample hashes matched on both models. Keep the native FP8 reads on GB10.
+- **Encoder masks** replace host token-pair checks with contiguous fills. This change is independent of CUDA kernels and leaves dense mask storage unchanged. Test local windows, scopes and document boundaries separately.
 
 ## Landed correctness changes
 

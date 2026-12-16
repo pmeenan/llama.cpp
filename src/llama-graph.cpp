@@ -682,11 +682,44 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
     const int64_t n_kv     = self_attn_mask.raw->ne[0];
     const int64_t n_tokens = ubatch->n_tokens;
 
+    // Increasing sequence ids and consecutive positions give each query a single range of visible keys.
+    bool packed = !hparams.use_alibi && n_tokens > 0 && ubatch->pos[0] >= 0;
+    for (int64_t i = 1; packed && i < n_tokens; ++i) {
+        const llama_seq_id prev = ubatch->seq_id[i - 1][0];
+        const llama_seq_id curr = ubatch->seq_id[i][0];
+        packed = curr > prev ? ubatch->pos[i] >= 0 : curr == prev && ubatch->pos[i] == int64_t(ubatch->pos[i - 1]) + 1;
+    }
+
     const auto fill_mask = [&](auto * data, int64_t ne, int n_swa, llama_swa_type swa_type, bool causal, const int32_t * scope) {
         using T = std::remove_reference_t<decltype(*data)>;
-        std::fill(data, data + ne, llama_cast<T>(-INFINITY));
+        const T masked = llama_cast<T>(-INFINITY);
+        const bool use_ranges = packed && !scope && (swa_type == LLAMA_SWA_TYPE_NONE || (swa_type == LLAMA_SWA_TYPE_SYMMETRIC && n_swa >= 0));
+        const int64_t radius = swa_type == LLAMA_SWA_TYPE_NONE ? n_tokens : n_swa/2;
+        int64_t first = 0;
+        int64_t end   = 0;
 
-        for (int i1 = 0; i1 < n_tokens; ++i1) {
+        if (!use_ranges) {
+            std::fill(data, data + ne, masked);
+        }
+
+        for (int64_t i1 = 0; i1 < n_tokens; ++i1) {
+            if (use_ranges) {
+                if (i1 == end) {
+                    first = i1;
+                    while (end < n_tokens && ubatch->seq_id[end][0] == ubatch->seq_id[i1][0]) {
+                        ++end;
+                    }
+                }
+
+                const int64_t lo = std::max(first, i1 - radius);
+                const int64_t hi = causal ? i1 + 1 : std::min(end, i1 + radius + 1);
+                T * row = data + i1*n_kv;
+                std::fill(row,      row + lo,   masked);
+                std::fill(row + lo, row + hi,   T{});
+                std::fill(row + hi, row + n_kv, masked);
+                continue;
+            }
+
             const llama_seq_id s1 = ubatch->seq_id[i1][0];
             const llama_pos    p1 = ubatch->pos[i1];
             const int32_t      g1 = scope ? scope[i1] : 0;

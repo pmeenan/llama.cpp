@@ -2,6 +2,7 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -17,6 +18,85 @@ static void init_model(llama_model & model, uint32_t n_layer) {
     model.layers.resize(n_layer);
 }
 
+static void test_mask_no_cache(ggml_type type) {
+    constexpr int n = 8;
+    constexpr int stride = GGML_PAD(n, 256);
+    llama_seq_id ids[n] = { 1, 1, 1, 1, 1, 1, 3, 3 };
+    llama_pos    pos[n] = { 7, 8, 9, 10, 11, 12, INT32_MAX - 1, INT32_MAX };
+    int32_t    scope[n] = { 0, 1, 2, 1, 2, 0, 0, 0 };
+    llama_seq_id * seq_id[n];
+    for (int i = 0; i < n; ++i) {
+        seq_id[i] = &ids[i];
+    }
+
+    llama_ubatch ubatch = {};
+    ubatch.n_tokens = n;
+    ubatch.seq_id   = seq_id;
+    ubatch.pos      = pos;
+
+    ggml_context_ptr ctx(ggml_init({ 4096, nullptr, true }));
+    ggml_tensor * dense = ggml_new_tensor_2d(ctx.get(), type, stride, n);
+    ggml_tensor * local = ggml_new_tensor_2d(ctx.get(), type, stride, n);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+    GGML_ASSERT(buf);
+
+    llama_cparams cparams = {};
+    llama_hparams hparams = {};
+    hparams.swa_type = LLAMA_SWA_TYPE_SYMMETRIC;
+    hparams.n_swa = 5;
+
+    const auto check = [&]() {
+        llm_graph_input_attn_no_cache inp(hparams, cparams);
+        inp.self_attn_mask.raw     = dense;
+        inp.self_attn_mask_swa.raw = local;
+        ggml_backend_buffer_clear(buf.get(), 0x55);
+        inp.set_input(&ubatch);
+
+        for (const auto * mask : { dense, local }) {
+            const bool causal = cparams.causal_attn || (mask == local && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY);
+            for (int q = 0; q < n; ++q) {
+                for (int k = 0; k < stride; ++k) {
+                    float expected = -INFINITY;
+                    if (k < n && ids[q] == ids[k] && (!causal || pos[k] <= pos[q])) {
+                        const bool scoped = mask == dense && ubatch.attn_scope && scope[q] && scope[k] && scope[q] != scope[k];
+                        if (!scoped && (mask == dense || !llama_hparams::is_masked_swa(hparams.n_swa, hparams.swa_type, pos[k], pos[q]))) {
+                            expected = hparams.use_alibi ? -std::abs(pos[q] - pos[k]) : 0.0f;
+                        }
+                    }
+                    const int i = q*stride + k;
+                    if (type == GGML_TYPE_F16) {
+                        GGML_ASSERT(static_cast<const ggml_fp16_t *>(mask->data)[i] == ggml_fp32_to_fp16(expected));
+                    } else {
+                        GGML_ASSERT(static_cast<const float *>(mask->data)[i] == expected);
+                    }
+                }
+            }
+        }
+    };
+
+    check();
+    cparams.causal_attn = true;
+    check();
+    cparams.causal_attn = false;
+    hparams.non_causal_type = LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY;
+    check();
+    hparams.non_causal_type = LLAMA_NON_CAUSAL_TYPE_ALL;
+    ubatch.attn_scope = scope;
+    check();
+    ubatch.attn_scope = nullptr;
+    hparams.use_alibi = true;
+    check();
+    hparams.use_alibi = false;
+    hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+    check();
+    hparams.swa_type = LLAMA_SWA_TYPE_SYMMETRIC;
+    pos[2] = pos[1];
+    check();
+    pos[2] = 9;
+    ids[3] = 2;
+    check();
+}
+
 int main() {
     for (int bit = 0; bit < 64; ++bit) {
         GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
@@ -24,6 +104,9 @@ int main() {
     }
 
     llama_backend_init();
+
+    test_mask_no_cache(GGML_TYPE_F16);
+    test_mask_no_cache(GGML_TYPE_F32);
 
     {
         std::string errors;
