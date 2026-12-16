@@ -36,7 +36,8 @@ Exit after the first qualifying performance change is committed with both review
 - [x] Check the [0001 buffer guards and FP4 activation choices, including 0015 and 0028](fp4-activations.md). Keep the upstream behavior.
 - [x] Check [0008 on widened attention](attention-192.md). Revisit with a native 192/192 caller.
 - [ ] Check 0003, 0018, 0019 and 0031 against upstream and measured attention work.
-- [ ] Check dispatch-dependent changes 0013 and 0026. Compare 0014 and 0016 with upstream column ordering. Evaluate 0009, 0021 and 0029 with their callers, keeping the original fallback. Address 0029 separately with fusion tests.
+- [x] Adapt [0009 to the live dense MMVQ path](mmvq-pdl.md) and measure prefetch and signaling separately.
+- [ ] Check dispatch-dependent changes 0013 and 0026. Compare 0014 and 0016 with upstream column ordering. Evaluate 0021 and 0029 with their callers, keeping the original fallback. Address 0029 separately with fusion tests.
 
 Exit when all 25 patches have a disposition with evidence, including the existing exclusions for build glue.
 
