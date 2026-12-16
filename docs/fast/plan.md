@@ -49,9 +49,10 @@ Exit when all 25 patches have a disposition with evidence, including the existin
 
 Exit with an itemized ledger covering [the confirmed families](features.md#phase-1---faster-paths-for-the-formats-llamacpp-already-runs), measurements on selected paths and reasons for exclusions.
 
-### P1d - Scheduling, dispatch and fusion  `pending`
+### P1d - Scheduling, dispatch and fusion  `in progress`
 
-- [ ] Profile graph reuse and launch gaps, activation preparation and graph fusions. Measure alternative batch sizes, row-band dispatch and joined products for concurrent slots without changing server request scheduling. The [decode sweep](measurements.md#decode-concurrency) covers C1, C2 and C4 throughout phase 1.
+- [x] Check [CUDA graph reuse, launch gaps and the products shared across requests](graph-reuse.md). Compare the existing prompt sizes with wider batches on dense and routed models.
+- [ ] Measure activation preparation, graph fusions, row-band dispatch and further work shared across slots without changing server request scheduling. The [decode sweep](measurements.md#decode-concurrency) covers C1, C2 and C4 throughout phase 1.
 - [ ] Compare device-side sampling and host-side argmax work with upstream. Check generalization of tuned rules on eligible hardware with different budgets.
 
 Exit after measuring the remaining host and dispatch gaps and resolving the associated ledger entries. Work tied to a P1b or P1c kernel belongs with that kernel.

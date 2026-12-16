@@ -132,6 +132,16 @@ Encoders llmp maps but has not approved: a RADIO vision tower for Nemotron (llam
 
 Section 1 covers the patches on top of ggml. Track the separate llmp kernels in [features.md](features.md) here, including paths that need specialized workloads outside the M0 matrix.
 
+### Scheduling and CUDA graphs
+
+[Graph reuse and dispatch](graph-reuse.md) compares llmp's direct step driver, graph keys and prefill sizing with llama.cpp. Paths below are relative to llmp's `src/`.
+
+| llmp source | Outcome |
+| --- | --- |
+| `engine/paged_node_requests.cc`, `execution/step_shape.h`, `engine/step_runs.cc` | The calling thread already submits the next CUDA graph chunk ahead of the GPU. Separating prompt and decode graph metadata eliminated recapture on repeated requests without a qualifying speed gain. Keep the existing arenas. |
+| `runtime/model_settings.cc` | Raising both batch limits to 4096 helped Qwen4-35B prefill but hurt Gemma 4 E2B prefill at 4096 tokens. Keep the configured limits. Model-specific checkpoint costs and routed products need separate measurements. |
+| `engine/wave_composer.cc`, `planner/owner_products.cc` | Concurrent requests already share attention and projections. Test reuse of packed activations between projections in the same batch. |
+
 ### Decode products
 
 [Decode coverage](decode-coverage.md) maps the weight formats to models, gives the measurements behind these decisions and lists the remaining tests. Paths are relative to llmp `src/kernels/` at `02315a7c5`.
