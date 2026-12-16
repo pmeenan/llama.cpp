@@ -18,6 +18,13 @@ Newest first. RE-numbers are never reused.
 
 ---
 
+<a id="re-004"></a>
+## RE-004: Perplexity can silently use a smaller microbatch  (2026-12-16, status: worked-around)
+
+With the small `llama-dense.gguf` test model on CPU, upstream `a10292098` running `llama-perplexity -c 8192 -b 512 -ub 4096 -lv 4` reported `n_batch = 512` and `n_ubatch = 512`. `llama_context` limits the microbatch to the batch. This can miss a kernel that runs only on wide prefill, even on a long prompt. Also, a batch larger than the context can make the tool evaluate several sequences together.
+
+For a 4096-token microbatch, use a context of at least 4096 and set both `-b` and `-ub` to 4096. The [quality harness](measurements.md#sharing-an-upstream-run) checks the reported context, sequence count, batch and microbatch for each build. Use a trace to establish the actual kernel path.
+
 ## RE-003: TriLM omits impossible UTF-8 bytes  (2026-12-16, status: worked-around)
 
 llmp `c252511d0` cannot serve TriLM's original vocabulary even for literal token IDs. After dropping the redundant layer norm epsilon for import, tokenizer creation requires all 256 single-byte symbols. Encoding all 1112064 Unicode scalar values gives exactly the 243 distinct UTF-8 bytes present in TriLM. The missing bytes are 0xC0, 0xC1 and 0xF5 through 0xFF. No valid UTF-8 input uses them.

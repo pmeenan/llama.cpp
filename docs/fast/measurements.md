@@ -99,6 +99,20 @@ python3 -B "$scripts/quality.py" --model "$model" --corpus "$corpus" \
 
 [quality.py](../../scripts/fast/quality.py) compares teacher-forced perplexity over the first four 512-token chunks. Add `--attention` for a full 8192-token chunk when attention changes and `--decode` for one 512-token chunk with microbatch 1 when single-row arithmetic changes. Combining both flags also tests 8192 tokens with microbatch 1, including decode beyond the sliding window. Use `--full` for the entire corpus in 2048-token chunks at phase close. The increase in mean negative log likelihood, `log(PPL_fast / PPL_upstream)`, must be at most 0.001 nats/token **in each case**. This allows about 0.1% relative PPL drift and is above the tool's rounding at baseline. Also check the affected length and arithmetic directly for changes such as long-context accumulation and row invariance.
 
+### Sharing an upstream run
+
+For multiple builds on the same GPU, pass all candidate directories in one invocation. Each case gets one fresh upstream measurement, then a separate process and log per candidate. All use the same model, text, KV types, chunk count and batch settings. No score is reused across invocations. A missing result, configuration mismatch or failed comparison makes the command fail. Inspect each candidate's result separately.
+
+```sh
+python3 -B "$scripts/quality.py" --model "$model" --corpus "$corpus" \
+    --upstream "$upstream" --fast "previous=$before" "candidate=$fast" \
+    --out "$out" --attention --batch 4096 --ubatch 4096
+```
+
+Use a fresh output directory. Labels identify the builds in the report and in `<case>-<label>.log`. Repeating `--fast` also works. A single unnamed candidate retains the original `fast` label. The two batch options default to 512. The microbatch must fit the batch and the batch must fit the largest prefill context. For shorter cases, the harness limits both to the context length to keep one sequence per run. The example uses 512 for the short case and 4096 for the long one. Forced decode keeps batch 512 and microbatch 1. Check the effective settings in the log ([RE-004](rough-edges.md#re-004)). A context length alone does not establish that a large prefill kernel ran.
+
+On the RTX 3080 Ti, we timed four sets of three Qwen3-1.7B Q8_0 checks. The first and last sets ran separately for each candidate, taking 7.510 and 7.230 seconds per set. The middle two sets shared the upstream run and took 4.919 seconds each. Sharing cut mean wall time by 33% for this set of builds, from six process starts to four. This timed the entire harness on four 512-token chunks, with one upstream build (`a10292098`) and three candidates (`3faaf76b9`, [k214 and kh214](custom-trials.md)). All reported PPL 27.5908. A separate run with the options above and the first two candidates confirmed batch and microbatch 4096 at context 8192. All three builds reported PPL 36.0695. These are harness checks on a control model.
+
 ### Quality improvements
 
 The NLL bound is one-sided. A lower perplexity is allowed even if the outputs differ substantially from upstream. An optimization can qualify on quality alone (D-019).

@@ -29,6 +29,15 @@ The owner may waive step 2 for a specific trivial change (a typo, a doc-only sta
 - **Scratch files stay out of the tree.** Raw logs, traces and model files never go into git; aggregate results do.
 - **Fix the docs the change makes wrong** (plan checkbox, the status paragraph in AGENTS.md, an affected doc) in the same slice. Nothing more is owed.
 
+## Test order
+
+Run the smallest test that can reject a candidate first. Keep unaffected builds out of the timed GPU slot.
+
+1. Check the affected ops, including the dispatch boundary and a fallback. For a fusion, compare with the separate operations. Check the output against a reference before timing the kernel.
+2. Screen surviving changes on a workload that actually takes the path. Time interchangeable candidates in mirrored blocks on the same model. Use a trace or a diagnostic to check selection. A screen prioritizes work and cannot qualify a change.
+3. Queue the longer tests by model and settings. [Share a fresh upstream quality run](measurements.md#sharing-an-upstream-run) among candidates in one invocation. Keep separate logs and a verdict for each candidate. Test the declared speed target and the most relevant regression controls before the more expensive comparisons. Finish any required confirmation and preserve its samples. Once a candidate fails, skip its remaining qualification jobs unless they answer a specific diagnostic question.
+4. Before committing, complete all applicable checks and both gates on the exact build being proposed. Compare each independent optimization against the fork immediately before it. Only dependent changes can qualify together (D-021). Keep the full phase-close comparison and both code reviews.
+
 ## Choosing a fast path
 
 - Start from a measured bottleneck and check what upstream already does. Try the smallest change to the existing op, fusion or dispatch first. If a new kernel family, table or abstraction is proposed, explain in the handoff why the simpler approach falls short. Compare viable alternatives on the same workload and keep the simpler one when results are indistinguishable.

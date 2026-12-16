@@ -1,6 +1,9 @@
+import contextlib
 import hashlib
+import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -160,12 +163,113 @@ class TestBenchmark(unittest.TestCase):
                 bench.verify_source(first, root)
 
     def test_perplexity(self):
-        header = "calculating perplexity over 4 chunks, n_ctx=512, batch_size=512, n_seq=1\n"
-        output = header + "Final estimate: PPL = 3.1250 +/- 0.2410\n"
-        self.assertEqual(quality.read_result(output, 512, 4), (4, 3.125))
-        for text in (header, output.replace("3.1250", "nan"), output.replace("4 chunks", "3 chunks")):
+        context = "".join(f"llama_context: {k:<21} = {v}\n" for k, v in
+                          (("n_seq_max", 1), ("n_ctx", 8192), ("n_ctx_seq", 8192), ("n_batch", 4096), ("n_ubatch", 2048)))
+        header = "calculating perplexity over 4 chunks, n_ctx=8192, batch_size=4096, n_seq=1\n"
+        output = context + header + "Final estimate: PPL = 3.1250 +/- 0.2410\n"
+        self.assertEqual(quality.read_result(output, 8192, 4, 4096, 2048), (4, 3.125))
+        for text in (context + header, output.replace("3.1250", "nan"), output.replace("4 chunks", "3 chunks"),
+                     header + "Final estimate: PPL = 3.1250 +/- 0.2410\n", context + output,
+                     output.replace("n_ubatch              = 2048", "n_ubatch              = 4096"),
+                     output.replace("n_seq=1", "n_seq=2"), output.replace("n_seq_max             = 1", "n_seq_max = 2")):
             with self.assertRaises(ValueError):
-                quality.read_result(text, 512, 4)
+                quality.read_result(text, 8192, 4, 4096, 2048)
+
+    def run_quality(self, root, args, ppl):
+        runs = []
+
+        def run(cmd, stdout, **kwargs):
+            opt = dict(zip(cmd[1::2], cmd[2::2]))
+            ctx, batch, ubatch, chunks = (int(opt[k]) for k in ("-c", "-b", "-ub", "--chunks"))
+            runs.append((cmd[0].parent.name, ctx, batch, ubatch, chunks))
+            if cmd[0].parent.name == "broken":
+                raise subprocess.CalledProcessError(1, cmd)
+            # llama-perplexity and llama_context limits
+            seqs = max(1, batch // ctx)
+            n_batch = min(batch, seqs * ctx)
+            limits = dict(n_seq_max=seqs, n_ctx=seqs * ctx, n_batch=n_batch, n_ubatch=min(ubatch, n_batch))
+            for k, v in limits.items():
+                stdout.write(f"0.01 I llama_context: {k:<21} = {v}\n")
+            stdout.write(f"calculating perplexity over {6 if chunks < 0 else chunks} chunks, n_ctx={ctx}, "
+                         f"batch_size={n_batch}, n_seq={seqs}\nFinal estimate: PPL = {ppl[cmd[0].parent.name]} +/- 1\n")
+
+        for name in ppl:
+            (root / name).mkdir()
+            (root / name / "llama-perplexity").touch(mode=0o755)
+        out = io.StringIO()
+        argv = ["--model", "m", "--corpus", "c", "--upstream", str(root / "upstream"), "--out", str(root / "out"), *args]
+        with patch.object(quality.subprocess, "run", side_effect=run), contextlib.redirect_stdout(out):
+            status = quality.main(argv)
+        return status, out.getvalue().splitlines(), runs
+
+    def test_quality_single(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            status, lines, runs = self.run_quality(root, ["--fast", str(root / "fast"), "--attention", "--decode"],
+                                                   dict(upstream=10, fast=10.01))
+            self.assertEqual(status, 0)
+            self.assertEqual(lines, [f"{tag}, {n} chunks: PPL 10.0000 -> 10.0100, delta NLL +0.0009995 nats/token"
+                                     for tag, n in (("ctx512-ub512", 4), ("ctx8192-ub512", 1), ("ctx512-ub1", 1),
+                                                    ("ctx8192-ub1", 1))])
+            cases = [(512, 512, 512, 4), (8192, 512, 512, 1), (512, 512, 1, 1), (8192, 512, 1, 1)]
+            self.assertEqual(runs, [(arm, *case) for case in cases for arm in ("upstream", "fast")])
+            logs = sorted(p.name for p in (root / "out").iterdir())
+            self.assertEqual(logs, sorted(f"ctx{c}-ub{u}-{arm}.log" for c, _, u, _ in cases for arm in ("upstream", "fast")))
+            log = (root / "out" / "ctx8192-ub1-fast.log").read_text().splitlines()[0]
+            self.assertTrue(log.startswith(str(root / "fast" / "llama-perplexity")) and "-b 512 -ub 1" in log)
+
+    def test_quality_batch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = ["--fast", f"a={root / 'a'}", str(root / "b"), f"c={root / 'broken'}",
+                    "--full", "--attention", "--decode", "--batch", "4096", "--ubatch", "2048"]
+            status, lines, runs = self.run_quality(root, args, dict(upstream=10, a=10, b=9, broken=1))
+            self.assertEqual(status, 1)
+            self.assertEqual(lines[:3], [f"a: {root / 'a'}", f"fast2: {root / 'b'}", f"c: {root / 'broken'}"])
+            tags = ["ctx2048-b2048-ub2048", "ctx8192-b4096-ub2048", "ctx512-ub1", "ctx8192-ub1"]
+            self.assertEqual([x.split(",")[0].split(":")[0] for x in lines[3:]],
+                             [f"{tag} {label}" for tag in tags for label in ("a", "fast2", "c")])
+            self.assertEqual(sum("FAILED" in x for x in lines), 4)
+            self.assertIn("ctx2048-b2048-ub2048 fast2, 6 chunks: PPL 10.0000 -> 9.0000", lines[4])
+            cases = [(2048, 2048, 2048), (8192, 4096, 2048), (512, 512, 1), (8192, 512, 1)]
+            chunks = [-1, 1, 1, 1]
+            self.assertEqual(runs, [(arm, *case, n if arm == "upstream" else (6 if n < 0 else n))
+                                    for case, n in zip(cases, chunks) for arm in ("upstream", "a", "b", "broken")])
+            self.assertTrue((root / "out" / "ctx8192-b4096-ub2048-fast2.log").exists())
+            self.assertTrue((root / "out" / "ctx8192-ub1-c.log").exists())
+
+    def test_quality_regression(self):
+        for ppl, status in ((10.0101, 1), (10.01, 0)):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                result = self.run_quality(root, ["--fast", f"a={root / 'a'}", f"b={root / 'b'}"],
+                                          dict(upstream=10, a=9, b=ppl))
+                self.assertEqual(result[0], status)
+
+    def test_quality_repeated_fast_and_single_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = ["--fast", f"a={root / 'a'}", "--fast", f"b={root / 'b'}", "--ubatch", "1", "--attention", "--decode"]
+            status, _, runs = self.run_quality(root, args, dict(upstream=10, a=10.1, b=10))
+            self.assertEqual(status, 1)
+            cases = [(512, 4), (8192, 1), (512, 1)]
+            self.assertEqual(runs, [(arm, ctx, 512, 1, n) for ctx, n in cases for arm in ("upstream", "a", "b")])
+            self.assertEqual(len(list((root / "out").glob("*.log"))), 9)
+            self.assertIn("--chunks 4", (root / "out" / "ctx512-prefill-ub1-a.log").read_text())
+            self.assertIn("--chunks 1", (root / "out" / "ctx512-ub1-a.log").read_text())
+
+    def test_quality_arguments(self):
+        for args in (["--ubatch", "1024"], ["--batch", "1024", "--ubatch", "1024"], ["--batch", "0", "--ubatch", "0"],
+                     ["--batch", "8192", "--ubatch", "4096", "--full"], ["--fast", "x={}/a", "x={}/b"],
+                     ["--fast", "upstream={}/a"], ["--fast", "{}/missing"]):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                args = [x.format(root) for x in args]
+                if "--fast" not in args:
+                    args += ["--fast", f"{root}/a"]
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    self.run_quality(root, args, dict(upstream=10, a=10, b=10))
+                self.assertFalse((root / "out").exists())
 
 
 if __name__ == "__main__":
