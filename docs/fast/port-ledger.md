@@ -66,6 +66,10 @@ Fork implementation on top of `ad45a5586` from the `split496/host.c` and `overla
 
 Adapted llmp `3c1be7502` (`src/kernels/ggml/lower.cc`, `src/kernels/ggml/llmp_fused.cu`, `src/kernels/ggml/q4k_q80_int8_mma.cu` and `src/runtime/numerical_evidence.cc`) under D-006 via the `c456` trials (`joint347/expert`, `qwfit332`, `qtop420/wave`, `qsa-study/03-compact`, `carry456`). The owner's adaptation is MIT. Routed Q8_0 experts pack the GLU result for down directly. The HC mix folds four streams and can carry private expert and residual buffers in BF16 (rounding the residual streams to BF16 while keeping HC up products and pre-sigmoid gate logits in F32). QSA bounds each group's list by distinct pools and per-token tails. The later BF16 projection trials (`c478`) are excluded. Combined throughput and quality remain unqualified.
 
+### Low-bit routed experts and dense Q6_K (Phase 1 big-win pass, Slice 7)
+
+Adapted the owner's llmp `3c1be7502` kernels under MIT (D-006) from `src/kernels/ggml/{q5k_q6k_int8_mma.cu,iq4_int8_mma.cu,q4k_q80_int8_mma_common.cuh}` and the reconstructed `policy551` trials (`nq540` expert kernels and tile loaders, `go538` F32 write-back). The fork interleaves IQ2_XXS, IQ2_S, IQ3_XXS and IQ3_S gate and up rows in one MMQ tile. SwiGLU writes F32 or packs D4 Q8_1 directly for a private IQ4_NL down projection. Routed IQ4_NL supports F32 and BF16 results. Dense J=128 Q6_K uses two asynchronous stages and keeps fused products on the existing path. Combined throughput and model quality remain unqualified.
+
 ## 1. llmp's carried ggml patches
 
 The original inventory covered 25 patches under `third_party/patches/ggml/`. The later llmp revision `3c1be7502` adds 0032, bringing the total to 26. The series replay and initial groups below refer to the original 25.

@@ -3024,6 +3024,46 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static int ggml_cuda_fuse_lowbit_pair(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    ggml_tensor * glu = graph->nodes[i + 2];
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up = glu->src[1];
+    const ggml_tensor * ids = up->src[2];
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!ctx.stream_context().concurrent_events.empty() || !ggml_cuda_should_fuse_mul_mat(up, gate, glu) ||
+            ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || !ggml_cuda_mmq_lowbit_pair(up->src[0]->type) ||
+            ggml_prec_get_src(up, 1) != ggml_prec_get_src(gate, 1)) {
+        return 0;
+    }
+    auto eligible = [&](const ggml_tensor * mm) {
+        const ggml_tensor * w = mm->src[0];
+        return ggml_is_contiguous(w) && uintptr_t(w->data) % alignof(uint4) == 0 && !ggml_cuda_tensors_overlap(glu, w) &&
+            ggml_get_op_params_i32(mm, 1) == GGML_HINT_NONE && !ggml_get_src_scale(mm, 0) && !ggml_get_src_scale(mm, 1) &&
+            ggml_cuda_mmq_prec_src1_supported(ggml_prec_get_src(mm, 1)) && ids->ne[1] > get_mmvq_mmid_max_batch(w->type, cc) &&
+            ggml_cuda_should_use_mmq(w->type, cc, ids->ne[1], w->ne[2]) &&
+            !ggml_cuda_should_use_mmq_few(w, mm->src[1], ids, mm, cc);
+    };
+    if (!eligible(up) || !eligible(gate) || ggml_cuda_tensors_overlap(glu, ids) || ggml_cuda_tensors_overlap(glu, up->src[1])) {
+        return 0;
+    }
+    if (i + 3 < graph->n_nodes && graph->nodes[i + 3]->op == GGML_OP_MUL_MAT_ID) {
+        ggml_tensor * down = graph->nodes[i + 3];
+        const int outputs[] = { i + 2, i + 3 };
+        if (down->src[0]->type == GGML_TYPE_IQ4_NL && down->src[1] == glu && down->src[2] == ids &&
+                (down->flags & GGML_TENSOR_FLAG_COMPUTE) && eligible(down) &&
+                ggml_can_fuse_subgraph(graph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU, GGML_OP_MUL_MAT_ID }, { i + 3 }) &&
+                ggml_cuda_check_fusion_memory_ranges(graph, i, 4, outputs, 2) && !ggml_cuda_tensors_overlap(glu, down) &&
+                !ggml_cuda_tensors_overlap(down, ids) && !ggml_cuda_tensors_overlap(down, down->src[0]) &&
+                !ggml_cuda_tensors_overlap(down, up->src[0]) && !ggml_cuda_tensors_overlap(down, gate->src[0]) &&
+                !ggml_cuda_tensors_overlap(down, up->src[1]) && ggml_cuda_try_lowbit_pair(ctx, up, gate, glu, down)) {
+            return 4;
+        }
+    }
+    return ggml_cuda_try_lowbit_pair(ctx, up, gate, glu, nullptr) ? 3 : 0;
+}
+#endif
+
 // Only the next dense MMQ may read the GLU. Its output width can differ from the GLU width.
 static ggml_tensor * ggml_cuda_glu_mmq_down(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph, int i) {
     if (i + 1 >= graph->n_nodes || graph->nodes[i + 1]->op != GGML_OP_MUL_MAT ||
@@ -4177,6 +4217,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (ids) {
+                if (int count = ggml_cuda_fuse_lowbit_pair(*cuda_ctx, cgraph, i)) {
+                    return count - 1;
+                }
+            }
+#endif
+
             if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
@@ -4461,10 +4509,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
             const bool mmq = ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device);
-            if (mmq || (ok && up->op == GGML_OP_MUL_MAT && gate->op == GGML_OP_MUL_MAT &&
+            const bool lowbit = ok && up->op == GGML_OP_MUL_MAT_ID && gate->op == GGML_OP_MUL_MAT_ID &&
+                    ggml_cuda_mmq_lowbit_pair(up->src[0]->type) && ggml_cuda_should_fuse_mul_mat(up, gate, glu);
+            if (mmq || lowbit || (ok && up->op == GGML_OP_MUL_MAT && gate->op == GGML_OP_MUL_MAT &&
                     (up->src[0]->type == GGML_TYPE_Q4_K || up->src[0]->type == GGML_TYPE_Q5_K) &&
                     up->src[1]->ne[1] <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_should_fuse_mul_mat(up, gate, glu))) {
-                const bool down = mmq && i + 3 < cgraph->n_nodes && cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT &&
+                const bool down = (mmq || lowbit) && i + 3 < cgraph->n_nodes &&
+                        cgraph->nodes[i + 3]->op == (lowbit ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) &&
                         cgraph->nodes[i + 3]->src[1] == glu && ggml_node_has_n_uses(cgraph, i + 2, 1);
                 add_alloc_deps(i, i + (down ? 3 : 2));
                 i += 2;

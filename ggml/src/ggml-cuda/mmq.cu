@@ -14,6 +14,190 @@
 #include <cstdint>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Q6_K and IQ4_NL blocks are only half-aligned. Copy aligned vectors and restore the byte offset in shared memory.
+template <int bytes, int pitch>
+static __device__ __forceinline__ void mmq_load_async_x(uint4 * buf, const char * x, int64_t size, int row0, int rows, int steps, int step) {
+#if defined(CP_ASYNC_AVAILABLE)
+    // A 72-byte IQ4_NL group starts at byte 0 or 8. A 210-byte Q6_K block can start at any even byte.
+    constexpr int vectors = (bytes + (bytes%8 == 0 ? 8 : 14) + 15)/16;
+    static_assert(pitch >= vectors);
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int tid = threadIdx.y*warp_size + threadIdx.x;
+#pragma unroll
+    for (int p = tid; p < 128*vectors; p += warp_size*MMQ_NWARPS) {
+        const int row = min(row0 + p/vectors, rows - 1);
+        const int64_t offset = (int64_t(row)*steps + step)*bytes;
+        const int64_t addr = (offset & ~int64_t(15)) + (p%vectors)*16;
+        const unsigned int dst = ggml_cuda_cvta_generic_to_shared(buf + (p/vectors)*pitch + p%vectors);
+        if (addr + 16 <= size) {
+            cp_async_cg_16<0>(dst, x + addr);
+        } else {
+            const int valid = addr < size ? int(size - addr) : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" : : "r"(dst), "l"(valid ? x + addr : x), "r"(valid));
+        }
+    }
+#else
+    GGML_UNUSED_VARS(buf, x, size, row0, rows, steps, step);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static __device__ __forceinline__ void mmq_load_async_y(uint4 * buf, const mmq_args & args, int step, int col0, int nc) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nvec = sizeof(block_q8_1_mmq)/sizeof(uint4);
+    const uint4 * src = (const uint4 *) args.y + (step*args.ncols_y + col0)*nvec;
+#pragma unroll
+    for (int p = threadIdx.y*warp_size + threadIdx.x; p < 128*nvec; p += warp_size*MMQ_NWARPS) {
+        cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(buf + p), src + min(p/nvec, nc - 1)*nvec + p%nvec);
+    }
+}
+
+static constexpr int mmq_q6_K_pitch = 15;
+
+static __global__ __launch_bounds__(WARP_SIZE*MMQ_NWARPS, 1) void mul_mat_q6_K_async(const mmq_args args) {
+#if defined(AMPERE_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE)
+    using tile_A = ggml_cuda_mma::tile<16, 4, int>;
+    using tile_B = ggml_cuda_mma::tile< 8, 4, int>;
+    using tile_C = ggml_cuda_mma::tile<16, 8, int>;
+    constexpr int T = 128;
+    constexpr int pitch = mmq_q6_K_pitch;
+    constexpr int nvec = sizeof(block_q8_1_mmq)/sizeof(uint4);
+    extern __shared__ uint4 data_mmq_q6_K[];
+    uint4 * sx = data_mmq_q6_K;
+    uint4 * sy = sx + 2*T*pitch;
+
+    const int group_size = 8*int((args.nrows_x + T - 1)/T);
+    const int first_j = (int(blockIdx.x) / group_size)*8;
+    const int width = min(8, int((args.ncols_dst + T - 1)/T) - first_j);
+    const int index = int(blockIdx.x) % group_size;
+    const int row0 = (index / width)*T;
+    const int col0 = (first_j + index % width)*T;
+    const int nc = min(T, int(args.ncols_dst) - col0);
+    const int steps = args.ncols_x/QK_K;
+    const int64_t size = args.nrows_x*steps*sizeof(block_q6_K);
+    const int i0 = (threadIdx.y / 4)*64;
+    const int j0 = (threadIdx.y % 4)*32;
+    float sum[4][4][tile_C::ne] = {};
+
+    auto load = [&](int step) {
+        mmq_load_async_x<sizeof(block_q6_K), pitch>(sx + (step%2)*T*pitch, args.x, size, row0, args.nrows_x, steps, step);
+        mmq_load_async_y(sy, args, 2*step, col0, nc);
+        cp_async_commit_group();
+    };
+
+    auto compute = [&](int step, int h) {
+        const block_q8_1_mmq * y = (const block_q8_1_mmq *) (sy + h*T*nvec);
+#pragma unroll 2
+        for (int b = 0; b < 4; ++b) {
+            // Each low byte supplies nibbles for groups 0 and 2 or 1 and 3.
+            const int k = (b%2)*2 + b/2;
+            tile_A a[4][2];
+            float dx[4][2];
+            int sc[4][2][2];
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const int i = i0 + m*tile_C::I + tile_C::get_i(2*r);
+                    const int shift = ((uint32_t(row0 + i)*steps + step)*sizeof(block_q6_K)) & 15;
+                    const block_q6_K * x = (const block_q6_K *) ((const char *) (sx + ((step%2)*T + i)*pitch) + shift);
+                    dx[m][r] = __half2float(x->d);
+#pragma unroll
+                    for (int t = 0; t < 2; ++t) {
+                        const int l = threadIdx.x%4 + 4*t;
+                        const uint32_t lo = get_int_b2(x->ql, h*16 + (k%2)*8 + l);
+                        const uint32_t hi = get_int_b2(x->qh, h*8 + l);
+                        const uint32_t q = ((lo >> (4*(k/2))) & 0x0f0f0f0f) | (((hi >> (2*k)) & 0x03030303) << 4);
+                        a[m][t].x[r] = __vsub4(q, 0x20202020);
+                        sc[m][r][t] = x->scales[h*8 + 2*k + t];
+                    }
+                }
+            }
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const int j = j0 + n*tile_C::J;
+                const int * qs = (const int *) y[j + threadIdx.x/4].qs + k*QI8_1 + threadIdx.x%4;
+                tile_B lo, hi;
+                lo.x[0] = qs[0];
+                hi.x[0] = qs[4];
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    tile_C c0, c1;
+                    ggml_cuda_mma::mma(c0, a[m][0], lo);
+                    ggml_cuda_mma::mma(c1, a[m][1], hi);
+#pragma unroll
+                    for (int l = 0; l < tile_C::ne; ++l) {
+                        const int v = sc[m][l/2][0]*c0.x[l] + sc[m][l/2][1]*c1.x[l];
+                        const float dy = y[j + tile_C::get_j(l)].d4[k];
+                        sum[m][n][l] = fmaf(float(v), dx[m][l/2]*dy, sum[m][n][l]);
+                    }
+                }
+            }
+        }
+    };
+
+    load(0);
+    for (int step = 0; step < steps; ++step) {
+        mmq_load_async_y(sy + T*nvec, args, 2*step + 1, col0, nc);
+        cp_async_commit_group();
+        cp_async_wait_group<1>();
+        __syncthreads();
+        compute(step, 0);
+        __syncthreads();
+        if (step + 1 < steps) {
+            load(step + 1);
+            cp_async_wait_group<1>();
+        } else {
+            cp_async_wait_group<0>();
+        }
+        __syncthreads();
+        compute(step, 1);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int n = 0; n < 4; ++n) {
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+            const int j = j0 + n*tile_C::J + tile_C::get_j(l);
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const int i = row0 + i0 + m*tile_C::I + tile_C::get_i(l);
+                if (j < nc && i < args.nrows_x) {
+                    ((float *) args.dst)[(col0 + j)*args.nrows_dst + i] = sum[m][n][l];
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED(args);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool try_mmq_q6_K_async(const mmq_args & args, cudaStream_t stream) {
+    constexpr size_t smem = 2*128*(mmq_q6_K_pitch*sizeof(uint4) + sizeof(block_q8_1_mmq));
+    if (args.J_best != 128 || args.type_dst != GGML_TYPE_F32 || args.ids_dst || args.tile_spec || args.y_scale ||
+            args.fusion.gate || args.fusion.x_bias || args.fusion.gate_bias || args.fusion.x_scale || args.fusion.gate_scale ||
+            args.fusion.shared_up || args.fusion.shared_gate || args.fusion.shared_dst || args.q8_layout >= 0 ||
+            args.nchannels_x != 1 || args.nchannels_y != 1 || args.nsamples_x != 1 || args.nsamples_y != 1 ||
+            args.ncols_x <= 0 || args.ncols_x > INT_MAX || args.ncols_x % QK_K || args.stride_row_x != args.ncols_x/QK_K ||
+            args.nrows_x <= 0 || args.nrows_x > INT_MAX || args.nrows_dst != args.nrows_x ||
+            args.ncols_dst <= 0 || args.ncols_dst > INT_MAX || args.ncols_y != args.ncols_dst ||
+            (uintptr_t(args.x) | uintptr_t(args.y)) % sizeof(uint4) || uintptr_t(args.dst) % alignof(float)) {
+        return false;
+    }
+    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    const int64_t tiles = ((args.nrows_x + 127)/128)*((args.ncols_dst + 127)/128);
+    if (!ampere_mma_available(dev.cc) || !cp_async_available(dev.cc) || dev.smpbo < smem || tiles > INT_MAX) {
+        return false;
+    }
+    CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_q6_K_async, smem);
+    mul_mat_q6_K_async<<<int(tiles), dim3(WARP_SIZE, MMQ_NWARPS), smem, stream>>>(args);
+    return true;
+}
+
+#include "mmq-lowbit-experts.cuh"
+
 static constexpr int mmq_q4_K_tile = 128;
 
 template <bool glu>
@@ -296,6 +480,11 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             mul_mat_q_case<GGML_TYPE_Q5_K, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q6_K:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (prec_src1 == GGML_PREC_Q8 && try_mmq_q6_K_async(args, stream)) {
+                return;
+            }
+#endif
             mul_mat_q_case<GGML_TYPE_Q6_K, GGML_PREC_Q8>(ctx, args, stream);
             break;
 // -----------------------------------------------------------------------
@@ -321,6 +510,11 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             mul_mat_q_case<GGML_TYPE_IQ4_XS, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_IQ4_NL:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (prec_src1 == GGML_PREC_Q8 && try_mmq_iq4_nl_async(args, stream)) {
+                return;
+            }
+#endif
             mul_mat_q_case<GGML_TYPE_IQ4_NL, GGML_PREC_Q8>(ctx, args, stream);
             break;
 // -----------------------------------------------------------------------

@@ -8121,6 +8121,42 @@ struct test_mul_mat_id_w4a4 : public test_mul_mat_id {
     }
 };
 
+// Routed SwiGLU with a partial last expert tile and optional IQ4_NL down projection.
+struct test_lowbit_experts : public test_case {
+    const ggml_type type;
+    const ggml_type type_dst;
+    const bool down;
+    const bool skip;
+
+    test_lowbit_experts(ggml_type type, ggml_type type_dst, bool down, bool skip)
+        : type(type), type_dst(type_dst), down(down), skip(skip) {}
+
+    std::string op_desc(ggml_tensor *) override { return "LOWBIT_EXPERTS"; }
+    std::string vars() override { return VARS_TO_STR4(type, type_dst, down, skip); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-3; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 257);
+        ids = ggml_view_2d(ctx, ids, 2, 257, ids->nb[1], 0);
+        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 1, 257);
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, 512, 256, 4), input, ids);
+        ggml_tensor * up   = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, 512, 256, 4), input, ids);
+        ggml_tensor * glu  = ggml_swiglu_split(ctx, gate, up);
+        if (!down) {
+            return glu;
+        }
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_IQ4_NL, 256, 135, 4);
+        ggml_tensor * out = ggml_mul_mat_id(ctx, w, glu, ids);
+        ggml_set_type(out, type_dst);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, 4, skip);
+    }
+};
+
 // A routed SwiGLU feeds a weighted reduction and two consecutive HC mixes.
 struct test_q80_hc_mix : public test_case {
     static constexpr int experts = 16;
@@ -15753,6 +15789,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 12, 4, true, 256, 95, 288));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 12, 4, true, 256, 95, 256, 272));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 12, 4, true, 255, 95, 256));
+
+    // Wide Q6_K MMQ, including both tile tails, an odd block count and the fused gate fallback.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 259, 253, 768, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 112, 512, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU, 128, 5120, 256,
+            false, 1, 1, false, false, true, false, {1, 1}));
+    for (ggml_type type : { GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S }) {
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 4, 2, true, 128, 251, 256));
+        test_cases.emplace_back(new test_lowbit_experts(type, GGML_TYPE_F32, false, true));
+        test_cases.emplace_back(new test_lowbit_experts(type, GGML_TYPE_F32, true, false));
+    }
+    test_cases.emplace_back(new test_lowbit_experts(GGML_TYPE_IQ3_S, GGML_TYPE_BF16, true, true));
+    for (ggml_type dst : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        test_cases.emplace_back(new test_mul_mat_id_compute_type(dst, GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 4, 2, false, 135, 251, 256));
+    }
 
     test_cases.emplace_back(new test_q80_hc_mix(127, false));
     test_cases.emplace_back(new test_q80_hc_mix(128, false, true));
