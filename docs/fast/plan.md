@@ -23,6 +23,8 @@ Check a box only when the item is done and verified; partially done items stay u
 
 Start each phase with **Qwen4, Gemma 4, DeepSeek V4 Flash, Qwen3.8 Flash Next, Clef-2 and Inkling 2 Mini** where supported. Refresh the list with the owner as models change. Give these models the first available measurements. Keep the rest of the inventory. A large gain on an older model or a synthetic case alone does not set the order.
 
+On RTX, start with full **Gemma 4** and **Inkling 2 Mini** checkpoints large enough that heavy quantization makes the difference between fitting on the card and offloading layers to the CPU. Prefer low-bit IQ weights near each card's memory limit. Check for supported trellis variants as well. Verify the actual [tensor types and placement](measurements.md#ranking-and-combined-throughput) for each card. Keep small models for controls and regression checks. They cannot establish the impact on a large checkpoint.
+
 Prefer full, supported GGUFs. Check the archive first. Where a ready-made GGUF is missing, the owner allows archiving it from Hugging Face. Pin the revision, verify the architecture and record the exact variant. Separate full models from slices and different quantizations from one another. For text generation report prefill and decode separately. For Clef-2 compare decision latency, decisions per second and agreement on the same requests. For scheduling start with time to complete each prompt, including its queue time (D-025).
 
 ## M0 - Baseline and gates  `done`
