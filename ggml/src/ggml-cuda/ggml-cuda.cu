@@ -1938,9 +1938,12 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
 };
 
 // the output type of the cuBLAS GEMM for a compute type: F32 or the compute type (the BF16 GEMM writes a BF16 dst directly)
-static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, const ggml_type type_dst, const int cc) {
+static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type type_a, const ggml_type compute_type, const ggml_type type_dst, const int cc) {
     switch (compute_type) {
         case GGML_TYPE_F16:
+            if (type_a == GGML_TYPE_F16 && type_dst == GGML_TYPE_F32 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA) {
+                return GGML_TYPE_F32;
+            }
             return cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc) ? GGML_TYPE_F32 : GGML_TYPE_F16;
         case GGML_TYPE_BF16:
             return type_dst == GGML_TYPE_BF16 || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_CDNA(cc) ?
@@ -2241,7 +2244,7 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 
     // if the GEMM writes another type than dst, it writes a temporary tensor that is then converted into dst;
     // the temporary tensor takes this function again so that the F32 GEMM below is chunked for it as well
-    const ggml_type type_cublas = ggml_cuda_cublas_preferred_type(compute_type, dst->type, cc);
+    const ggml_type type_cublas = ggml_cuda_cublas_preferred_type(src0->type, compute_type, dst->type, cc);
     if (type_cublas != dst->type) {
         bool scale_applied = false;
         ggml_cuda_mul_mat_via_type(ctx, dst, type_cublas, [&](ggml_tensor * dst_cublas) {

@@ -1250,6 +1250,12 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
         cur = attn_hc.cur;
         cb(cur, "hc_attn_pre", il);
 
+        // Keep both HC gates and the combination matrix together for prefill fusion.
+        if (inpL->op == GGML_OP_DSV4_HC_POST && inpL->ne[2] > 1) {
+            ggml_build_forward_expand(gf, attn_hc.post);
+            ggml_build_forward_expand(gf, attn_hc.comb);
+        }
+
         cur = build_norm(cur, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 

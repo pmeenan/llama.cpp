@@ -11,6 +11,8 @@ void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_te
         const ggml_tensor * base, ggml_tensor * dst);
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+void ggml_cuda_op_dsv4_hc_corridor(ggml_backend_cuda_context & ctx, ggml_tensor * streams, ggml_tensor * post,
+        ggml_tensor * comb, ggml_tensor * dst);
 void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * dst,
         bool input, bool output);
 

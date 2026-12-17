@@ -18,6 +18,13 @@ Newest first. RE-numbers are never reused.
 
 ---
 
+<a id="re-010"></a>
+## RE-010: Intermittent Q80 HC mix NaN after other HC tests (2026-12-17, status: open)
+
+On RTX 3080 Ti during Slice 10, run `test-backend-ops test -b CUDA0 -o DSV4_HC_WEIGHTS,DSV4_HC_COMB,HC_POST_NORM,Q80_HC_MIX,DSV4_HC_PRE,DSV4_HC_POST` with `TEST_ARG_HARDWARE_CONCURRENCY=8 TEST_ARG_PARALLEL_WORKERS=1`. Three of ten runs returned NaN at DSV4_HC_PRE index 32696 for `Q80_HC_MIX(tokens=257,expose=0,shared_glu=0)`. The same test binary passed 22 runs with the CUDA library rebuilt from b7409ea01. The Q80 graph has no combination matrix or F16 weights. It cannot select either new path.
+
+The isolated Q80 cases passed with fusion on and off. Compute Sanitizer initcheck flagged MMQ padding reads on both builds. In a scratch build, clearing the Q8_1 down projection padding removed the initcheck reports. Filling that padding with 0xff also passed the isolated numerical test. The cause of the NaN remains open. Keep the original test order when investigating it.
+
 <a id="re-009"></a>
 ## RE-009: A cold completion can still save prompt state  (2026-12-17, status: open)
 

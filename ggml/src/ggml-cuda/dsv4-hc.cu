@@ -454,6 +454,186 @@ static __device__ __forceinline__ float dsv4_hc_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+static __device__ float dsv4_hc_sum4(float v, int stride) {
+    v += ggml_cuda_shfl_xor(v, stride);
+    v += ggml_cuda_shfl_xor(v, 2*stride);
+    return v;
+}
+
+static __device__ void dsv4_hc_sinkhorn(const float * mixes, float inv, const float * scale, const float * base,
+        float eps, int iters, float * pre, float * post, float * comb) {
+    const int lane = threadIdx.x % WARP_SIZE;
+    if (lane < 8) {
+        const float gate = dsv4_hc_sigmoid(mixes[lane]*inv*scale[lane/4] + base[lane]);
+        if (lane < 4) {
+            pre[lane] = gate + eps;
+        } else {
+            post[lane - 4] = 2.0f*gate;
+        }
+    }
+
+    // The low two lane bits select the destination, the next two select the source.
+    float v = lane < 16 ? mixes[8 + lane]*inv*scale[2] + base[8 + lane] : 0.0f;
+    const float mx = warp_reduce_max<4>(v);
+    v = expf(v - mx);
+    v = v / dsv4_hc_sum4(v, 1) + eps;
+    v /= dsv4_hc_sum4(v, 4) + eps;
+    for (int i = 1; i < iters; ++i) {
+        v /= dsv4_hc_sum4(v, 1) + eps;
+        v /= dsv4_hc_sum4(v, 4) + eps;
+    }
+    if (lane < 16) {
+        comb[lane] = v;
+    }
+}
+
+static __device__ float4 dsv4_hc_madd(float4 a, float w, float4 b) {
+    return make_float4(a.x*w + b.x, a.y*w + b.y, a.z*w + b.z, a.w*w + b.w);
+}
+
+static __device__ float dsv4_hc_sq(float4 v) {
+    return v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+}
+
+static __global__ __launch_bounds__(256) void dsv4_hc_corridor(
+        const float4 * x, const float4 * residual, const float * post, const float * comb,
+        const half2 * fn, const float * scale, const float * base, const float4 * gamma,
+        float4 * streams, float * next_post, float * next_comb, float4 * dst,
+        int64_t width, int64_t tokens, float eps_flat, float eps_hc, int iters, float eps_norm) {
+    constexpr int strip = 4;
+    constexpr int tile = 64;
+    const int tid = threadIdx.x;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    const int row = tid / tile;
+    const int col = tid % tile;
+    __shared__ float h[4][strip][4][tile];
+    __shared__ float mixes[strip][24];
+    __shared__ float partial[strip][2];
+    __shared__ float pre[strip][4];
+    __shared__ float sums[strip][8];
+
+    for (int64_t start = strip*(int64_t) blockIdx.x; start < tokens; start += strip*(int64_t) gridDim.x) {
+        const int count = tokens - start < strip ? int(tokens - start) : strip;
+        const int64_t t = start + row;
+        float ss = 0.0f;
+        float acc[3][strip] = {};
+
+        for (int64_t offset = 0; offset < width; offset += tile) {
+            // Two warps per token produce the four residual streams.
+            const int64_t d = offset + col;
+            if (row < count && d < width) {
+                const float4 a = x[t*width + d];
+                float4 r[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    r[j] = residual[(4*t + j)*width + d];
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float p = post[4*t + i];
+                    float4 v = make_float4(a.x*p, a.y*p, a.z*p, a.w*p);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        v = dsv4_hc_madd(r[j], comb[16*t + 4*j + i], v);
+                    }
+                    streams[(4*t + i)*width + d] = v;
+                    ss += dsv4_hc_sq(v);
+                    h[i][row][0][col] = v.x;
+                    h[i][row][1][col] = v.y;
+                    h[i][row][2][col] = v.z;
+                    h[i][row][3][col] = v.w;
+                }
+            }
+            __syncthreads();
+
+            // Each warp projects three filters, reusing each weight across four tokens.
+#pragma unroll
+            for (int k = lane; k < tile; k += WARP_SIZE) {
+                if (offset + k >= width) {
+                    continue;
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                    for (int f = 0; f < 3; ++f) {
+                        const int64_t idx = ((warp + 8*f)*4 + i)*width + offset + k;
+                        const float2 a = __half22float2(fn[2*idx]);
+                        const float2 b = __half22float2(fn[2*idx + 1]);
+#pragma unroll
+                        for (int j = 0; j < strip; ++j) {
+                            if (j < count) {
+                                acc[f][j] += a.x*h[i][j][0][k] + a.y*h[i][j][1][k] +
+                                             b.x*h[i][j][2][k] + b.y*h[i][j][3][k];
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        ss = warp_reduce_sum(ss);
+        if (lane == 0) {
+            partial[row][warp % 2] = ss;
+        }
+#pragma unroll
+        for (int f = 0; f < 3; ++f) {
+#pragma unroll
+            for (int j = 0; j < strip; ++j) {
+                const float sum = warp_reduce_sum(acc[f][j]);
+                if (lane == 0) {
+                    mixes[j][warp + 8*f] = sum;
+                }
+            }
+        }
+        __syncthreads();
+        if (warp < count) {
+            const float inv = rsqrtf((partial[warp][0] + partial[warp][1]) / (16*width) + eps_flat);
+            dsv4_hc_sinkhorn(mixes[warp], inv, scale, base, eps_hc, iters, pre[warp],
+                    next_post + 4*(start + warp), next_comb + 16*(start + warp));
+        }
+        __syncthreads();
+
+        for (int j = 0; j < count; ++j) {
+            const int64_t off = (start + j)*width;
+            float sum = 0.0f;
+            for (int64_t d = tid; d < width; d += blockDim.x) {
+                float4 v = {};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    v = dsv4_hc_madd(streams[4*off + i*width + d], pre[j][i], v);
+                }
+                sum += dsv4_hc_sq(v);
+                dst[off + d] = v;
+            }
+            const float inv = rsqrtf(block_reduce<block_reduce_method::SUM, 256>(sum, sums[j]) / (4*width) + eps_norm);
+            for (int64_t d = tid; d < width; d += blockDim.x) {
+                const float4 v = dst[off + d];
+                const float4 g = gamma[d];
+                dst[off + d] = make_float4(v.x*inv*g.x, v.y*inv*g.y, v.z*inv*g.z, v.w*inv*g.w);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+void ggml_cuda_op_dsv4_hc_corridor(ggml_backend_cuda_context & ctx, ggml_tensor * streams, ggml_tensor * post,
+        ggml_tensor * comb, ggml_tensor * dst) {
+    const ggml_tensor * mm = comb->src[0];
+    const int64_t tokens = streams->ne[2];
+    const int blocks = std::min<int64_t>((tokens + 3)/4, 65535);
+    dsv4_hc_corridor<<<blocks, 256, 0, ctx.stream()>>>(
+        (const float4 *) streams->src[0]->data, (const float4 *) streams->src[1]->data,
+        (const float *) streams->src[2]->data, (const float *) streams->src[3]->data,
+        (const half2 *) mm->src[0]->data, (const float *) comb->src[1]->data,
+        (const float *) comb->src[2]->data, (const float4 *) dst->src[1]->data,
+        (float4 *) streams->data, (float *) post->data, (float *) comb->data, (float4 *) dst->data,
+        streams->ne[0]/4, tokens, ggml_get_op_params_f32(mm->src[1], 0), ggml_get_op_params_f32(comb, 0),
+        ggml_get_op_params_i32(comb, 1), ggml_get_op_params_f32(dst->src[0], 0));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static __device__ __forceinline__ float4 dsv4_hc_store(float4 * streams, int i, float4 v, bool output) {
     if (output) {
         const nv_bfloat162 packed[2] = { __floats2bfloat162_rn(v.x, v.y), __floats2bfloat162_rn(v.z, v.w) };

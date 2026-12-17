@@ -5740,6 +5740,56 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 };
 
 // MUL -> ADD -> SIGMOID -> SCALE of the pre/post weights, used by HC_PRE and HC_POST
+struct test_dsv4_hc_corridor : public test_case {
+    int n_embd;
+    int n_tokens;
+    bool expose;
+    std::vector<ggml_tensor *> outputs;
+
+    test_dsv4_hc_corridor(int n_embd, int n_tokens, bool expose = false)
+        : n_embd(n_embd), n_tokens(n_tokens), expose(expose) {}
+
+    std::string op_desc(ggml_tensor *) override { return "DSV4_HC_CORRIDOR"; }
+    std::string vars() override { return VARS_TO_STR3(n_embd, n_tokens, expose); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, n_tokens);
+        ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, n_tokens);
+        ggml_tensor * comb = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 4, n_tokens);
+        ggml_tensor * streams = ggml_dsv4_hc_post(ctx, x, res, post, comb);
+        ggml_tensor * fn = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4*n_embd, 24);
+        ggml_tensor * flat = ggml_reshape_2d(ctx, streams, 4*n_embd, n_tokens);
+        ggml_tensor * mixes = ggml_mul_mat(ctx, fn, ggml_rms_norm(ctx, flat, 1e-5f));
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 24);
+        auto gate = [&](int i) {
+            ggml_tensor * v = ggml_view_2d(ctx, mixes, 4, n_tokens, mixes->nb[1], i*4*sizeof(float));
+            v = ggml_mul(ctx, v, ggml_view_1d(ctx, scale, 1, i*sizeof(float)));
+            v = ggml_add(ctx, v, ggml_view_1d(ctx, base, 4, i*4*sizeof(float)));
+            return ggml_sigmoid(ctx, v);
+        };
+        post = ggml_scale(ctx, gate(1), 2.0f);
+        comb = ggml_dsv4_hc_comb(ctx, mixes, scale, base, 1e-6f, 20);
+        if (mode == MODE_TEST) {
+            ggml_build_forward_expand(gf, post);
+            ggml_build_forward_expand(gf, comb);
+        }
+        ggml_tensor * pre = ggml_dsv4_hc_pre(ctx, streams, ggml_scale_bias(ctx, gate(0), 1.0f, 1e-6f));
+        ggml_tensor * gamma = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+        ggml_tensor * out = ggml_mul(ctx, ggml_rms_norm(ctx, pre, 1e-4f), gamma);
+        outputs = { streams, post, comb, out };
+        if (expose) {
+            ggml_set_output(mixes);
+            outputs.push_back(mixes);
+        }
+        return out;
+    }
+};
+
 struct test_dsv4_hc_weights : public test_case {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -14353,6 +14403,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, 4, views, true));
     }
 
+    test_cases.emplace_back(new test_dsv4_hc_corridor(16, 1));
+    test_cases.emplace_back(new test_dsv4_hc_corridor(272, 3));
+    test_cases.emplace_back(new test_dsv4_hc_corridor(256, 513));
+    test_cases.emplace_back(new test_dsv4_hc_corridor(512, 67));
+    test_cases.emplace_back(new test_dsv4_hc_corridor(4096, 64));
+    test_cases.emplace_back(new test_dsv4_hc_corridor(4112, 65));
+    test_cases.emplace_back(new test_dsv4_hc_corridor(256, 64, true));
+    test_cases.emplace_back(new test_dsv4_hc_corridor(255, 64));
+
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
     test_cases.emplace_back(new test_dsv4_hc_comb(257, 8));
@@ -16088,6 +16147,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n : {1, 7, 8, 9, 16, 127, 128, 511, 512}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, n, 2048, {1, 1}, {1, 1}));
     }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 128, 257, 512, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 128, 257, 512, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 128, 257, 512, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 512, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1, 512, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 509, 2051, {1, 1}, {1, 1}));
