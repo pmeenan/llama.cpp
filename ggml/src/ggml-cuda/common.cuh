@@ -1476,12 +1476,13 @@ struct ggml_cuda_stream_context;
 struct ggml_cuda_internal_async;
 
 // [TAG_CONVERT_SCRATCH]
-// A producer node can also write its output converted to another type, for the matmuls that read it (now: q8_1 rows of a fused RMS_NORM -> MUL for MMVQ).
+// A producer node can also write its output converted to another type, for the matmuls that read it (q8_1 rows for MMVQ or transposed q8_1 packs for MMQ).
 // graph_optimize reserves the scratch with add_scratch. producer->extra points to the scratch, scratch->extra points back to the producer.
 // The producer sets the op_params of the scratch when it writes converted rows. They are cleared at the end of the graph_compute call that wrote them: graph_optimize only sees the producer's split, so the scratch is freed after the last reader in that split and must not be read from a later split or evaluation.
 enum ggml_cuda_convert_param {
-    GGML_CUDA_CONVERT_PARAM_NROWS = 0, // rows written in the current graph_compute call, 0: none
-    GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
+    GGML_CUDA_CONVERT_PARAM_NROWS  = 0, // rows written in the current graph_compute call, 0: none
+    GGML_CUDA_CONVERT_PARAM_TYPE   = 1, // ggml_type of the rows (GGML_TYPE_I8 reserves the scratch for MMQ packing)
+    GGML_CUDA_CONVERT_PARAM_LAYOUT = 2, // 1 + mmq_q8_1_ds_layout when packed for MMQ, 0: not yet packed
 };
 
 // the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one

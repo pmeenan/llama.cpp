@@ -3361,6 +3361,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         // [TAG_CONVERT_SCRATCH] the scratch is not a src of any node, but the captured kernels use its data
         if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(cgraph->nodes[i])) {
             prop.extra_data = scratch->data;
+            prop.extra_size = ggml_nbytes(scratch);
         }
 
         for (int j = 0; j < GGML_MAX_SRC; ++j) {

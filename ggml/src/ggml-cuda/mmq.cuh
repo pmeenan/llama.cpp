@@ -101,6 +101,71 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
     }
 }
 
+#ifdef TURING_MMA_AVAILABLE
+// Match quantize_mmq_q8_1 with a runtime layout.
+struct alignas(4) mmq_glu_i8x4 { int8_t x, y, z, w; };
+static_assert(sizeof(mmq_glu_i8x4) == 4);
+
+static __device__ __forceinline__ void mmq_quantize_glu_q8_1(
+        const float4 xi, const mmq_q8_1_ds_layout ds_layout, mmq_glu_i8x4 & q, float & d, float & sum) {
+    const int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
+    const int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
+
+    float amax = fabsf(xi.x);
+    amax = fmaxf(amax, fabsf(xi.y));
+    amax = fmaxf(amax, fabsf(xi.z));
+    amax = fmaxf(amax, fabsf(xi.w));
+
+    // Exchange max. abs. value between vals_per_scale/4 threads.
+#pragma unroll
+    for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
+    }
+
+    const float d_inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    q.x = roundf(xi.x*d_inv);
+    q.y = roundf(xi.y*d_inv);
+    q.z = roundf(xi.z*d_inv);
+    q.w = roundf(xi.w*d_inv);
+    d = amax > 0.0f ? 1.0f / d_inv : 0.0f;
+
+    sum = 0.0f;
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+
+        // Calculate sums across vals_per_sum/4 threads.
+#pragma unroll
+        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
+            sum_q += ggml_cuda_shfl_xor(sum_q, offset, WARP_SIZE);
+        }
+
+        sum = d * float(sum_q);
+    }
+}
+
+static __device__ __forceinline__ void mmq_store_glu_q8_1(
+        block_q8_1_mmq & y, const int iqs, const mmq_q8_1_ds_layout ds_layout, const mmq_glu_i8x4 q, const float d, const float sum) {
+    // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
+    ggml_cuda_memcpy_1<4>(y.qs + iqs, &q);
+
+    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
+        if (iqs % 16 == 0 && iqs < 96) {
+            y.d2s6[2 + iqs/16] = sum;
+            if (iqs % 64 == 0) {
+                y.d2s6[iqs/64] = d;
+            }
+        }
+    } else if (iqs % 32 == 0) {
+        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+            y.ds4[iqs/32] = make_half2(d, sum);
+        } else {
+            y.d4[iqs/32]  = d;
+        }
+    }
+}
+
+#endif // TURING_MMA_AVAILABLE
+
 struct tile_x_sizes {
     int qs;
     int dm;
@@ -905,7 +970,8 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
-        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst) {
+        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst,
+        const int q8_layout = -1, const int it = 0, const int col_low = 0) {
     static_assert(!(fixup && has_fusion), "the fused gate/up path does not split K");
     static_assert(!(fallback && has_fusion), "the fused gate/up path needs nrows_x % 128 == 0");
 
@@ -916,7 +982,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback, prec_src1, has_fusion>();
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
 
-    extern __shared__ int data_mul_mat_q[];
+    extern __shared__ __align__(16) int data_mul_mat_q[];
     int * tile_y = data_mul_mat_q + J;
     int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
 
@@ -977,6 +1043,43 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         return;
     }
 
+#ifdef TURING_MMA_AVAILABLE
+    if constexpr (has_fusion && ggml_cuda_mmq_get_type(type, J, fallback, prec_src1) != GGML_TYPE_COUNT) {
+        if (q8_layout >= 0) {
+            // Reuse the completed matrix tiles for the GLU. Each block owns half a Q8_1 block per column.
+            constexpr int rows = I/2;
+            constexpr int stride = rows + 4;
+            constexpr int lanes = rows/4;
+            constexpr int cols = nwarps*warp_size/lanes;
+            static_assert(I == QK8_1_MMQ && warp_size % lanes == 0);
+            static_assert(J*stride <= J*MMQ_TILE_Y_K + I*ggml_cuda_mmq_get_sram_stride(type, J, fallback, prec_src1));
+            float * stage = (float *) tile_y;
+            ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, true, GGML_TYPE_F32>(
+                sum, ids_dst, stage, y_scale, stride, tile_x_i_max, tile_y_j_sup, glu_op, glu_limit, x_scale, gate_scale);
+            __syncthreads();
+
+            const int tid = threadIdx.y*warp_size + threadIdx.x;
+            const int i = tid % lanes*4;
+            const int feature = it*rows + i;
+            const auto layout = (mmq_q8_1_ds_layout) q8_layout;
+            block_q8_1_mmq * blocks = (block_q8_1_mmq *) dst;
+            for (int j0 = 0; j0 < J; j0 += cols) {
+                const int j = j0 + tid/lanes;
+                // All lanes must execute the shuffles, including the tail of the last tile.
+                const float4 xi = j < tile_y_j_sup ? *(const float4 *) (stage + j*stride + i) : make_float4(0, 0, 0, 0);
+                mmq_glu_i8x4 q;
+                float d, s;
+                mmq_quantize_glu_q8_1(xi, layout, q, d, s);
+                if (j < tile_y_j_sup) {
+                    const int64_t ib = (int64_t) (feature/QK8_1_MMQ)*ncols_y + col_low + j;
+                    mmq_store_glu_q8_1(blocks[ib], feature % QK8_1_MMQ, layout, q, d, s);
+                }
+            }
+            return;
+        }
+    }
+#endif // TURING_MMA_AVAILABLE
+
     // The type of dst is a runtime value: as a template parameter it would double the number of compiled MMQ kernels.
     switch (type_dst) {
         case GGML_TYPE_F32:
@@ -1034,7 +1137,7 @@ static __global__ void mul_mat_q(
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const uint3 ntj, const uint3 ntizw, const ggml_type type_dst) {
+        const uint3 ntj, const uint3 ntizw, const ggml_type type_dst, const int q8_layout) {
 
 #ifdef TURING_MMA_AVAILABLE
     constexpr bool fusion_available = true;
@@ -1155,7 +1258,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion>
             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst);
+             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst, q8_layout, it, col_low);
         return;
     }
 
@@ -1472,6 +1575,7 @@ struct mmq_args {
     int64_t ntj;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
+    int q8_layout = -1; // With a down projection, pack the GLU in its MMQ layout.
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
@@ -1530,7 +1634,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd, make_uint3(0, 0, 0), args.type_dst);
+             ntj_fd, make_uint3(0, 0, 0), args.type_dst, args.q8_layout);
         return;
     }
 
@@ -1559,7 +1663,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd, make_uint3(0, 0, 0), args.type_dst);
+             ntj_fd, make_uint3(0, 0, 0), args.type_dst, args.q8_layout);
         return;
     }
 
@@ -1610,7 +1714,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntj_fd, ntizw_fd, args.type_dst);
+         ntj_fd, ntizw_fd, args.type_dst, args.q8_layout);
 
     if (!fixup_needed) {
         return;
@@ -1752,7 +1856,9 @@ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
 
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
+        const ggml_cuda_mm_fusion_args_host * fusion = nullptr, ggml_tensor * down = nullptr);
+
+bool ggml_cuda_mmq_can_pack_glu(const ggml_backend_cuda_context & ctx, const ggml_tensor * down);
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
 

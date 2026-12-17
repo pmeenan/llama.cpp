@@ -10843,6 +10843,134 @@ struct test_mul_mat_fusion_w4a4_req : public test_mul_mat_fusion {
     }
 };
 
+struct test_mul_mat_pair : public test_mul_mat {
+    test_mul_mat_pair(ggml_type type, int64_t cols)
+        : test_mul_mat(type, GGML_TYPE_F32, 31, cols, 768, { 1, 1 }, { 1, 1 }) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_PAIR"; }
+    bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return true; }
+
+    using test_mul_mat::build_graph;
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * a = ggml_new_tensor_2d(ctx_weights, type_a, k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx_weights, type_a, k, m);
+        return ggml_concat(ctx, ggml_mul_mat(ctx, a, x), ggml_mul_mat(ctx, b, x), 0);
+    }
+};
+
+// Keep the reference GLU visible. For native FP4, use a third projection with Q8 activations for the CPU check.
+struct test_glu_mul_mat : public test_mul_mat_fusion {
+    const ggml_type down_type;
+    const int64_t width;
+    const bool reuse;
+    const bool scaled;
+    const bool q8_act; // request 8-bit activations for both down projections
+    const int64_t n_proj;
+    bool fp4_act = false; // set by supports_backend()
+    ggml_tensor * input;
+    ggml_tensor * gate;
+    ggml_tensor * control;
+    ggml_tensor * out;
+
+    test_glu_mul_mat(ggml_type down_type, int64_t m, int64_t n, int64_t width = 31, bool reuse = false, bool scaled = false,
+                     ggml_type type = GGML_TYPE_Q8_0, ggml_glu_op op = GGML_GLU_OP_SWIGLU, int64_t k = 32, bool q8_act = false)
+        : test_mul_mat_fusion(type, op, m, n, k), down_type(down_type), width(width), reuse(reuse), scaled(scaled),
+          q8_act(q8_act), n_proj(!q8_act && (down_type == GGML_TYPE_MXFP4 || down_type == GGML_TYPE_NVFP4) ? 3 : 2) {
+        // err() tells the GLU and the projections apart by size
+        GGML_ASSERT(n != n_proj*width);
+    }
+
+    std::string vars() override {
+        std::string s = VARS_TO_STR9(type, down_type, glu_op, m, n, k, width, reuse, scaled);
+        if (q8_act) {
+            s += "," + VAR_TO_STR(q8_act);
+        }
+        return s;
+    }
+    std::string op_desc(ggml_tensor *) override { return "GLU_MUL_MAT"; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { control, out }; }
+
+    bool supports_backend(ggml_backend_t backend) override {
+        fp4_act = n_proj == 3 && backend_has_feature(backend, "BLACKWELL_NATIVE_FP4");
+        return true;
+    }
+
+    using test_mul_mat_fusion::build_graph;
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context *) override {
+        input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+        gate  = ggml_new_tensor_2d(ctx, type, k, n);
+        ggml_tensor * up    = ggml_new_tensor_2d(ctx, type, k, n);
+        ggml_tensor * w     = ggml_new_tensor_2d(ctx, down_type, n, width);
+        ggml_tensor * scale = scaled ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, down_type == GGML_TYPE_NVFP4 ? 1 : width) : nullptr;
+
+        auto make_glu = [&]() {
+            return build_gate(ctx, ggml_mul_mat(ctx, gate, input), ggml_mul_mat(ctx, up, input));
+        };
+        auto make_down = [&](ggml_tensor * x, bool q8) {
+            ggml_tensor * t = ggml_mul_mat_ext(ctx, w, x, scale, nullptr);
+            if (q8) {
+                ggml_prec_set_src(t, GGML_PREC_Q8, 1);
+            }
+            return t;
+        };
+        ggml_tensor * glu = make_glu();
+        control = reuse ? glu : make_glu();
+        if (!reuse) {
+            ggml_set_output(control);
+        }
+        ggml_tensor * a = make_down(glu, q8_act);
+        ggml_tensor * b = make_down(control, q8_act);
+        out = ggml_concat(ctx, a, b, 1);
+        if (n_proj == 3) {
+            out = ggml_concat(ctx, out, make_down(control, true), 1);
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_fusion::initialize_tensors(ctx);
+        // Zero two tokens and one scale group next to a nonzero group.
+        ggml_backend_tensor_memset(input, 0, 0, input->nb[1]);
+        ggml_backend_tensor_memset(input, 0, (m - 1)*input->nb[1], input->nb[1]);
+        ggml_backend_tensor_memset(gate, 0, 64*gate->nb[1], 64*gate->nb[1]);
+    }
+
+    // a: this backend, b: CPU
+    double err(const float * a, const float * b, size_t count) override {
+        const size_t seg = (size_t) (m*width);
+        const bool projections = count == n_proj*seg;
+        const size_t row  = projections ? width : n;
+        const size_t part = projections ? seg : count;
+        for (const float * v : { a, b }) {
+            for (size_t p = 0; p < count; p += part) {
+                for (size_t i = 0; i < row; ++i) {
+                    if (v[p + i] != 0.0f || v[p + part - row + i] != 0.0f) {
+                        printf("[GLU_MUL_MAT] nonzero result of a zero token ");
+                        return INFINITY;
+                    }
+                }
+            }
+        }
+        if (!projections) {
+            return test_case::err(a, b, count);
+        }
+        const auto diff = std::mismatch(a, a + seg, a + seg);
+        if (diff.first != a + seg) {
+            printf("[GLU_MUL_MAT] fused != materialized at %zu: %.9g != %.9g ", (size_t) (diff.first - a), *diff.first, *diff.second);
+            return INFINITY;
+        }
+        // The CPU uses 8-bit activations: compare only the projection that requests them.
+        if (fp4_act) {
+            return test_case::err(a + 2*seg, b + 2*seg, seg);
+        }
+        return test_case::err(a, b, count);
+    }
+};
+
 // GGML_OP_SUM
 struct test_sum : public test_case {
     const ggml_type type;
@@ -17492,6 +17620,53 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t rows : {6271, 6272, 6273}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 2, rows, 256,
             false, 16, 8, false, false, true, false, { 1, 1 }));
+    }
+
+    // D4, DS4 and D2S6, partial column tiles, different producer and consumer layouts.
+    for (ggml_type down_type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q2_K }) {
+        test_cases.emplace_back(new test_glu_mul_mat(down_type, 33, 15360));
+    }
+    test_cases.emplace_back(new test_glu_mul_mat(GGML_TYPE_Q6_K, 33, 15360, 128, false, false, GGML_TYPE_Q4_K, GGML_GLU_OP_GEGLU, 256));
+    test_cases.emplace_back(new test_glu_mul_mat(GGML_TYPE_Q8_0, 129, 7680, 128));
+
+    // Two readers, a scaled down projection, a padded input and a floating-point down projection.
+    test_cases.emplace_back(new test_glu_mul_mat(GGML_TYPE_Q8_0, 33, 15360, 31, true));
+    test_cases.emplace_back(new test_glu_mul_mat(GGML_TYPE_Q8_0, 33, 15360, 31, false, true));
+    test_cases.emplace_back(new test_glu_mul_mat(GGML_TYPE_Q8_0, 33, 15104));
+    test_cases.emplace_back(new test_glu_mul_mat(GGML_TYPE_F16,  33, 15360));
+
+    // Few-row MMQ boundary, native FP4 activations (must fall back) and 8-bit activations requested for FP4 weights.
+    for (int64_t m : {24, 25}) {
+        test_cases.emplace_back(new test_glu_mul_mat(GGML_TYPE_Q8_0, m, 15360, 128));
+    }
+    test_cases.emplace_back(new test_glu_mul_mat(GGML_TYPE_MXFP4, 33, 15360, 128));
+    test_cases.emplace_back(new test_glu_mul_mat(GGML_TYPE_MXFP4, 33, 15360, 128, false, false, GGML_TYPE_Q8_0, GGML_GLU_OP_SWIGLU, 32, true));
+    test_cases.emplace_back(new test_glu_mul_mat(GGML_TYPE_Q4_1, 33, 15360, 31, false, false, GGML_TYPE_Q8_0, GGML_GLU_OP_SWIGLU_CLAMP));
+    test_cases.emplace_back(new test_glu_mul_mat(GGML_TYPE_Q8_0, 33, 15360, 31, false, false, GGML_TYPE_Q8_0, GGML_GLU_OP_SWIGLU_OAI));
+
+    // Partial row tiles, unaligned Q8_0 rows and a final group with fewer than eight column tiles.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 320, 256, 10240, { 1, 1 }, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 129, 256, 288, { 1, 1 }, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1023, 1279, 224, { 1, 1 }, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 129, 768, { 1, 1 }, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 127, 129, 768, { 1, 1 }, { 1, 1 }));
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
+        test_cases.emplace_back(new test_glu_mul_mat(GGML_TYPE_Q4_K, 1279, 512, 128, false, false, type, GGML_GLU_OP_SWIGLU, 256));
+    }
+    test_cases.emplace_back(new test_glu_mul_mat(GGML_TYPE_Q2_K, 1279, 512, 128, false, false, GGML_TYPE_Q8_0, GGML_GLU_OP_GEGLU, 224));
+
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+        for (int64_t cols : { 1, 3, 4, 8, 9 }) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 64, cols, 768, { 1, 1 }, { 1, 1 }));
+            for (ggml_glu_op op : { GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU }) {
+                test_cases.emplace_back(new test_mul_mat_fusion(type, op, cols, cols == 1 ? 4096 : 64, 768, false, 1, 1, false, false, true, false, { 1, 1 }));
+            }
+        }
+    }
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0 }) {
+        for (int64_t cols : { 2, 4, 8, 9 }) {
+            test_cases.emplace_back(new test_mul_mat_pair(type, cols));
+        }
     }
 
     // Fused gate/up + GLU on the MMQ path, only used if its tiling is efficient: ~1280 tiles per case, one case per type and GLU op.

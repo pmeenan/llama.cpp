@@ -24,6 +24,17 @@ Adapted from llmp `3c1be7502` under MIT (D-006) as the shared foundation slice f
 | `src/kernels/ggml/{llmp_fused,topk_moe}.cu`, `src/kernels/ggml/recipe_entries.inc`, `src/components/moe.cc` | Apply a per-expert down scale in the weighted reduction. |
 | Fork fixes to existing ggml code | Count duplicate expert slots in few-row MMQ and bound MMVQ output rows by the local row count. |
 
+### Dense CUDA projections (Phase 1 big-win pass, Slice 2)
+
+Adapted from llmp `3c1be7502` under MIT (D-006) on top of `602ee9765`. The fork trials below overlap. Combined throughput and model quality on GB10 remain unqualified.
+
+| Source under `src/kernels/ggml/` | CUDA integration |
+| --- | --- |
+| `q4k_q80_int8_mma.cu`, `q4k_q80_int8_mma_common.cuh` | Dense Q8_0 and Q4_K async MMQ. Combine the grouped grid from `gh555` with byte-bounded tail loads from llmp and the layout used by `c456`. |
+| `mul_mat_q_glu.cu`, `mul_mat_q.cu` | Pack a single-use GLU directly for the next dense down projection (`direct388`, `gem527`). Keep the ordinary output for other readers. |
+| `norm_fused.cu`, `llmp_fused.cu` | Fuse residual ADD with RMS_NORM and MUL for MMVQ (`norm278`). Share a compatible MMQ activation pack across dense readers using the fork's conversion scratch (`sh553`). |
+| `vecq.cu`, `mmvq_rows.cu` | Q4_K and Q5_K INT8 MMA decode including single-token gated products (`vgem535`). Launch sibling MMVQs with one activation conversion (`deccombo409`). |
+
 ## 1. llmp's carried ggml patches
 
 The original inventory covered 25 patches under `third_party/patches/ggml/`. The later llmp revision `3c1be7502` adds 0032, bringing the total to 26. The series replay and initial groups below refer to the original 25.
