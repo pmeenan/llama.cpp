@@ -2,7 +2,7 @@
 
 One row per llmp item, with the baseline comparison and the outcome of the port (D-016). Blank result columns indicate pending work.
 
-See [measured wins by patch](wins.md) for the upstream and incremental results to use when selecting individual changes.
+Start with the [phase 1 inventory](phase-1-inventory.md) for impact, overlap and remaining evidence gaps. See [measured wins by patch](wins.md) for the upstream and incremental results.
 
 **Inventory taken 2026-12-14.** Fork head `a10292098` (upstream `master`, build b13278). llmp head `3e68c222`, which pins llama.cpp b13046 (`90cbf22e`, 232 commits behind the fork head). Later rows record the llmp commit they were ported from (D-010).
 
@@ -12,7 +12,7 @@ Paths are relative to `~/src/llmp` unless they name a llama.cpp file.
 
 ## 1. llmp's carried ggml patches
 
-`third_party/patches/ggml/`, 25 patches. All are MIT-origin diffs against llama.cpp, written by the owner.
+The original inventory covered 25 patches under `third_party/patches/ggml/`. The later llmp revision `3c1be7502` adds 0032, bringing the total to 26. The series replay and initial groups below refer to the original 25.
 
 **Method.** The series was replayed in a throwaway clone: applied in order at the pin (all 25 apply there), then each commit cherry-picked onto the fork head, once alone and once in series order. "Clean" means the text merges without conflict. It does not mean the result compiles or behaves; nothing was built.
 
@@ -53,6 +53,10 @@ The trial rows use llmp `c80403980`. The [attention](attention-trials.md) and [M
 | 0029 MMQ add / GLU / Q8 | Add after fixup or pack GLU output for the down projection | perf | conflict, 14 hunks in `mmq.cuh` | yes | Separate from #34122 RMSNorm packing. Preserve #33024 BF16 output | [Qualify direct packing, test GLU packing on Q4_0 and hold residuals](mmq-trials.md#separate-packing-and-residual-tests-on-3faaf76b9) | | GB10 Qwen3-1.7B prefill +7.89% in the early server trial and +8.33% in the batched screen against `3faaf76b9`. Adding the residual cost 1.85% against direct alone | |
 | 0030 fattn process-tile sync | Missing `__syncthreads()` before the next stream-K tile | correctness | clean | no | The F32 partials in 0022 change shared memory reuse | Keep the barrier with the F32 variant if revisited | | [Layout check and racecheck](accumulation.md#shared-memory-reuse) on both GPUs. No separate fix needed for the existing layout | |
 | 0031 lightning indexer Q-tiled | Keep Q resident across K tiles and skip masked tiles | perf | clean | no | Preserve F8_E4M3 support from #33913 | [Hold aligned F16 variant](attention-trials.md#register-k-on-the-current-fork) | | Register K vs previous fork. Full DeepSeek GB10 prefill +1.18%, RTX slice +0.69%. Linked RTX Qwen3 decode -0.38%, wall -0.39% after confirmation | |
+
+**Addition since the series replay**
+
+Patch 0032 (`third_party/patches/ggml/0032-llmp-norm-rope-one-token-launch.patch`, llmp `3c1be7502`) applies cleanly alone at `af55d44da`. It lets plans that require identical arithmetic for single and joined rows request the single-token launch for fused RMSNorm, multiply and RoPE. The fork uses the fusion but has no caller requesting that policy. Keep current dispatch. The donor's verification difference also involved vector products. No isolated fork gain is established. The file credits the ggml authors and llmpalooza contributors under MIT AND Apache-2.0.
 
 **Initial grouping before measurement**
 

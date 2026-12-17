@@ -28,7 +28,7 @@ Prefer full, supported GGUFs. Check the archive first. Where a ready-made GGUF i
 ## M0 - Baseline and gates  `done`
 
 - [x] Scaffold and owner triage (D-008 to D-017). The owner requested phase 1 implementation on 2026-12-15, including measurement of 0022 and 0027. A slowdown on either requires approval. Keep third-party notices under `licenses/`.
-- [x] Inventory the 25 carried patches, encodings and architectures in the [port ledger](port-ledger.md). Check llmp's own kernel families as their workloads are profiled.
+- [x] Inventory the original 25 carried patches, encodings and architectures in the [port ledger](port-ledger.md). Check llmp's own kernel families as their workloads are profiled.
 - [x] Establish the [toolchain, three-way harness, two-tier quality gate, starter matrix, identical-build controls and attribution](measurements.md). Select pp and tg targets separately and require a per-cell regression check (D-018).
 - [x] Document [existing dispatch, eligibility and fallback](architecture.md#phase-1-integration) and set the phase 1 milestones below.
 
@@ -38,7 +38,7 @@ Every slice follows [the workflow](workflow.md). Evaluate every applicable llmp 
 
 ### Phase 1 inventory and priority  `in progress`
 
-- [ ] Reconcile the carried patches and custom paths across P1b-P1d with llmp HEAD. Give each an impact estimate from a quick trial or an explicit evidence gap or exclusion.
+- [x] Reconcile [26 carried patches and 115 overlapping routes](phase-1-inventory.md) across P1b-P1d at llmp `3c1be7502`. Record an impact estimate, explicit evidence gap or exclusion for each. Check for new donor changes before selecting a port.
 - [ ] Record matched individual and combined rates by workload and GPU. Check for overlap, shared work and missing combinations.
 - [ ] Publish one impact ranking across P1b-P1d, with the remaining gap in tokens/s. Resolve gaps that could change the order before selecting a port.
 
@@ -69,8 +69,9 @@ Exit after the first qualifying performance change is committed with both review
 - [ ] Verify the causal tail for 0026 and test the remaining expert grouping cases.
 - [x] Separate the [0029 packing and residual paths](mmq-trials.md#separate-packing-and-residual-tests-on-3faaf76b9) and check native FP4 fallback. Hold both residual variants.
 - [ ] Rank direct Q8_1 output on Qwen3-1.7B Q8_0 and GLU during packing on Qwen3-8B Q4_0. Include the 341-token control and real-model dispatch.
+- [x] Check 0032 for an existing caller that requests single-row arithmetic. Keep current dispatch. Revisit with a joined-row requirement.
 
-Exit when all 25 patches have a disposition with evidence, including the existing exclusions for build glue.
+Exit when every carried patch has a disposition with evidence, including the existing exclusions for build glue.
 
 ### P1c - Existing GGUF kernels  `in progress`
 

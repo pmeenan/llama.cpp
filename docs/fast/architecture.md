@@ -22,7 +22,7 @@ llama.cpp's own architecture is documented upstream ([docs/build.md](../build.md
 Items marked (survey) come from a read-only agent survey of llmp at `3e68c222` and were not individually re-checked.
 
 - The baseline `fast` tree at `be008ced5` has the same build inputs as upstream b13278 (`a10292098`).
-- llmp pins llama.cpp b13046 (`90cbf22e`), an ancestor of the fork head, 232 commits back. It compiles ggml's tensor code and CUDA kernels under its own dispatch and carries 25 patches (`third_party/patches/ggml/`).
+- llmp pins llama.cpp b13046 (`90cbf22e`), an ancestor of the fork head, 232 commits back. It compiles ggml's tensor code and CUDA kernels under its own dispatch and at the original survey carried 25 patches (`third_party/patches/ggml/`). The [phase 1 inventory](phase-1-inventory.md) tracks later additions.
 - llmp's own CUDA is about 144K lines: about 95K in `src/kernels/ggml/` (kernels over ggml types; 50 of those files include ggml's `mmq.cuh` or `common.cuh` directly) and about 45K in `src/kernels/decode/` (llmp's own per-encoding decoder family). All of `ggml/src/ggml-cuda/` at the fork head is about 58K lines.
 - llmp does not run a GGUF file directly. It imports into its own artifact, but keeps every GGUF tensor's ggml type and bytes; no relayout of GGUF block types was found that its fast kernels depend on. Import-time relayouts exist for NVFP4 / MXFP8 / MXFP4 only (scale atoms for CUTLASS, expert stacking). (survey)
 - llmp's kernel bodies take raw pointers and strides and are comparatively liftable. Selection, fusion and thresholds live elsewhere: a planner, measured rank tables, per-architecture tables. Workspace, graphs and launch ordering come from llmp's engine. (survey)
