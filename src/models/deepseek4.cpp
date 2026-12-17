@@ -739,7 +739,8 @@ ggml_tensor * llama_model_deepseek4::graph::build_csa_lid_attention(
     ggml_tensor * kq_mask = ggml_concat(ctx0, raw_mask, csa_mask, 0);
     cb(kq_mask, "csa_lid_kq_mask", il);
 
-    const int64_t n_kv_max = std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + top_k->ne[0];
+    // A non-causal image span can expose more raw keys than the sliding window.
+    const int64_t n_kv_max = cparams.causal_attn ? std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + top_k->ne[0] : 0;
     ggml_tensor * out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, sinks, nullptr, n_kv_max, kq_scale, il);
     if (k_rot) {
         out = llama_mul_mat_hadamard(ctx0, out, k_rot);
@@ -795,7 +796,8 @@ ggml_tensor * llama_model_deepseek4::graph::build_hca_attention(
     ggml_tensor * kq_mask = ggml_concat(ctx0, raw_mask, hca_mask, 0);
     cb(kq_mask, "hca_kq_mask", il);
 
-    ggml_tensor * out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, sinks, nullptr, 0, kq_scale, il);
+    const int64_t n_kv_max = cparams.causal_attn ? std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + n_hca : 0;
+    ggml_tensor * out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, sinks, nullptr, n_kv_max, kq_scale, il);
     if (k_rot) {
         out = llama_mul_mat_hadamard(ctx0, out, k_rot);
     }
@@ -831,7 +833,8 @@ ggml_tensor * llama_model_deepseek4::graph::build_raw_attention(
 
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
 
-    ggml_tensor * out = build_attn_mha(q, k, k, kq_mask, nullptr, nullptr, nullptr, sinks, nullptr, 0, kq_scale, il);
+    const int64_t n_kv_max = cparams.causal_attn ? std::min<int64_t>(kq_mask->ne[0], hparams.n_swa) : 0;
+    ggml_tensor * out = build_attn_mha(q, k, k, kq_mask, nullptr, nullptr, nullptr, sinks, nullptr, n_kv_max, kq_scale, il);
     if (k_rot) {
         out = llama_mul_mat_hadamard(ctx0, out, k_rot);
     }
@@ -902,6 +905,22 @@ ggml_tensor * llama_model_deepseek4::graph::build_attention_impl(
     q = ggml_rope_ext(ctx0, q, inp_pos, nullptr, n_embd_head_rope, rope_type, n_ctx_orig_l,
             freq_base_l, freq_scale_l, ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);
     q = ggml_rope_set_offset(q, n_embd_head_nope);
+    if (inp_attn && !inp_attn->self_k_rot[il] && cparams.flash_attn && cparams.offload_kqv && nt >= 64 && n_embd_head == 512) {
+        // Check the layer device before changing the query precision. The raw cache also supplies the uncompressed part of CSA and HCA.
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        const auto type = ggml_backend_dev_type(dev);
+        ggml_tensor * k = (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) ?
+                inp_attn->mctx->get_k(ctx0, il) : nullptr;
+        if (k && k->type == GGML_TYPE_F16 && k->ne[3] == 1) {
+            ggml_tensor * q16 = ggml_cast(ctx0, q, GGML_TYPE_F16);
+            ggml_tensor * qp = ggml_permute(ctx0, q16, 0, 2, 1, 3);
+            ggml_tensor * kp = ggml_permute(ctx0, k, 0, 2, 1, 3);
+            ggml_tensor * fa = ggml_flash_attn_ext(ctx0, qp, kp, kp, inp_attn->self_attn_mask.raw, 1.0f/sqrtf(float(n_embd_head)), 0.0f, 0.0f);
+            if (ggml_backend_dev_supports_op(dev, fa)) {
+                q = q16;
+            }
+        }
+    }
     cb(q, "q", il);
 
     ggml_tensor * kv = build_lora_mm(layer.wkv, cur);
@@ -1239,6 +1258,13 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
         inpL = build_hc_post(cur, residual, attn_hc.post, attn_hc.comb, il);
         cb(inpL, "hc_attn_post", il);
 
+        if (il == n_layer - 1 && uint32_t(il) >= hparams.dsv4_hash_layer_count && crop_before_nextn(inp_out_ids) &&
+                (size_t(n_layer) >= cparams.embeddings_layer_inp.size() || !cparams.embeddings_layer_inp[n_layer])) {
+            ggml_tensor * flat = ggml_reshape_2d(ctx0, inpL, n_embd*hc, inpL->ne[2]);
+            inpL = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, flat, inp_out_ids), n_embd, hc, n_outputs);
+            inp_out_ids = nullptr;
+        }
+
         residual = inpL;
         const hc_pre ffn_hc = build_hc_pre(inpL,
                 model.layers[il].hc_ffn_fn,
@@ -1308,7 +1334,7 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
         ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
     }
 
-    ggml_tensor * flat = ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_tokens);
+    ggml_tensor * flat = ggml_reshape_2d(ctx0, inpL, n_embd*hc, inpL->ne[2]);
     ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
 
     ggml_tensor * h_nextn = cparams.embeddings_nextn_masked ? flat_out : inpL;

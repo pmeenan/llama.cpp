@@ -122,6 +122,63 @@ static __global__ void rope_norm(const T *            x,
     store_coaelsced(x0 * cos_theta - x1 * sin_theta, x0 * sin_theta + x1 * cos_theta);
 }
 
+// A warp rotates consecutive pairs of one row.
+template <bool forward, bool has_ff, typename T>
+static __global__ void rope_norm_window(T *                  x,
+                                        const int            ne01,
+                                        const int            ne02,
+                                        const int            s01,
+                                        const int            s02,
+                                        const int            s03,
+                                        const int            n_dims,
+                                        const int            n_offs,
+                                        const int            nr,
+                                        const int32_t *      pos,
+                                        const float          freq_scale,
+                                        const float          ext_factor,
+                                        const float          attn_factor,
+                                        const rope_corr_dims corr_dims,
+                                        const float          theta_scale,
+                                        const float *        freq_factors) {
+    const int iw  = 2*(blockDim.x*blockIdx.y + threadIdx.x);
+    const int row = blockDim.y*blockIdx.x + threadIdx.y;
+
+    if (iw >= n_dims || row >= nr) {
+        return;
+    }
+
+    const uint32_t i3 = row / (ne01 * ne02);
+    const uint32_t i2 = (row - i3 * ne01 * ne02) / ne01;
+    const uint32_t i1 = row - i3 * ne01 * ne02 - i2 * ne01;
+
+    const int64_t ix = n_offs + iw + int64_t(i1)*s01 + int64_t(i2)*s02 + int64_t(i3)*s03;
+
+    const float theta_base = pos[i2]*powf(theta_scale, iw/2.0f);
+
+    const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
+
+    float cos_theta;
+    float sin_theta;
+
+    rope_yarn<forward>(theta_base/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
+
+    const float x0 = ggml_cuda_cast<float>(x[ix + 0]);
+    const float x1 = ggml_cuda_cast<float>(x[ix + 1]);
+
+    const float y0 = x0 * cos_theta - x1 * sin_theta;
+    const float y1 = x0 * sin_theta + x1 * cos_theta;
+    if constexpr (std::is_same_v<float, T>) {
+        float2 v = make_float2(y0, y1);
+        ggml_cuda_memcpy_1<8>(x + ix, &v);
+    } else if constexpr (std::is_same_v<half, T>) {
+        half2 v = make_half2(y0, y1);
+        ggml_cuda_memcpy_1<4>(x + ix, &v);
+    } else if constexpr (std::is_same_v<nv_bfloat16, T>) {
+        const __align__(4) nv_bfloat16 v[2] = { ggml_cuda_cast<nv_bfloat16>(y0), ggml_cuda_cast<nv_bfloat16>(y1) };
+        ggml_cuda_memcpy_1<sizeof(v)>(x + ix, v);
+    }
+}
+
 template <bool forward, bool has_ff, typename T, typename D>
 static __global__ void rope_neox(const T *            x,
                                  D *                  dst,
@@ -404,6 +461,28 @@ static void rope_norm_cuda(const T *            x,
     const dim3 block_nums(nr, n_blocks_x, 1);
 
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
+
+    // In place, only the rotated pairs need a store.
+    if constexpr (std::is_same_v<T, D>) {
+        if (inplace && set_rows_stride == 0 && n_dims < ne00 && n_dims > 0 && n_dims % 2 == 0 && n_offs >= 0 && n_offs % 2 == 0 && n_offs <= ne00 - n_dims &&
+            n_dims/2 <= UINT16_MAX*WARP_SIZE &&
+            (uintptr_t) dst % (2 * sizeof(T)) == 0 && s01 % 2 == 0 && s02 % 2 == 0 && s03 % 2 == 0 &&
+            s01 == s1 && s02 == s2 && s03 == s3) {
+            const dim3 block_dims_w(WARP_SIZE, CUDA_ROPE_BLOCK_SIZE / WARP_SIZE, 1);
+            const int  n_pairs = n_dims / 2;
+            const dim3 block_nums_w((nr + block_dims_w.y - 1) / block_dims_w.y, (n_pairs + block_dims_w.x - 1) / block_dims_w.x, 1);
+            if (freq_factors == nullptr) {
+                rope_norm_window<forward, false><<<block_nums_w, block_dims_w, 0, stream>>>(
+                    dst, ne01, ne02, s01, s02, s03, n_dims, n_offs, nr, pos, freq_scale, ext_factor,
+                    attn_factor, corr_dims, theta_scale, freq_factors);
+            } else {
+                rope_norm_window<forward, true><<<block_nums_w, block_dims_w, 0, stream>>>(
+                    dst, ne01, ne02, s01, s02, s03, n_dims, n_offs, nr, pos, freq_scale, ext_factor,
+                    attn_factor, corr_dims, theta_scale, freq_factors);
+            }
+            return;
+        }
+    }
 
     if (freq_factors == nullptr) {
         rope_norm<forward, false><<<block_nums, block_dims, 0, stream>>>(
@@ -765,6 +844,44 @@ void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rope
     ggml_cuda_op_rope_impl<true>(ctx, rope, set_rows);
 }
 
+// RMS_NORM + normal RoPE on a suffix. Keep the norm's float4 reduction and rotate the pairs in registers.
+static __global__ void rms_norm_rope_suffix_f16(
+        const float4 * x, half2 * dst, const int ncols, const int offs, const float eps, const int32_t * pos,
+        const float freq_scale, const float ext_factor, const float attn_factor, const rope_corr_dims corr_dims, const float theta_scale) {
+    ggml_cuda_pdl_lc();
+    const int col = 4*threadIdx.x;
+    const int64_t i = ((int64_t) blockIdx.y*gridDim.x + blockIdx.x)*(ncols/4) + threadIdx.x;
+    __shared__ float sums[CUDA_ROPE_BLOCK_SIZE/WARP_SIZE];
+
+    ggml_cuda_pdl_sync();
+    float4 v = col < ncols ? x[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float ss = v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+    const float scale = rsqrtf(block_reduce<block_reduce_method::SUM, CUDA_ROPE_BLOCK_SIZE>(ss, sums)/ncols + eps);
+    if (col >= ncols) {
+        return;
+    }
+
+    auto rotate = [&](float & a, float & b, int iw) {
+        const float x0 = scale*a;
+        const float x1 = scale*b;
+        if (iw < 0) {
+            a = x0;
+            b = x1;
+            return;
+        }
+
+        const float theta = pos[blockIdx.y]*powf(theta_scale, iw/2.0f);
+        float c, s;
+        rope_yarn<true>(theta, freq_scale, corr_dims, iw, ext_factor, attn_factor, c, s);
+        a = x0*c - x1*s;
+        b = x0*s + x1*c;
+    };
+    rotate(v.x, v.y, col - offs);
+    rotate(v.z, v.w, col + 2 - offs);
+    dst[2*i + 0] = __floats2half2_rn(v.x, v.y);
+    dst[2*i + 1] = __floats2half2_rn(v.z, v.w);
+}
+
 // fused RMS_NORM + MUL + ROPE (+ VIEW + SET_ROWS)
 // one block per row: block_reduce gives the norm scale, then each thread applies mul and rope to the elements it owns
 template <int block_size, bool has_ff, typename D, bool supports_mrope>
@@ -933,14 +1050,14 @@ static void rms_norm_mul_rope_cuda(
 void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
         ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * set_rows) {
     const ggml_tensor * x = rms_norm->src[0];
-    const ggml_tensor * mul_src = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+    const ggml_tensor * mul_src = mul ? (mul->src[0] == rms_norm ? mul->src[1] : mul->src[0]) : nullptr;
 
     float eps = 0.0f;
     memcpy(&eps, rms_norm->op_params, sizeof(float));
     GGML_ASSERT(eps >= 0.0f);
 
     GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(mul_src->type == GGML_TYPE_F32);
+    GGML_ASSERT(!mul_src || mul_src->type == GGML_TYPE_F32);
     GGML_ASSERT(rope->type == GGML_TYPE_F32);
 
     void *          dst_d           = rope->data;
@@ -985,6 +1102,15 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
 
     rope_corr_dims corr_dims;
     ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(rope), corr_dims.v);
+
+    if (!mul_src) {
+        GGML_ASSERT(!set_rows && !freq_factors && mode == GGML_ROPE_TYPE_NORMAL);
+        const dim3 grid(x->ne[1], x->ne[2]);
+        const ggml_cuda_kernel_launch_params params(grid, CUDA_ROPE_BLOCK_SIZE, 0, ctx.stream());
+        ggml_cuda_kernel_launch(rms_norm_rope_suffix_f16, params, (const float4 *) x->data, (half2 *) dst_d,
+                (int) x->ne[0], ggml_get_op_params_i32(rope, 15), eps, pos, freq_scale, ext_factor, attn_factor, corr_dims, powf(freq_base, -2.0f/n_dims));
+        return;
+    }
 
     const size_t ts0 = ggml_type_size(x->type);
     GGML_ASSERT(x->nb[0] == ts0);

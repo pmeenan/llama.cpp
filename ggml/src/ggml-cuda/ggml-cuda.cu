@@ -4930,8 +4930,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 op->src[0]->type == op->type && op->src[1]->type == op->type && op->src[2]->type == op->type &&
                 (op->src[3] == nullptr || op->src[3]->type == op->type);
         case GGML_OP_FLASH_ATTN_EXT:
-            // Q is read as F32 (a BF16 Q is not supported yet)
-            return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
+            return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_FILL:
             // BF16 is needed by the generic reduction of BF16 partial sums in the meta backend (the NCCL path takes F32 only)
             return op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16;

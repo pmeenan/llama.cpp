@@ -5,10 +5,257 @@
 #include "mma.cuh"
 #include "mmq.cuh"
 
+// Q2_K down product adapted from Entrpi/ds4 1be6f1f and llmpalooza 02315a7c5. See licenses/LICENSE-ds4.
+// Copyright (c) 2026 The ds4.c authors
+// Copyright (c) 2026 Entrpi <entrpi@proton.me> (batched-serving fork modifications)
+// Copyright (c) 2023-2026 The ggml authors
+// Copyright (c) 2026 llmpalooza contributors
+
+static constexpr int mmq_q2_K_down_i = MMQ_NWARPS*16;
+static constexpr int mmq_q2_K_down_j = 64;
+
+struct mmq_q2_K_down_x {
+    uint32_t qs[2][8][9][2]; // Pad the eight words of each row pair to rotate banks.
+    uint32_t sc[2][8][2][2];
+    half2 dm[8][2];
+};
+
+struct mmq_q2_K_down_fix {
+    float d[2];
+    float s[8];
+};
+
+static constexpr size_t mmq_q2_K_down_smem = 2*MMQ_NWARPS*sizeof(mmq_q2_K_down_x) +
+    mmq_q2_K_down_j*(2*sizeof(block_q8_1_mmq) + 2*sizeof(mmq_q2_K_down_fix) + sizeof(int32_t));
+
+#if defined(AMPERE_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE)
+static __device__ __forceinline__ void mmq_q2_K_copy_word(void * dst, const void * src) {
+    // A raw Q2_K block is only four-byte aligned.
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" : : "r"(ggml_cuda_cvta_generic_to_shared(dst)), "l"(src));
+}
+#endif
+
+static __global__ __launch_bounds__(WARP_SIZE*MMQ_NWARPS, 2) void mul_mat_q2_K_down(const mmq_args args) {
+#if defined(AMPERE_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE)
+    using tile_A = ggml_cuda_mma::tile<16, 8, int>;
+    using tile_B = ggml_cuda_mma::tile< 8, 8, int>;
+    using tile_C = ggml_cuda_mma::tile<16, 8, int>;
+    constexpr int I = mmq_q2_K_down_i;
+    constexpr int J = mmq_q2_K_down_j;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nthreads = MMQ_NWARPS*warp_size;
+    constexpr int nvec = sizeof(block_q8_1_mmq)/sizeof(uint4);
+    static_assert(I == MMQ_NWARPS*tile_C::I && J % tile_C::J == 0 && QK_K == 2*QK8_1_MMQ);
+    static_assert(sizeof(block_q2_K) == 84 && sizeof(block_q8_1_mmq) == 9*sizeof(uint4));
+    static_assert(mmq_q2_K_down_smem <= 48*1024);
+
+    const ggml_cuda_mm_id_tile_spec spec = args.tile_spec[blockIdx.y];
+    if (spec.expert < 0 || spec.expert >= args.nchannels_x || spec.col_low < 0 || spec.col_low >= spec.col_high ||
+            spec.col_high > args.ncols_y || spec.col_high - spec.col_low > J) {
+        return;
+    }
+
+    __shared__ mmq_q2_K_down_x sx[2][MMQ_NWARPS];
+    __shared__ __align__(16) block_q8_1_mmq sy[2][J];
+    __shared__ mmq_q2_K_down_fix fix[2][J];
+    __shared__ int32_t slots[J];
+
+    const int tid = threadIdx.y*warp_size + threadIdx.x;
+    const int warp_row = blockIdx.x*I + threadIdx.y*tile_C::I;
+    const int nc = spec.col_high - spec.col_low;
+    const int live = (nc + tile_C::J - 1)/tile_C::J*tile_C::J;
+    const int steps = int(args.ncols_x/QK_K);
+    const block_q2_K * x = (const block_q2_K *) args.x + spec.expert*args.stride_channel_x;
+    const block_q8_1_mmq * y = (const block_q8_1_mmq *) args.y + spec.col_low;
+    if (tid < nc) {
+        slots[tid] = args.ids_dst[spec.col_low + tid];
+    }
+
+    auto load_x = [&](int step) {
+        mmq_q2_K_down_x & buf = sx[step % 2][threadIdx.y];
+#pragma unroll
+        for (int p = threadIdx.x; p < 2*8*8; p += warp_size) {
+            const int h = p/64;
+            const int pair = p/8 % 8;
+            const int word = p % 8;
+            const int row = min(warp_row + 2*pair, int(args.nrows_x) - 2);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const block_q2_K & a = x[(row + r)*args.stride_row_x + step];
+                mmq_q2_K_copy_word(&buf.qs[h][pair][word][r], a.qs + h*32 + word*4);
+            }
+        }
+        if (threadIdx.x < tile_C::I) {
+            const int pair = threadIdx.x/2;
+            const int r = threadIdx.x % 2;
+            const int row = min(warp_row + 2*pair, int(args.nrows_x) - 2) + r;
+            const block_q2_K & a = x[row*args.stride_row_x + step];
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                mmq_q2_K_copy_word(&buf.sc[p/2][pair][r][p % 2], a.scales + 4*p);
+            }
+            mmq_q2_K_copy_word(&buf.dm[pair][r], &a.dm);
+        }
+        cp_async_commit_group();
+    };
+
+    auto load_y = [&](int step, int h) {
+        const uint4 * src = (const uint4 *) (y + (2*step + h)*args.ncols_y);
+        uint4 * buf = (uint4 *) sy[h];
+#pragma unroll
+        for (int p = tid; p < J*nvec; p += nthreads) {
+            const int j = p/nvec;
+            if (j < live) {
+                cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(buf + p), src + min(j, nc - 1)*nvec + p % nvec);
+            }
+        }
+        cp_async_commit_group();
+    };
+
+    float sum[J/tile_C::J][tile_C::ne] = {};
+    load_y(0, 0);
+    load_y(0, 1);
+    load_x(0);
+    load_x(1);
+    for (int step = 0; step < steps; ++step) {
+        // Only the next 256-value weight block may still be in flight.
+        if (step + 1 < steps) {
+            cp_async_wait_group<1>();
+        } else {
+            cp_async_wait_group<0>();
+        }
+        __syncthreads();
+
+        if (tid < 2*J && tid % J < live) {
+            const block_q8_1_mmq & b = sy[tid/J][tid % J];
+            mmq_q2_K_down_fix & f = fix[tid/J][tid % J];
+            f.d[0] = __half2float(b.d2s6[0]);
+            f.d[1] = __half2float(b.d2s6[1]);
+#pragma unroll
+            for (int i = 0; i < 6; ++i) {
+                f.s[i] = __half2float(b.d2s6[2 + i]);
+            }
+            // D2S6 omits the last two partial sums.
+#pragma unroll
+            for (int i = 6; i < 8; ++i) {
+                int s = 0;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    s = ggml_cuda_dp4a(0x01010101, get_int_b4(b.qs, 4*i + l), s);
+                }
+                f.s[i] = f.d[1]*s;
+            }
+        }
+        __syncthreads();
+
+        const mmq_q2_K_down_x & a = sx[step % 2][threadIdx.y];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                tile_A A[2];
+                float2 dm[2];
+                uint32_t sc[2];
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const int i = tile_C::get_i(2*r);
+                    dm[r] = __half22float2(a.dm[i/2][i % 2]);
+                    sc[r] = a.sc[h][i/2][i % 2][k];
+#pragma unroll
+                    for (int w = 0; w < 2; ++w) {
+                        const uint32_t q = a.qs[h][i/2][tile_B::get_j(w)][i % 2];
+#pragma unroll
+                        for (int t = 0; t < 2; ++t) {
+                            const uint32_t scale = (sc[r] >> (8*(2*t + w))) & 15;
+                            A[t].x[2*w + r] = ((q >> (2*(2*k + t))) & 0x03030303u)*scale;
+                        }
+                    }
+                }
+
+#pragma unroll
+                for (int j = 0; j < J; j += tile_C::J) {
+                    if (j >= nc) {
+                        break;
+                    }
+                    tile_C C;
+#pragma unroll
+                    for (int t = 0; t < 2; ++t) {
+                        tile_B B;
+                        ggml_cuda_mma::load_ldmatrix(B, (const int *) sy[h][j].qs + (2*k + t)*QI8_1, MMQ_TILE_Y_K);
+                        ggml_cuda_mma::mma(C, A[t], B);
+                    }
+#pragma unroll
+                    for (int l = 0; l < tile_C::ne; ++l) {
+                        const mmq_q2_K_down_fix & f = fix[h][j + tile_C::get_j(l)];
+                        float m = 0.0f;
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) {
+                            m = fmaf(float((sc[l/2] >> (8*u + 4)) & 15), f.s[4*k + u], m);
+                        }
+                        float & acc = sum[j/tile_C::J][l];
+                        acc = fmaf(-dm[l/2].y, m, fmaf(float(C.x[l]), dm[l/2].x*f.d[k], acc));
+                    }
+                }
+            }
+            __syncthreads();
+            if (step + 1 < steps) {
+                load_y(step + 1, h);
+            }
+        }
+        if (step + 2 < steps) {
+            load_x(step + 2);
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < J; j += tile_C::J) {
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+            const int row = warp_row + tile_C::get_i(l);
+            const int col = j + tile_C::get_j(l);
+            if (row < args.nrows_x && col < nc) {
+                const int slot = slots[col];
+                if (slot >= 0 && slot < args.ncols_dst) {
+                    ((float *) args.dst)[slot*args.nrows_dst + row] = sum[j/tile_C::J][l];
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED(args);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool ggml_cuda_mmq_q2_K_down_eligible(
+        const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids, const ggml_tensor * dst, int device) {
+    const auto & gpu = ggml_cuda_info().devices[device];
+    const int64_t k = w->ne[0], rows = w->ne[1], experts = w->ne[2];
+    const int64_t used = ids->ne[0], tokens = ids->ne[1];
+    if (w->type != GGML_TYPE_Q2_K || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            tokens < 64 || tokens > 4096 || used < 2 || used >= (1 << 10) || used > experts || experts > 32768 ||
+            k <= 0 || k % 512 != 0 || k > INT_MAX/(tokens*used) || k > 65535*4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ ||
+            rows < 2 || rows > INT_MAX/(tokens*used) || rows % 2 != 0 ||
+            w->ne[3] != 1 || x->ne[0] != k || x->ne[1] != used || x->ne[2] != tokens || x->ne[3] != 1 ||
+            ids->ne[2] != 1 || ids->ne[3] != 1 || dst->ne[0] != rows || dst->ne[1] != used ||
+            dst->ne[2] != tokens || dst->ne[3] != 1 || !ggml_is_contiguous(x) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int64_t ntiles = (tokens*used + mmq_q2_K_down_j - 1)/mmq_q2_K_down_j + experts;
+    return ntiles <= 65535 && ampere_mma_available(gpu.cc) && cp_async_available(gpu.cc) &&
+        gpu.warp_size == WARP_SIZE && gpu.smpb >= mmq_q2_K_down_smem &&
+        ggml_cuda_is_aligned(w, sizeof(uint32_t)) && ggml_cuda_is_aligned(x, sizeof(float4)) &&
+        ggml_cuda_is_aligned(ids, sizeof(int32_t)) && ggml_cuda_is_aligned(dst, sizeof(float)) &&
+        ids->nb[1]/sizeof(int32_t) >= size_t(used) && ids->nb[1]/sizeof(int32_t) <= size_t(INT_MAX/tokens) &&
+        w->nb[1] % sizeof(block_q2_K) == 0 && w->nb[2] % sizeof(block_q2_K) == 0 &&
+        w->nb[1] >= size_t(k/QK_K)*sizeof(block_q2_K) && w->nb[1] <= UINT32_MAX &&
+        w->nb[1] <= w->nb[2]/size_t(rows) && w->nb[2] <= size_t(INT64_MAX/experts);
+}
+
 static constexpr int mmq_pair_j = 64;
 
 template <ggml_type type, bool write_q8>
-static __global__ __launch_bounds__(WARP_SIZE*MMQ_NWARPS, 1) void mmq_pair_glu_up(const mmq_args args) {
+static __global__ __launch_bounds__(WARP_SIZE*MMQ_NWARPS, type == GGML_TYPE_IQ2_XXS && !write_q8 ? 2 : 1) void mmq_pair_glu_up(const mmq_args args) {
 #if defined(AMPERE_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE)
     constexpr int J = mmq_pair_j;
     constexpr int rows = ggml_cuda_mmq_get_I(type, J, false, GGML_PREC_Q8)/2;

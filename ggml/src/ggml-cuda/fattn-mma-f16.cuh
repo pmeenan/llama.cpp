@@ -1314,6 +1314,14 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
+                    // The sign flags half rows. Strides remain in float2 units.
+                    if constexpr (DKQ == 512) {
+                        if (stride_Q1 < 0) {
+                            const float2 * row = Q_f2 - (jt*ncols1 + j)*stride_Q1 + c*stride_Q2;
+                            tile_Q[jc*stride_tile_Q + k] = scale_h2 * ((const half2 *) row)[k];
+                            continue;
+                        }
+                    }
                     const float2 tmp = DKQp == DKQ || k < DKQ/2 ?
                         Q_f2[(jt*ncols1 + j)*stride_Q1 + c*stride_Q2 + k] : make_float2(0.0f, 0.0f);
                     tile_Q[jc*stride_tile_Q + k] = scale_h2 * make_half2(tmp.x, tmp.y);
@@ -1863,7 +1871,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
 static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(
         const int DKQ, const int DV, const int ncols1, const int ncols2) {
-    return (DKQ == 512 && DV == 512 && ncols1 == 1 && ncols2 == 8) ||
+    return (DKQ == 512 && DV == 512 && (ncols1 == 1 || ncols1 == 8) && ncols2 == 8) ||
            (DKQ == 576 && DV == 512 && ncols1 == 1 && ncols2 == 16) ||
            (DKQ == 256 && DV == 256 && ncols1 == 1 && ncols2 == 8) ||
            (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8);

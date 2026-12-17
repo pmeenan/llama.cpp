@@ -9116,8 +9116,13 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const int iv3 = iq3 / rv3;
         const int iv2 = iq2 / rv2;
 
-        const float * pq = (const float *) ((char *) q->data + (iq1*nbq1 + iq2*nbq2 + iq3*nbq3));
-        q_to_vec_dot(pq, Q_q, DK);
+        const char * pq = (const char *) q->data + iq1*nbq1 + iq2*nbq2 + iq3*nbq3;
+        if (q->type == GGML_TYPE_F16) {
+            GGML_ASSERT(k_vec_dot_type == GGML_TYPE_F32);
+            ggml_fp16_to_fp32_row((const ggml_fp16_t *) pq, (float *) Q_q, DK);
+        } else {
+            q_to_vec_dot((const float *) pq, Q_q, DK);
+        }
 
         const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
 
@@ -9636,7 +9641,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     GGML_ASSERT(ne0 == DV);
     GGML_ASSERT(ne2 == N);
 
-    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 || (q->type == GGML_TYPE_F16 && k->type == GGML_TYPE_F16));
 
     // input tensor rows must be contiguous
     GGML_ASSERT(nbq0 == ggml_type_size(q->type));

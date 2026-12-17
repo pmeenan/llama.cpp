@@ -952,7 +952,9 @@ namespace ggml_cuda_mma {
         static_assert(I == 8 || I == 16, "bad tile width");
         static_assert(J ==  8, "bad tile height");
         const int i = threadIdx.x % t.I;
-        const int j = ((threadIdx.x / t.I) * (t.J / 2)) % t.J;
+        // Only the x2 load repeats the column index within a warp.
+        const int col = (threadIdx.x / t.I) * (t.J / 2);
+        const int j = I == 16 ? col : col % t.J;
         int offset_ij = offset + i * stride + j;
         offset_ij = swizzle<stride, T>(offset_ij, i);
         int * xi = (int *) t.x;

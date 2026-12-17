@@ -504,8 +504,8 @@ static constexpr __host__ __device__ bool ggml_cuda_mmq_lowbit_pair(ggml_type ty
 
 // Weight types with a fused gate/up/GLU path (see ggml_cuda_mmq_get_util_funcs).
 static constexpr __host__ __device__ bool ggml_cuda_mmq_fusion_supported(const ggml_type type) {
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_XS ||
-        type == GGML_TYPE_NVFP4;
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+        type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_NVFP4;
 }
 
 // Fused gate/up/GLU: the weight tile alternates chunks of this many up and gate rows, so rows r and r + 8 of an MMA tile (same thread) pair up.
@@ -1133,7 +1133,9 @@ static __device__ __forceinline__ void mmq_get_tile_indices(
 // With force_tiling, column_group > 0 selects a 1D grid of expert tiles in column groups, see launch_mul_mat_q.
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, mmq_iter_order iter_order = MMQ_ITER_ORDER_IWZJ>
-__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
+__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1),
+                  type == GGML_TYPE_IQ2_XXS && J == 64 && !fallback && has_fusion && prec_src1 == GGML_PREC_Q8 ?
+                      2 : ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, void * __restrict__ dst, float * __restrict__ tmp_fixup,

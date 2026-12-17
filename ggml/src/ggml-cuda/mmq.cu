@@ -1012,10 +1012,21 @@ static void ggml_cuda_mul_mat_q_impl(
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+            if (src0->type == GGML_TYPE_IQ2_XXS && fusion && ne12 >= 256 && ncols_opt <= 64 &&
+                    !fallback && prec_src1 == GGML_PREC_Q8 && ampere_mma_available(cc)) {
+                ncols_opt = 64;
+            }
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const bool q2_down = ids && !fusion && prec_src1 == GGML_PREC_Q8 && ggml_cuda_mmq_q2_K_down_eligible(src0, src1, ids, dst, id);
+    if (q2_down) {
+        J_best = mmq_q2_K_down_j;
+        nthreads_best = WARP_SIZE*MMQ_NWARPS;
+    }
+#endif
     GGML_ASSERT(J_best > 0);
 
     const size_t src1_q8_1_padding = mmq_src1_padding(J_best, nthreads_best);
@@ -1184,6 +1195,14 @@ static void ggml_cuda_mul_mat_q_impl(
         ne03, ne13, s03, s13, s3,
         ntj, J_best, fusion_device};
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (q2_down) {
+        const dim3 grid((ne01 + mmq_q2_K_down_i - 1)/mmq_q2_K_down_i, ntj);
+        mul_mat_q2_K_down<<<grid, dim3(WARP_SIZE, MMQ_NWARPS), 0, stream>>>(args);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 

@@ -1442,7 +1442,7 @@ void launch_fattn(
 
     ggml_tensor * KQV = dst;
 
-    GGML_ASSERT(Q->type == GGML_TYPE_F32);
+    GGML_ASSERT(Q->type == GGML_TYPE_F32 || (Q->type == GGML_TYPE_F16 && Q->ne[0] == 512));
     GGML_ASSERT(KQV->type == GGML_TYPE_F32);
 
     GGML_ASSERT(Q->nb[0] == ggml_element_size(Q));
@@ -1771,7 +1771,7 @@ void launch_fattn(
             !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
             scale, max_bias, m0, m1, n_head_log2, logit_softcap,
             Q->ne[0], ne01, Q->ne[2], Q->ne[3],
-            int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
+            (Q->type == GGML_TYPE_F16 ? -1 : 1)*int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
             K->ne[0], n_kv, K->ne[2], K->ne[3],
             int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
             int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),

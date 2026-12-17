@@ -224,7 +224,9 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
-        K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+        ((Q->ne[0] == 512 && ncols1 == 8 && ncols2 == 8 && Q->ne[1] >= 8 &&
+            GGML_CUDA_CC_IS_NVIDIA(cc) && ampere_mma_available(cc) && K->ne[1] >= 2LL*n_kv_max) ||
+          K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max));
 #endif // !defined(GGML_USE_MUSA)
 }
 
@@ -237,7 +239,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
-        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+        // Keep the single-query gather when the wide tile is unavailable or its union is too large.
+        const bool prefer_wide = has_wide_sparse && Q->ne[1] > 32/ncols2 &&
+            (DKQ != 512 || (ampere_mma_available(cc) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 64/ncols2, ncols2)));
+        if (!prefer_wide && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
@@ -1260,5 +1265,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    if (Q->type == GGML_TYPE_F16) {
+        // The D512 MMA reader uses a negative token stride to mark half queries.
+        return Q->ne[0] == 512 && Q->nb[1] > 0 && ggml_cuda_is_aligned(Q, sizeof(float2)) &&
+            Q->nb[1]/sizeof(float2) <= INT32_MAX && Q->nb[2]/sizeof(float2) <= INT32_MAX && Q->nb[3]/sizeof(float2) <= INT32_MAX &&
+            ggml_nbytes(Q)/sizeof(float2) <= INT32_MAX && ggml_cuda_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_MMA_F16;
+    }
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }
