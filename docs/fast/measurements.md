@@ -41,7 +41,7 @@ Use direct I/O on the large DeepSeek file for new server comparisons on spark-b.
 
 ## Ranking and combined throughput
 
-Use short, mirrored comparisons for the [phase inventory](plan.md#order-of-work-in-every-phase). Save the actual builds, workload, which paths ran, quick output check and spread across blocks. Distinguish a direct measurement from an estimate, an operator result, a model slice and an unmeasured case. Never treat missing evidence as zero gain.
+Use short, mirrored comparisons for the [phase inventory](plan.md#order-of-work-in-every-phase). Start with the [priority models on GB10](plan.md#priority-workloads). Keep missing GB10 results explicit even when RTX measurements are available. Save the actual builds, workload, which paths ran, quick output check and spread across blocks. Distinguish a direct measurement from an estimate, an operator result, a model slice and an unmeasured case. Never treat missing evidence as zero gain.
 
 For each model and GPU, hold the weights, context, prompt and output lengths, batch, microbatch, KV format, concurrency and timing method fixed. Report **absolute prefill and decode tokens/s** for unmodified upstream, the current fork and a build with all compatible optimizations enabled. Include comparable llmp rates. Keep separate rows for conflicting alternatives. Record the combined build's contents and omissions. If incomplete, label the target partial. For scheduling use [per-request completion time](#server-scheduling) as the primary measure and keep throughput alongside it.
 

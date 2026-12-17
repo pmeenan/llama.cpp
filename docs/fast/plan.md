@@ -15,7 +15,15 @@ Check a box only when the item is done and verified; partially done items stay u
 1. Inventory all applicable llmp changes at the donor commit, including custom kernels and scheduling outside the patch series. Map each to a workload and record exclusions, dependencies and alternatives in the [port ledger](port-ledger.md).
 2. Make quick scratch ports and run short matched comparisons. Check that the path ran and the output is usable. Record the measured or estimated impact, evidence and uncertainty for each item. Flag missing measurements, inactive paths and correctness failures. Move on when a trial needs substantial repair.
 3. Measure the compatible changes together for each workload. Track absolute prefill and decode tokens/s for upstream, current fork and the combined trial, plus llmp where comparable. Use the [combined results](measurements.md#ranking-and-combined-throughput) as the practical upper bound for the tested set. List omissions and competing implementations. Never add individual gains.
-4. Rank the whole phase by remaining impact on real workloads. Only after this inventory and comparison are complete, take the highest-impact item through [production work, qualification and review](workflow.md#the-loop). Land it if it passes. Update the rates, remaining gap and ranking before choosing the next item.
+4. Rank the whole phase by remaining impact on the [priority workloads and devices](#priority-workloads). Only after this inventory and comparison are complete, take the highest-impact item through [production work, qualification and review](workflow.md#the-loop). Land it if it passes. Update the rates, remaining gap and ranking before choosing the next item.
+
+### Priority workloads
+
+**GB10 comes first among CUDA devices.** Schedule its screens first, lead the results with its measurements and rank by remaining impact there. Run RTX comparisons in parallel when they do not delay GB10. Keep device results separate and retain the required regression checks on all devices.
+
+Start each phase with **Qwen4, Gemma 4, DeepSeek V4 Flash, Qwen3.8 Flash Next, Clef-2 and Inkling 2 Mini** where supported. Refresh the list with the owner as models change. Give these models the first available measurements. Keep the rest of the inventory. A large gain on an older model or a synthetic case alone does not set the order.
+
+Prefer full, supported GGUFs. Check the archive first. Where a ready-made GGUF is missing, the owner allows archiving it from Hugging Face. Pin the revision, verify the architecture and record the exact variant. Separate full models from slices and different quantizations from one another. For text generation report prefill and decode separately. For Clef-2 compare decision latency, decisions per second and agreement on the same requests. For scheduling start with time to complete each prompt, including its queue time (D-025).
 
 ## M0 - Baseline and gates  `done`
 
@@ -104,7 +112,7 @@ Reconcile each combined target with the rates the fork now delivers. Explain rem
 
 ## Later phases  `pending`
 
-Start each phase with its own inventory, quick individual and combined measurements and impact ranking. Apply the same order before production work on any backend. Keep rates separate by backend and workload.
+Start each phase with its own inventory, quick individual and combined measurements and impact ranking. Use the [priority workloads](#priority-workloads) on each supported backend before production work. Keep rates separate by backend and workload.
 
 - **P2 - Cache and prediction.** Measure each confirmed feature against llama.cpp's existing equivalent and on at least one non-CUDA backend (D-004).
 - **P3 - Other backends.** Metal and WebGPU, then other selected backends on available hardware.
