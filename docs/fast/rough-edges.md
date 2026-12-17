@@ -19,11 +19,13 @@ Newest first. RE-numbers are never reused.
 ---
 
 <a id="re-010"></a>
-## RE-010: Intermittent Q80 HC mix NaN after other HC tests (2026-12-17, status: open)
+## RE-010: Intermittent Q80 HC mix NaN after other HC tests (2026-12-17, status: fixed)
 
-On RTX 3080 Ti during Slice 10, run `test-backend-ops test -b CUDA0 -o DSV4_HC_WEIGHTS,DSV4_HC_COMB,HC_POST_NORM,Q80_HC_MIX,DSV4_HC_PRE,DSV4_HC_POST` with `TEST_ARG_HARDWARE_CONCURRENCY=8 TEST_ARG_PARALLEL_WORKERS=1`. Three of ten runs returned NaN at DSV4_HC_PRE index 32696 for `Q80_HC_MIX(tokens=257,expose=0,shared_glu=0)`. The same test binary passed 22 runs with the CUDA library rebuilt from b7409ea01. The Q80 graph has no combination matrix or F16 weights. It cannot select either new path.
+On RTX 3080 Ti (SM86) at `53dbcf2fe`, run `test-backend-ops test -b CUDA0 -o DSV4_HC_WEIGHTS,DSV4_HC_COMB,HC_POST_NORM,Q80_HC_MIX,DSV4_HC_PRE,DSV4_HC_POST` with `TEST_ARG_HARDWARE_CONCURRENCY=8 TEST_ARG_PARALLEL_WORKERS=1`. Three of 20 runs failed at DSV4_HC_PRE index 32696 for `Q80_HC_MIX(tokens=257,expose=0,shared_glu=0)`. A tensor readback probe identified the second HC pre output (BF16 up weights, CUDA0 NaN, CPU finite).
 
-The isolated Q80 cases passed with fusion on and off. Compute Sanitizer initcheck flagged MMQ padding reads on both builds. In a scratch build, clearing the Q8_1 down projection padding removed the initcheck reports. Filling that padding with 0xff also passed the isolated numerical test. The cause of the NaN remains open. Keep the original test order when investigating it.
+In `b7409ea01`, `load_ldmatrix_swizzled` stopped wrapping the column for the 16x8 tile. It expects `threadIdx.x` to be the warp lane. The BF16 fold launched 256 threads along x, so warp w added `8*w` BF16 pairs to each activation load. This shifted the products and let the last rows read into the next shared-memory stage while asynchronous copies wrote it. Racecheck found two errors in `dsv4_hc_fold` even when the isolated numerical test passed.
+
+Launch eight warps along y and use x for the lane. Keep a linear thread index for staging. Increasing the test's BF16 up weight range from +/-0.1 to +/-0.5 exposed finite errors above the existing NMSE limit in all three runs against the old library. The full command passed 30 consecutive runs with the original test binary and another 30 with the stronger test (78/78 each). The isolated 257-token case passed memcheck and racecheck with zero errors or warnings after the fix. Initcheck still reports the same benign MMQ padding reads on both builds (padded rows never reach the output; clearing that Q8_1 padding in a scratch build removed those reports, and filling it with 0xff also passed the isolated numerical test).
 
 <a id="re-009"></a>
 ## RE-009: A cold completion can still save prompt state  (2026-12-17, status: open)

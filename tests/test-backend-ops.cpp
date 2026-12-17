@@ -8435,7 +8435,9 @@ struct test_q80_hc_mix : public test_case {
         init_mul_mat_id_tensors(ctx, experts, shared_glu);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_BF16) {
-                init_tensor_uniform(t, -0.1f, 0.1f);
+                // Make incorrect BF16 up products visible after the sigmoid and four-stream sum.
+                const float bound = t->type == GGML_TYPE_BF16 && t->ne[0] == rank ? 0.5f : 0.1f;
+                init_tensor_uniform(t, -bound, bound);
             }
         }
     }

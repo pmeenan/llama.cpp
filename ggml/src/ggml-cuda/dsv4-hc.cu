@@ -865,9 +865,10 @@ static __global__ void __launch_bounds__(256, 2) dsv4_hc_fold(
     using namespace ggml_cuda_mma;
     constexpr int stride = 16; // BF16 pairs
     __shared__ uint4 storage[2][2][128][4];
-    const int tid  = threadIdx.x;
-    const int lane = tid % ggml_cuda_get_physical_warp_size();
-    const int warp = tid / ggml_cuda_get_physical_warp_size();
+    // load_ldmatrix_swizzled uses threadIdx.x as the lane within a warp.
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int tid  = warp * ggml_cuda_get_physical_warp_size() + lane;
     const int wm   = warp / 4;
     const int wn   = warp % 4;
 
@@ -1058,7 +1059,7 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor
             dsv4_hc_silu<<<low_blocks, 256, 0, stream>>>(result, (nv_bfloat16 *) act.get(), rank, down_scale);
             CUDA_CHECK(cudaGetLastError());
             const dim3 blocks(width / 32, (count + 127) / 128);
-            dsv4_hc_fold<<<blocks, 256, 0, stream>>>((const nv_bfloat16 *) up->data, (const nv_bfloat16 *) act.get(),
+            dsv4_hc_fold<<<blocks, dim3(WARP_SIZE, 8), 0, stream>>>((const nv_bfloat16 *) up->data, (const nv_bfloat16 *) act.get(),
                     (const float2 *) streams->data + int64_t(t) * hw / (output ? 4 : 2), (const float2 *) gamma->data,
                     r, (float *) mixed->data + int64_t(t) * width, count, width, rank, mix_scale, output);
         }
