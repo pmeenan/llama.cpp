@@ -5,6 +5,7 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "internal-ops.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -12,6 +13,7 @@
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
+#include "set-rows.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
 #include "ssm-conv.cuh"
@@ -2956,6 +2958,57 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+static int ggml_cuda_match_set_rows_pair(const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * a = cgraph->nodes[i];
+    if (a->op != GGML_OP_SET_ROWS) {
+        return 0;
+    }
+
+    int j = i + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j == cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * b = cgraph->nodes[j];
+    return b->op == GGML_OP_SET_ROWS && b->type == a->type && (b->flags & GGML_TENSOR_FLAG_COMPUTE) ? j - i : 0;
+}
+
+// The reduction can apply the down projection scale by expert id.
+static int ggml_cuda_try_fuse_moe_down_scale(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor *       down  = cgraph->nodes[i];
+    const ggml_tensor * scale = ggml_get_src_scale(down, 0);
+    const ggml_tensor * ids   = down->src[2];
+    if (i + 1 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL ||
+            !cuda_ctx->stream_context().concurrent_events.empty() || ggml_cuda_internal_async_open(*cuda_ctx) ||
+            !ggml_node_has_n_uses(cgraph, i, 1) || down->type != GGML_TYPE_F32 ||
+            !ggml_is_quantized(down->src[0]->type) || ggml_needs_scale(down->src[0]->type) || ggml_get_src_scale(down, 1) ||
+            scale->type != GGML_TYPE_F32 || !ggml_is_vector(scale) || scale->ne[0] != down->src[0]->ne[2] || !ggml_is_contiguous(scale) ||
+            !ggml_cuda_is_aligned(scale, alignof(float)) || ids->type != GGML_TYPE_I32 || !ggml_is_matrix(ids) ||
+            ids->ne[0] != down->ne[1] || ids->ne[1] != down->ne[2] || down->ne[3] != 1 ||
+            ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0 || !ggml_cuda_is_aligned(ids, alignof(int32_t)) ||
+            down->ne[0] <= 0 || down->ne[0] > 256LL * UINT16_MAX || down->ne[2] <= 0 || down->ne[2] > INT32_MAX) {
+        return 0;
+    }
+
+    ggml_cuda_moe_weighted_reduction_match match;
+    if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) || match.experts != down || match.expert_scale) {
+        return 0;
+    }
+
+    // the reduction reads ids and scale after the product
+    const int out = i + match.node_count;
+    if (ggml_cuda_tensors_overlap(ids, match.dst) || ggml_cuda_tensors_overlap(scale, match.dst) ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i + 1, match.node_count, &out, 1)) {
+        return 0;
+    }
+
+    ggml_cuda_mul_mat_id(*cuda_ctx, down);
+    ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, down, scale, match.weights, match.dst, ids);
+    return match.node_count;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2985,8 +3038,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
+    // Only gate/up/GLU and MoE reduction can consume a scaled matmul.
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
+
+    if (scaled_mm && node->op == GGML_OP_MUL_MAT_ID) {
+        if (int n = ggml_cuda_try_fuse_moe_down_scale(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
 
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
@@ -3136,6 +3195,17 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
         ggml_cuda_op_rope_fused(*cuda_ctx, rope, set_rows);
         return 2;
+    }
+
+    if (int n = ggml_cuda_match_set_rows_pair(cgraph, i)) {
+        const ggml_tensor * b = cgraph->nodes[i + n];
+        // The stores can run in either order. Neither may read what the other writes.
+        if (cuda_ctx->stream_context().concurrent_events.empty() && !ggml_cuda_internal_async_open(*cuda_ctx) &&
+                !ggml_cuda_tensors_overlap(node, b) && !ggml_cuda_tensors_overlap(node, b->src[0]) &&
+                !ggml_cuda_tensors_overlap(node, b->src[1]) && !ggml_cuda_tensors_overlap(b, node->src[0]) &&
+                !ggml_cuda_tensors_overlap(b, node->src[1]) && ggml_cuda_set_rows_pair(*cuda_ctx, node, b)) {
+            return n;
+        }
     }
 
     // Snake activation: y = x + sin(a*x)^2 * inv_b
@@ -3571,6 +3641,10 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         ggml_cuda_gather_gdn_chunk(cgraph, i, cuda_ctx->device, params);
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (int n = ggml_cuda_match_set_rows_pair(cgraph, i)) {
+            add_alloc_deps(i, i + n);
+        }
+
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
@@ -3591,6 +3665,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             if (match.expert_scale != nullptr) {
                 params->add_alloc_dep(
                     params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
+            }
+            // Keep the ids and scales of the preceding down projection alive through the reduction.
+            if (i > 0 && match.experts == cgraph->nodes[i - 1] && match.experts->op == GGML_OP_MUL_MAT_ID && !match.expert_scale) {
+                if (const ggml_tensor * scale = ggml_get_src_scale(match.experts, 0)) {
+                    params->add_alloc_dep(params->user_data, match.experts->src[2], match.dst);
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(scale), match.dst);
+                }
             }
             i += match.node_count - 1;
         }

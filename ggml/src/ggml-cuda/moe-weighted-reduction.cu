@@ -1,14 +1,23 @@
 #include "moe-weighted-reduction.cuh"
 #include "convert.cuh"
 
+// ids of the selected experts, [n_expert_used, n_tokens] with row stride in elements
+struct moe_expert_ids {
+    const int32_t * ids;
+    int64_t         stride;
+    int64_t         n_expert;
+};
+
 // T: type of the experts and of dst (float or nv_bfloat16), the sum is F32
-template <typename T>
+// by_id: expert_scale has one value per expert, a slot takes the scale of its id (1 for a skipped slot)
+template <typename T, bool by_id>
 static __global__ void moe_weighted_reduction(const T *     __restrict__ experts,
                                               const float * __restrict__ expert_scale,
                                               const float * __restrict__ weights,
                                               T *           __restrict__ dst,
                                               const int64_t n_embd,
-                                              const int     n_expert_used) {
+                                              const int     n_expert_used,
+                                              const moe_expert_ids expert_ids) {
     const int64_t token = blockIdx.x;
     const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (col >= n_embd) {
@@ -16,18 +25,27 @@ static __global__ void moe_weighted_reduction(const T *     __restrict__ experts
     }
 
     const uint64_t first_row   = (uint64_t) token * n_expert_used;
-    const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
+    auto slot_scale = [&](const int slot) {
+        if constexpr (by_id) {
+            const int32_t id = expert_ids.ids[token * expert_ids.stride + slot];
+            return id >= 0 && id < expert_ids.n_expert ? expert_scale[id] : 1.0f;
+        } else {
+            return expert_scale != nullptr ? expert_scale[first_row + slot] : 1.0f;
+        }
+    };
+
+    const float    first_scale = slot_scale(0);
     float          sum         = (ggml_cuda_cast<float>(experts[first_row * n_embd + col]) * first_scale) * weights[first_row];
 
     for (int expert = 1; expert < n_expert_used; ++expert) {
         const uint64_t row   = first_row + expert;
-        const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+        const float   scale = slot_scale(expert);
         sum += (ggml_cuda_cast<float>(experts[row * n_embd + col]) * scale) * weights[row];
     }
     dst[token * n_embd + col] = ggml_cuda_cast<T>(sum);
 }
 
-template <typename T>
+template <typename T, bool by_id = false>
 static void launch_moe_weighted_reduction(const T *     experts,
                                           const float * expert_scale,
                                           const float * weights,
@@ -35,18 +53,20 @@ static void launch_moe_weighted_reduction(const T *     experts,
                                           int64_t       n_embd,
                                           int64_t       n_tokens,
                                           int           n_expert_used,
-                                          cudaStream_t  stream) {
+                                          cudaStream_t  stream,
+                                          moe_expert_ids expert_ids = {}) {
     constexpr int threads = 256;
     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
-    moe_weighted_reduction<T>
-        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
+    moe_weighted_reduction<T, by_id>
+        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used, expert_ids);
 }
 
 void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
                                          const ggml_tensor *         experts,
                                          const ggml_tensor *         expert_scale,
                                          const ggml_tensor *         weights,
-                                         ggml_tensor *               dst) {
+                                         ggml_tensor *               dst,
+                                         const ggml_tensor *         ids) {
     GGML_ASSERT(experts->type == GGML_TYPE_F32 || experts->type == GGML_TYPE_BF16);
     GGML_ASSERT(weights->type == GGML_TYPE_F32);
     GGML_ASSERT(expert_scale == nullptr || expert_scale->type == GGML_TYPE_F32);
@@ -62,7 +82,14 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     cudaStream_t  stream        = ctx.stream();
 
     const float * expert_scale_d = expert_scale ? (const float *) expert_scale->data : nullptr;
-    if (experts->type == GGML_TYPE_BF16) {
+    if (ids) {
+        GGML_ASSERT(experts->type == GGML_TYPE_F32 && expert_scale && ggml_is_vector(expert_scale));
+        GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == n_expert_used && ids->ne[1] == n_tokens);
+        GGML_ASSERT(ids->nb[0] == sizeof(int32_t) && ids->nb[1] % sizeof(int32_t) == 0);
+        const moe_expert_ids expert_ids = { (const int32_t *) ids->data, (int64_t) (ids->nb[1] / sizeof(int32_t)), expert_scale->ne[0] };
+        launch_moe_weighted_reduction<float, true>((const float *) experts->data, expert_scale_d, (const float *) weights->data,
+                                                   (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream, expert_ids);
+    } else if (experts->type == GGML_TYPE_BF16) {
         launch_moe_weighted_reduction((const nv_bfloat16 *) experts->data, expert_scale_d, (const float *) weights->data,
                                       (nv_bfloat16 *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
     } else {

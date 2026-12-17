@@ -809,6 +809,7 @@ static __global__ void quantize_mmq_few_q8_1(
 // MUL_MAT_ID: block x is the (token, slot) entry, ids are as in mm_ids_helper. Each block finds the pair of its entry in shared memory, block (0, 0) also writes all pairs.
 // A skipped slot has no pair, its dst row is zeroed here.
 // Entry rank r = number of earlier tokens with the same expert, pair = first pair of the expert + r/MMQ_FEW_NCOLS, column = r % MMQ_FEW_NCOLS.
+// If a token has an expert in more than one slot, r = number of earlier entries with the same expert.
 template <typename src_t, mmq_q8_1_ds_layout ds_layout, ggml_type type_dst>
 static __global__ void quantize_mmq_few_id_q8_1(
         const src_t * x_ptr, const int32_t * ids, void * vy_ptr, int * pairs, const int64_t ne00, const int64_t s11, const int64_t s12,
@@ -837,25 +838,43 @@ static __global__ void quantize_mmq_few_id_q8_1(
         tokens[e] = 0;
     }
     __syncthreads();
+    bool duplicate = false;
     for (int i = threadIdx.x; i < nentries; i += blockDim.x) {
         const int e = expert_of(i);
-        if (e >= 0) {
-            atomicOr(&tokens[e], 1u << (i / n_expert_used));
+        const unsigned int bit = 1u << (i / n_expert_used);
+        if (e >= 0 && (atomicOr(&tokens[e], bit) & bit)) {
+            duplicate = true;
         }
     }
-    __syncthreads();
+    const bool repeated = __syncthreads_or(duplicate);
+    if (repeated) { // tokens[e] is the number of entries of expert e
+        for (int e = threadIdx.x; e < n_experts; e += blockDim.x) {
+            tokens[e] = 0;
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < nentries; i += blockDim.x) {
+            const int e = expert_of(i);
+            if (e >= 0) {
+                atomicAdd(&tokens[e], 1u);
+            }
+        }
+        __syncthreads();
+    }
+    auto count = [&](const int e) {
+        return repeated ? int(tokens[e]) : __popc(tokens[e]);
+    };
     if (threadIdx.x < WARP_SIZE) {
         const int per_lane = (n_experts + WARP_SIZE - 1) / WARP_SIZE;
         const int e0       = min(int(threadIdx.x)*per_lane, n_experts);
         const int e1       = min(e0 + per_lane, n_experts);
         int n = 0;
         for (int e = e0; e < e1; ++e) {
-            n += (__popc(tokens[e]) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+            n += (count(e) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
         }
         int p = warp_prefix_inclusive_sum<int>(n) - n;
         for (int e = e0; e < e1; ++e) {
             pair0[e] = p;
-            p += (__popc(tokens[e]) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+            p += (count(e) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
         }
         if (threadIdx.x == WARP_SIZE - 1) {
             npairs = p;
@@ -864,7 +883,14 @@ static __global__ void quantize_mmq_few_id_q8_1(
     __syncthreads();
 
     auto rank = [&](const int i, const int e) {
-        return __popc(tokens[e] & ((1u << (i / n_expert_used)) - 1u));
+        if (!repeated) {
+            return __popc(tokens[e] & ((1u << (i / n_expert_used)) - 1u));
+        }
+        int r = 0;
+        for (int i1 = 0; i1 < i; ++i1) {
+            r += expert_of(i1) == e;
+        }
+        return r;
     };
 
     if (blockIdx.x == 0 && blockIdx.y == 0) {
@@ -878,7 +904,7 @@ static __global__ void quantize_mmq_few_id_q8_1(
             pair[2 + r % MMQ_FEW_NCOLS] = i;
             if (r % MMQ_FEW_NCOLS == 0) {
                 pair[0] = e;
-                pair[1] = min(__popc(tokens[e]) - r, MMQ_FEW_NCOLS);
+                pair[1] = min(count(e) - r, MMQ_FEW_NCOLS);
             }
         }
         for (int p = npairs + threadIdx.x; p < npairs_max; p += blockDim.x) {

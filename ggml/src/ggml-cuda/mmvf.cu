@@ -133,7 +133,13 @@ static __global__ void mul_mat_vec_f(
         buf_iw_gate = (float *) (data_mmv + warp_size*sizeof(float));
     }
 
-    if (block_size > warp_size) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    constexpr bool reduce_columns = ncols_dst > 1 && block_size > warp_size &&
+            !std::is_same_v<T, ggml_fp8_e4m3_t> && std::is_same_v<T_y, float> && std::is_same_v<T_dst, float>;
+#else
+    constexpr bool reduce_columns = false;
+#endif
+    if (block_size > warp_size && !reduce_columns) {
         if (tid < warp_size) {
             buf_iw[tid] = 0.0f;
             if constexpr (has_fusion) {
@@ -360,98 +366,124 @@ static __global__ void mul_mat_vec_f(
     }
 
     ggml_cuda_pdl_lc();
+
+    if constexpr (reduce_columns) {
+        static_assert(!has_fusion && !is_multi_token_id);
+        constexpr int nwarps = block_size / warp_size;
+        const int warp = tid / warp_size;
+        const int lane = tid % warp_size;
+
+        // Store all columns before the barrier. Each warp finishes one column at a time.
+        __shared__ float parts[ncols_dst][nwarps];
 #pragma unroll
-    for (int j = 0; j < ncols_dst; ++j) {
-        sumf[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf[j]);
-
-        if constexpr (has_fusion) {
-            if (use_gate) {
-                sumf_gate[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf_gate[j]);
+        for (int j = 0; j < ncols_dst; ++j) {
+            const float part = warp_reduce_sum<warp_size, true>(sumf[j]);
+            if (lane == 0) {
+                parts[j][warp] = part;
             }
         }
-
-        if (block_size > warp_size) {
-            // one write per warp
-            if (tid % warp_size == 0) {
-                buf_iw[tid/warp_size] = sumf[j];
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        buf_iw_gate[tid/warp_size] = sumf_gate[j];
-                    }
-                }
+        __syncthreads();
+        for (int j = warp; j < ncols_dst; j += nwarps) {
+            const float part = lane < nwarps ? parts[j][lane] : 0.0f;
+            const float sum = warp_reduce_sum<warp_size, true>(part);
+            if (lane == 0) {
+                dst[int64_t(j)*stride_col_dst + row] = sum;
             }
-            __syncthreads();
-            if (tid < warp_size) {
-                sumf[j] = buf_iw[tid];
-                sumf[j] = warp_reduce_sum<warp_size, ncols_dst == 1>(sumf[j]);
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        sumf_gate[j] = buf_iw_gate[tid];
-                        sumf_gate[j] = warp_reduce_sum<warp_size, ncols_dst == 1>(sumf_gate[j]);
-                    }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            sumf[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf[j]);
+
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    sumf_gate[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf_gate[j]);
                 }
             }
 
-            if (j < ncols_dst) {
+            if (block_size > warp_size) {
+                // one write per warp
+                if (tid % warp_size == 0) {
+                    buf_iw[tid/warp_size] = sumf[j];
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            buf_iw_gate[tid/warp_size] = sumf_gate[j];
+                        }
+                    }
+                }
                 __syncthreads();
+                if (tid < warp_size) {
+                    sumf[j] = buf_iw[tid];
+                    sumf[j] = warp_reduce_sum<warp_size, ncols_dst == 1>(sumf[j]);
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            sumf_gate[j] = buf_iw_gate[tid];
+                            sumf_gate[j] = warp_reduce_sum<warp_size, ncols_dst == 1>(sumf_gate[j]);
+                        }
+                    }
+                }
+
+                if (j < ncols_dst) {
+                    __syncthreads();
+                }
             }
         }
-    }
 
-    if (tid >= ncols_dst) {
-        return;
-    }
-
-    float value = sumf[tid];
-
-    if constexpr (has_fusion) {
-        if (ids && channel_x < 0) {
-            dst[tid*stride_col_dst + row] = 0.0f;
+        if (tid >= ncols_dst) {
             return;
         }
-        if (use_scale) {
-            value *= x_scale[ids ? channel_x : 0];
-        }
-        if (use_bias) {
-            value += x_bias[tid*stride_col_dst + row];
-        }
 
-        if (use_gate) {
-            float gate_value = sumf_gate[tid];
-            if (use_gate_scale) {
-                gate_value *= gate_scale[ids ? channel_x : 0];
+        float value = sumf[tid];
+
+        if constexpr (has_fusion) {
+            if (ids && channel_x < 0) {
+                dst[tid*stride_col_dst + row] = 0.0f;
+                return;
             }
-            if (use_gate_bias) {
-                gate_value += gate_bias[tid*stride_col_dst + row];
+            if (use_scale) {
+                value *= x_scale[ids ? channel_x : 0];
             }
-            switch (glu_op) {
-                case GGML_GLU_OP_SWIGLU:
-                    value *= ggml_cuda_op_silu_single(gate_value);
-                    break;
-                case GGML_GLU_OP_GEGLU:
-                    value *= ggml_cuda_op_gelu_single(gate_value);
-                    break;
-                case GGML_GLU_OP_SWIGLU_OAI: {
-                    value = ggml_cuda_op_swiglu_oai_single(gate_value, value);
-                    break;
+            if (use_bias) {
+                value += x_bias[tid*stride_col_dst + row];
+            }
+
+            if (use_gate) {
+                float gate_value = sumf_gate[tid];
+                if (use_gate_scale) {
+                    gate_value *= gate_scale[ids ? channel_x : 0];
                 }
-                case GGML_GLU_OP_SWIGLU_CLAMP:
-                    value = ggml_cuda_op_swiglu_clamp_single(gate_value, value, glu_limit);
-                    break;
-                default:
-                    break;
+                if (use_gate_bias) {
+                    gate_value += gate_bias[tid*stride_col_dst + row];
+                }
+                switch (glu_op) {
+                    case GGML_GLU_OP_SWIGLU:
+                        value *= ggml_cuda_op_silu_single(gate_value);
+                        break;
+                    case GGML_GLU_OP_GEGLU:
+                        value *= ggml_cuda_op_gelu_single(gate_value);
+                        break;
+                    case GGML_GLU_OP_SWIGLU_OAI: {
+                        value = ggml_cuda_op_swiglu_oai_single(gate_value, value);
+                        break;
+                    }
+                    case GGML_GLU_OP_SWIGLU_CLAMP:
+                        value = ggml_cuda_op_swiglu_clamp_single(gate_value, value, glu_limit);
+                        break;
+                    default:
+                        break;
+                }
             }
         }
-    }
 
-    dst[tid*stride_col_dst + row] = ggml_cuda_cast<T_dst>(value);
+        dst[tid*stride_col_dst + row] = ggml_cuda_cast<T_dst>(value);
 
-    if constexpr (!has_fusion) {
-        GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, glu_op, glu_limit, gate_x, x_bias, gate_bias,
-            x_scale, gate_scale, sumf_gate);
-    }
-    if constexpr (!std::is_same_v<T, ggml_fp8_e4m3_t>) {
-        GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale);
+        if constexpr (!has_fusion) {
+            GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, glu_op, glu_limit, gate_x, x_bias, gate_bias,
+                x_scale, gate_scale, sumf_gate);
+        }
+        if constexpr (!std::is_same_v<T, ggml_fp8_e4m3_t>) {
+            GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale);
+        }
     }
 }
 
@@ -703,6 +735,37 @@ static void mul_mat_vec_f_cuda(
         stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template <typename T>
+static __global__ void mul_mat_vec_f_stream(const T * x, const float * y, float * dst, const int ncols8) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int row  = blockIdx.x*blockDim.y + threadIdx.y;
+    const int lane = threadIdx.x;
+    const uint4 * weights = (const uint4 *) x + int64_t(row)*ncols8;
+    float sums[4] = {};
+
+    ggml_cuda_pdl_sync();
+    for (int i = lane; i < ncols8; i += warp_size) {
+        const uint4 packed = __ldcs(weights + i);
+        T w[8];
+        memcpy(w, &packed, sizeof(packed));
+        alignas(16) float v[8];
+        ggml_cuda_memcpy_1<16>(v,     y + 8*i);
+        ggml_cuda_memcpy_1<16>(v + 4, y + 8*i + 4);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            ggml_cuda_mad(sums[j % 4], ggml_cuda_cast<float>(w[j]), v[j]);
+        }
+    }
+    ggml_cuda_pdl_lc();
+
+    const float sum = warp_reduce_sum<warp_size, true>((sums[0] + sums[1]) + (sums[2] + sums[3]));
+    if (lane == 0) {
+        dst[row] = sum;
+    }
+}
+#endif
+
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion) {
     // a BF16 src1 and a BF16 dst only for BF16 and FP8 weights
@@ -734,6 +797,27 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const auto & device = ggml_cuda_info().devices[ctx.device];
+    constexpr int nwarps = 4;
+    if (!ids && !fusion && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            (prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_F32) &&
+            ((src0->type == GGML_TYPE_F16 && fast_fp16_available(cc)) ||
+             (src0->type == GGML_TYPE_BF16 && ampere_mma_available(cc))) &&
+            ggml_is_matrix(src0) && ggml_is_vector(src1) && ggml_is_vector(dst) &&
+            ne00 == ne10 && ne01 == ne0 && ne00 % 8 == 0 && ne01 % nwarps == 0 &&
+            ne00 >= 8*device.warp_size && ne01 >= 16LL*device.nsm && ne00 <= INT32_MAX && ne01 <= INT32_MAX &&
+            ggml_is_contiguous(src0) && ggml_cuda_is_aligned(src0, 16) && ggml_cuda_is_aligned(src1, 16)) {
+        const ggml_cuda_kernel_launch_params params(dim3(unsigned(ne01/nwarps)), dim3(device.warp_size, nwarps), 0, ctx.stream());
+        if (src0->type == GGML_TYPE_F16) {
+            ggml_cuda_kernel_launch(mul_mat_vec_f_stream<half>, params, (const half *) src0->data, src1_d, dst_d, int(ne00/8));
+        } else {
+            ggml_cuda_kernel_launch(mul_mat_vec_f_stream<nv_bfloat16>, params, (const nv_bfloat16 *) src0->data, src1_d, dst_d, int(ne00/8));
+        }
+        return;
+    }
+#endif
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
 

@@ -12,6 +12,18 @@ Start with the [phase 1 inventory](phase-1-inventory.md) for impact, overlap and
 
 Paths are relative to `~/src/llmp` unless they name a llama.cpp file.
 
+### Shared CUDA foundations (Phase 1 big-win pass, Slice 1)
+
+Adapted from llmp `3c1be7502` under MIT (D-006) as the shared foundation slice for the Phase 1 big-win merge pass; full model-level quality and throughput qualification run in the post-merge cleanup pass. Donor paths below are relative to `~/src/llmp`.
+
+| Source | CUDA change |
+| --- | --- |
+| `src/kernels/ggml/{set_rows_group,kv_quant_store}.cu` | Pair independent cache writes in one launch. |
+| `src/kernels/ggml/vecq.cu` | Group routed vector products by expert and prefetch their weights. |
+| `src/kernels/ggml/{mmvq_rows,llmp_fused}.cu` | Stream single-column floating projections and reduce multiple columns together. |
+| `src/kernels/ggml/{llmp_fused,topk_moe}.cu`, `src/kernels/ggml/recipe_entries.inc`, `src/components/moe.cc` | Apply a per-expert down scale in the weighted reduction. |
+| Fork fixes to existing ggml code | Count duplicate expert slots in few-row MMQ and bound MMVQ output rows by the local row count. |
+
 ## 1. llmp's carried ggml patches
 
 The original inventory covered 25 patches under `third_party/patches/ggml/`. The later llmp revision `3c1be7502` adds 0032, bringing the total to 26. The series replay and initial groups below refer to the original 25.

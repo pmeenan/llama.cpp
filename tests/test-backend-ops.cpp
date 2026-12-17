@@ -3011,6 +3011,137 @@ struct test_rope_set_rows : public test_case {
     }
 };
 
+// two GGML_OP_SET_ROWS next to each other, as the K and V cache stores of a layer, and readers of both caches
+struct test_set_rows_pair : public test_case {
+    const ggml_type type_a;
+    const ggml_type type_b;
+    const int64_t ne0_a;
+    const int64_t ne0_b;
+    const int64_t n_cells;
+    const int64_t r; // rows to set
+    const int64_t n_planes;
+    const std::string layout; // plain, short_b, src_pad, dst_pad, idx_offset, same_idx, same_dst or dependent
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SET_ROWS_PAIR";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR8(type_a, type_b, ne0_a, ne0_b, n_cells, r, n_planes, layout);
+    }
+
+    test_set_rows_pair(ggml_type type_a, ggml_type type_b, int64_t ne0_a, int64_t ne0_b, int64_t n_cells, int64_t r,
+            int64_t n_planes = 1, std::string layout = "plain")
+        : type_a(type_a), type_b(type_b), ne0_a(ne0_a), ne0_b(ne0_b), n_cells(n_cells), r(r), n_planes(n_planes), layout(layout) {}
+
+    double max_nmse_err() override {
+        // see test_set_rows: one quantized value off by one
+        double err = 1e-7;
+        for (ggml_type type : { type_a, type_b }) {
+            if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0) {
+                const double e = type == GGML_TYPE_Q8_0 ? 1.0/64.0 : 1.0/8.0;
+                err = std::max(err, e*e / (0.25*double(std::min(ne0_a, ne0_b)*r*n_planes)));
+            }
+        }
+        return err;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+
+        const int64_t pad   = layout == "src_pad" ? 32 : 0;
+        const int64_t r_b   = layout == "short_b" ? (r + 1)/2 : r;
+        const int64_t r_off = layout == "idx_offset" ? 7 : 0;
+
+        // the rows come from ops in the graph, as the K and V projections do
+        ggml_tensor * xa = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0_a + pad, r, n_planes);
+        ggml_tensor * xb = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0_b + pad, r_b, n_planes);
+        ggml_set_name(xa, "xa");
+        ggml_set_name(xb, "xb");
+        ggml_tensor * sa = ggml_scale(ctx, xa, 0.5f);
+        ggml_tensor * sb = ggml_scale(ctx, xb, 2.0f);
+        if (gf) {
+            ggml_build_forward_expand(gf, sa);
+            ggml_build_forward_expand(gf, sb);
+        }
+        if (pad) {
+            sa = ggml_view_3d(ctx, sa, ne0_a, r,   n_planes, sa->nb[1], sa->nb[2], 0);
+            sb = ggml_view_3d(ctx, sb, ne0_b, r_b, n_planes, sb->nb[1], sb->nb[2], pad*sizeof(float));
+        }
+
+        ggml_tensor * ia = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, r + r_off, n_planes);
+        ggml_set_name(ia, "row_idxs");
+        ggml_tensor * ib = ia;
+        if (layout != "same_idx" && layout != "same_dst") {
+            ib = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, r_b + r_off, n_planes);
+            ggml_set_name(ib, "row_idxs");
+        }
+        ia = ggml_view_2d(ctx, ia, r,   n_planes, ia->nb[1], r_off*sizeof(int64_t));
+        ib = ggml_view_2d(ctx, ib, r_b, n_planes, ib->nb[1], r_off/2*sizeof(int64_t));
+
+        const int64_t dst_pad = layout == "dst_pad" ? 64 : 0;
+        ggml_tensor * ca = ggml_new_tensor_3d(ctx, type_a, ne0_a + dst_pad, n_cells, n_planes);
+        ggml_set_name(ca, "cache_a");
+        ggml_tensor * cb = ca;
+        if (layout != "same_dst") {
+            cb = ggml_new_tensor_3d(ctx, type_b, ne0_b + dst_pad, n_cells, n_planes);
+            ggml_set_name(cb, "cache_b");
+        }
+        if (dst_pad) {
+            ca = ggml_view_3d(ctx, ca, ne0_a, n_cells, n_planes, ca->nb[1], ca->nb[2], 0);
+            cb = ggml_view_3d(ctx, cb, ne0_b, n_cells, n_planes, cb->nb[1], cb->nb[2], ggml_row_size(type_b, 32));
+        }
+
+        ggml_tensor * out_a = ggml_set_rows(ctx, ca, sa, ia);
+        ggml_set_name(out_a, "out_a");
+        if (layout == "dependent") {
+            // the second store reads rows of the first cache after the first store
+            sb = ggml_view_3d(ctx, out_a, ne0_b, r_b, n_planes, out_a->nb[1], out_a->nb[2], 0);
+        }
+        ggml_tensor * out_b = ggml_set_rows(ctx, cb, sb, ib);
+        ggml_set_name(out_b, "out_b");
+        if (gf) {
+            ggml_build_forward_expand(gf, out_a);
+            ggml_build_forward_expand(gf, out_b);
+        }
+
+        ggml_tensor * ga = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, r, n_planes);
+        ggml_tensor * gb = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, r, n_planes);
+        ggml_set_name(ga, "get_idxs");
+        ggml_set_name(gb, "get_idxs");
+        ggml_tensor * read_a = ggml_get_rows(ctx, out_a, ga);
+        ggml_tensor * read_b = ggml_get_rows(ctx, out_b, gb);
+        ggml_set_name(read_a, "read_a");
+        ggml_set_name(read_b, "read_b");
+        if (gf) {
+            ggml_build_forward_expand(gf, read_a);
+        }
+
+        verify = { out_a, out_b, read_a, read_b };
+        return read_b;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (strcmp(t->name, "row_idxs") == 0 || strcmp(t->name, "get_idxs") == 0) {
+                init_set_rows_row_ids(t, n_cells);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_RMS_NORM with optional GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW and GGML_OP_SET_ROWS
 struct test_rms_norm_mul_rope : public test_case {
     const std::array<int64_t, 4> ne;
@@ -8041,16 +8172,20 @@ struct test_mul_mat_id_shared : public test_case {
     const int64_t n;
     const bool skip; // set some ids to a negative value
     const ggml_type type_dst;
+    const int64_t m;
     ggml_tensor * routed = nullptr;
     ggml_tensor * shared = nullptr;
 
-    test_mul_mat_id_shared(ggml_type type, int64_t n, bool skip = false, ggml_type type_dst = GGML_TYPE_F32) :
-        type(type), n(n), skip(skip), type_dst(type_dst) {}
+    test_mul_mat_id_shared(ggml_type type, int64_t n, bool skip = false, ggml_type type_dst = GGML_TYPE_F32, int64_t m = 128) :
+        type(type), n(n), skip(skip), type_dst(type_dst), m(m) {}
 
     std::string vars() override {
         std::string s = VARS_TO_STR3(type, n, skip);
         if (type_dst != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_dst);
+        }
+        if (m != 128) {
+            s += "," + VAR_TO_STR(m);
         }
         return s;
     }
@@ -8064,15 +8199,15 @@ struct test_mul_mat_id_shared : public test_case {
         ggml_tensor * input_ids = ggml_reshape_3d(ctx, input, 512, 1, n);
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, n);
         ggml_set_name(ids, "ids");
-        ggml_tensor * up = ggml_new_tensor_3d(ctx, type, 512, 128, 8);
-        ggml_tensor * gate = ggml_new_tensor_3d(ctx, type, 512, 128, 8);
-        ggml_tensor * shared_up = ggml_new_tensor_2d(ctx, type, 512, 128);
-        ggml_tensor * shared_gate = ggml_new_tensor_2d(ctx, type, 512, 128);
+        ggml_tensor * up = ggml_new_tensor_3d(ctx, type, 512, m, 8);
+        ggml_tensor * gate = ggml_new_tensor_3d(ctx, type, 512, m, 8);
+        ggml_tensor * shared_up = ggml_new_tensor_2d(ctx, type, 512, m);
+        ggml_tensor * shared_gate = ggml_new_tensor_2d(ctx, type, 512, m);
         ggml_set_compute_type(ctx, type_dst);
         routed = ggml_swiglu_split(ctx, ggml_mul_mat_id(ctx, gate, input_ids, ids), ggml_mul_mat_id(ctx, up, input_ids, ids));
         shared = ggml_swiglu_split(ctx, ggml_mul_mat(ctx, shared_gate, input), ggml_mul_mat(ctx, shared_up, input));
         ggml_set_compute_type(ctx, GGML_TYPE_F32);
-        return ggml_add(ctx, routed, ggml_reshape_3d(ctx, shared, 128, 1, n));
+        return ggml_add(ctx, routed, ggml_reshape_3d(ctx, shared, m, 1, n));
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -10160,6 +10295,38 @@ struct test_topk_moe : public test_case {
         std::sort(a2.begin(), a2.end());
         std::sort(b2.begin(), b2.end());
         return nmse(a2.data(), b2.data(), n);
+    }
+};
+
+struct test_moe_reduce_id : public test_mul_mat_id {
+    const bool reuse;
+
+    test_moe_reduce_id(ggml_type type, int used, int64_t width, int64_t tokens, bool skip,
+                       int scale_gran = 1, bool scale_view = false, bool reuse = false) :
+        test_mul_mat_id(type, GGML_TYPE_F32, 32, used, false, width, tokens, 256, 0, true, skip, scale_gran, scale_view),
+        reuse(reuse) {}
+
+    std::string vars() override {
+        return test_mul_mat_id::vars() + "," + VAR_TO_STR(reuse);
+    }
+
+    std::string op_desc(ggml_tensor *) override { return "MOE_REDUCE_ID"; }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * down     = test_mul_mat_id::build_graph(ctx);
+        ggml_tensor * route    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
+        ggml_tensor * weighted = ggml_mul(ctx, down, route);
+        ggml_tensor * out      = nullptr;
+        for (int slot = 0; slot < n_used; ++slot) {
+            ggml_tensor * row = ggml_view_2d(ctx, weighted, m, n, weighted->nb[2], slot * weighted->nb[1]);
+            out = slot == 0 ? row : ggml_add(ctx, out, row);
+        }
+
+        if (reuse) {
+            out = ggml_add(ctx, out, ggml_view_2d(ctx, down, m, n, down->nb[2], 0));
+        }
+        return out;
     }
 };
 
@@ -13862,6 +14029,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        for (int64_t r : { 1, 2, 17, 512 }) {
+            test_cases.emplace_back(new test_set_rows_pair(type, type, 1024, 1024, 520, r));
+        }
+        test_cases.emplace_back(new test_set_rows_pair(type, type, 256, 96, 40, 33));
+        test_cases.emplace_back(new test_set_rows_pair(type, type, 96, 288, 40, 9, 2));
+        for (const char * layout : { "short_b", "src_pad", "dst_pad", "idx_offset", "same_idx", "same_dst" }) {
+            test_cases.emplace_back(new test_set_rows_pair(type, type, 256, 256, 40, 17, 1, layout));
+        }
+    }
+    test_cases.emplace_back(new test_set_rows_pair(GGML_TYPE_F32, GGML_TYPE_Q8_0, 256, 256, 40, 17, 1, "dependent"));
+    test_cases.emplace_back(new test_set_rows_pair(GGML_TYPE_F32, GGML_TYPE_F16,  256, 256, 40, 17, 1, "dependent"));
+    test_cases.emplace_back(new test_set_rows_pair(GGML_TYPE_F32, GGML_TYPE_F32,  256, 256, 40, 17, 1, "dependent"));
+    test_cases.emplace_back(new test_set_rows_pair(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 1024, 1024, 520, 17));
+    test_cases.emplace_back(new test_set_rows_pair(GGML_TYPE_F16,  GGML_TYPE_Q8_0, 1024, 1024, 520, 17));
+
     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {
         for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
             for (int ne2 : {1, 8, 512}) {
@@ -15137,6 +15320,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
 
+    // Dense MMVF with a full block of rows, a partial block and multiple columns.
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int m : {2048, 2049}) {
+            for (int n : {1, 3}) {
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, 520, {1, 1}, {1, 1}));
+            }
+        }
+    }
+
     // small K at batch > 8, e.g. LoRA B matrices with K = rank
     for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int64_t k : {16, 32, 48}) {
@@ -15880,6 +16072,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 2050, 10, true, 64, 33, 256));
     }
 
+    // Repeated slots with two and four columns per pass, and more slots than a warp.
+    for (int used : {4, 8, 17}) {
+        test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_Q2_K, GGML_TYPE_F32, 32, used, false, 64, 2, 512, 0, true));
+    }
+
+    // With all experts in use, repeated slots can need more pairs than one entry per token allows.
+    test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 8, false, 128, 16, 512));
+
+    // repeated expert ids on the few-row MMQ path (2 to 24 tokens, rows of 512 values)
+    for (ggml_type ta : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        for (int n : {3, 9, 16, 24}) {
+            test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 28, 10, n % 2 == 0, 256, n, 512));
+        }
+    }
+
     for (ggml_type type_a : all_types) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 64, 16, 3*ggml_blck_size(type_a)));
     }
@@ -15976,6 +16183,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 128, n, 256, 256, true, true));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, true, 128, n, 768, 0, false, false));
         }
+    }
+    // MoE MMVQ with a partial last row block or fewer rows than a block: skipped slots, all experts used, small and large k
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_IQ2_XXS}) {
+        for (int64_t m : {1, 3, 9}) {
+            for (int64_t k : {512, 2048}) {
+                for (int n : {1, 3}) {
+                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 8, false, m, n, k, 0, false, true));
+                }
+            }
+        }
+        for (bool with_bias : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, 1, 9, 512,
+                true, 8, 8, true, with_bias, true, false, {1, 1}, true));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_shared(type_a, 1, true, GGML_TYPE_F32, 9));
     }
 
     for (int bs : {1, 4, 512}) {
@@ -17401,6 +17623,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 1.5f, 1, true)); // DeepSeek-V4.1
     test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true)); // Inkling 2 Mini
+
+    test_cases.emplace_back(new test_moe_reduce_id(GGML_TYPE_Q5_1,  8, 2816,   1, false));
+    test_cases.emplace_back(new test_moe_reduce_id(GGML_TYPE_Q5_1,  8,  256,   4, true));
+    test_cases.emplace_back(new test_moe_reduce_id(GGML_TYPE_Q5_1,  8,  256, 128, true));
+    test_cases.emplace_back(new test_moe_reduce_id(GGML_TYPE_Q8_0,  2,  257,  17, false));
+    test_cases.emplace_back(new test_moe_reduce_id(GGML_TYPE_Q5_K, 15,  256,  32, false));
+    test_cases.emplace_back(new test_moe_reduce_id(GGML_TYPE_Q5_1, 16,  256,   4, false));
+    test_cases.emplace_back(new test_moe_reduce_id(GGML_TYPE_Q5_1,  8,  256,  33, false, 2));
+    test_cases.emplace_back(new test_moe_reduce_id(GGML_TYPE_Q5_1,  8,  256,  33, false, 1, true));
+    test_cases.emplace_back(new test_moe_reduce_id(GGML_TYPE_Q5_1,  8,  256,  33, false, 1, false, true));
 
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
