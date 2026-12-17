@@ -1,6 +1,6 @@
 # Paired Q4_0 projection trials
 
-**Hold both trials.** On the RTX 3080 Ti, the first trial (`qt261`) lost prefill speed at 257 and 288 tokens. The narrower rule (`qt329`) avoids the excess work at those lengths. A small 288-token loss remained and the server lost 0.34% in single-request decode at 4096 tokens after the one allowed confirmation. The [partial tile results](#partial-tiles-and-the-narrower-rule) follow the original server and correctness checks.
+**Hold the paired projections.** The [matched widths](#matching-the-ordinary-tile-width) cleared the 288-token control but lost speed on other requests. On the RTX 3080 Ti, the first trial (`qt261`) lost prefill speed at 257 and 288 tokens. The narrower rule (`qt329`) avoids the excess work at those lengths. A small 288-token loss remained and the server lost 0.34% in single-request decode at 4096 tokens after the one allowed confirmation. The [partial tile results](#partial-tiles-and-the-narrower-rule) follow the original server and correctness checks.
 
 With `qt261` on Qwen3-8B Q4_0, one 4096-token prompt ran 23.24% faster on GB10 and 5.92% faster on RTX 3080 Ti than on unmodified llama.cpp. Relative to the previous fork the gains were 23.47% and 6.05%. Four simultaneous requests gained 14.65% and 4.54% in total wall throughput against upstream. The kernel targets prefill. It leaves decode dispatch unchanged.
 
@@ -184,3 +184,11 @@ On the RTX 3080 Ti, `q4diag335/timeline.py rtx` compared `x-r285-bin` with `x-qt
 The first 64 streamed steps took longer in all four blocks after paired prefill (+0.33 to +1.56 ms). On the next 64 steps, the mean clocks were 1829 and 1831 MHz and the time difference ranged from -4.80 to +4.64 ms. At microbatch 256, the change on the first 64 steps ranged from -2.87 to +5.91 ms. At that size, ordinary MMQ also uses 128 columns, but 192 tiles fill only 80% of three waves on 80 SMs, so both builds take the ordinary path. The clock difference is consistent with a transient after prefill. These measurements cannot isolate its contribution.
 
 Each 512-token microbatch visit also followed a 272- or 289-token prompt with three consecutive 288-token prompts. Each sequence ran twice per visit in balanced order. The first 288-token prefill took 0.303 ms longer after 289 tokens (+0.13 to +0.58 ms across blocks), then 0.037 and 0.073 ms longer on the next two. After 272 tokens the differences were -0.113, -0.082 and -0.044 ms. The preceding paired request saved 0.734 ms at 289 tokens. Keep the 288-token control separate when judging fallback costs.
+
+## Matching the ordinary tile width
+
+The later `qg359` trial on the recurrent fork (`g344`) selects widths 96, 112 or 128 from ordinary MMQ and keeps the Stream-K guard. On Qwen3-8B Q4_0 it cleared the declared 288-token controls, including the first prompt after 289, on the RTX 3080 Ti, RTX 4080 SUPER and GB10. The first 256-token prompt after 257 exposed another loss in a separate four-block RTX 3080 Ti test. The speed ratios were 0.99443 [0.99227, 0.99660] in fixed batches and 0.99320 [0.98729, 0.99915] on the server.
+
+With F16 KV, batch 2048, microbatch 512 and one 4096-token prompt with 65 outputs, server prefill rose from 5395.03 to 5719.28 tokens/s on the RTX 3080 Ti and from 3680.01 to 4531.13 on GB10. The RTX comparison includes four original and twelve reverse blocks. GB10 ran four blocks. Perplexity matched upstream at reported precision on all three devices over four 512-token chunks and one 8192-token chunk. There is no upstream speed comparison for this build.
+
+Hold the trial. Across the 16 blocks on the RTX 3080 Ti, four-slot server decode fell 0.67% and fixed decode fell 0.23% at C1 and 0.09% at C2. D-026 covers none of these or the separate request after 257. The workstation archive `~/fast-p1/qreport394` contains the replay and intervals for the completed comparisons.
