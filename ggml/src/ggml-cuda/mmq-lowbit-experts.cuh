@@ -188,7 +188,7 @@ static void launch_mmq_pair_type(const mmq_args & args, size_t smem, cudaStream_
 }
 
 bool ggml_cuda_try_lowbit_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate,
-        ggml_tensor * glu, ggml_tensor * down) {
+        ggml_tensor * glu, ggml_tensor * down, bool compact_down) {
     const auto & dev = ggml_cuda_info().devices[ctx.device];
     const ggml_tensor * w = up->src[0];
     const ggml_tensor * input = up->src[1];
@@ -243,11 +243,13 @@ bool ggml_cuda_try_lowbit_pair(ggml_backend_cuda_context & ctx, const ggml_tenso
     ggml_cuda_pool_alloc<int32_t> dst(ctx.pool(), cols);
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(), ntj);
     ggml_cuda_pool_alloc<block_q8_1_mmq> packed(ctx.pool(), cols*(padded/QK8_1_MMQ) + mmq_pair_j);
+    GGML_ASSERT(!compact_down || down);
     ggml_tensor * out = down ? down : glu;
+    const ggml_type out_type = compact_down ? GGML_TYPE_BF16 : out->type;
     auto map = [&](int J, bool inverse) {
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, src.get(), dst.get(), tiles.get(),
             experts, tokens, slots, inverse ? 1 : slots, J, ids->nb[1]/sizeof(int32_t), inverse ? 1 : slots, inverse,
-            out->data, out->ne[0], out->ne[0], out->ne[0]*slots, out->type, stream);
+            out->data, out->ne[0], out->ne[0], out->ne[0]*slots, out_type, stream);
         CUDA_CHECK(cudaGetLastError());
     };
     map(mmq_pair_j, true);
@@ -274,7 +276,7 @@ bool ggml_cuda_try_lowbit_pair(ggml_backend_cuda_context & ctx, const ggml_tenso
     const ggml_tensor * wd = down->src[0];
     const int64_t rows = down->ne[0];
     const mmq_args d = {
-        (const char *) wd->data, wd->type, (const int *) glu->data, dst.get(), tiles.get(), down->data, down->type, nullptr,
+        (const char *) wd->data, wd->type, (const int *) glu->data, dst.get(), tiles.get(), down->data, out_type, nullptr,
         width, rows, cols, width/QK4_NL, cols, rows, experts, 1, rows*(width/QK4_NL), 0, rows*slots, 1, 1, 0, 0, 0,
         (cols + 127)/128 + experts, 128};
     launch_mmq_iq4_nl_async(d, stream);

@@ -1901,7 +1901,7 @@ bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
 
 // The routed pair can write a private D4 input for the down product.
 bool ggml_cuda_try_lowbit_pair(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate,
-        ggml_tensor * glu, ggml_tensor * down);
+        ggml_tensor * glu, ggml_tensor * down, bool compact_down);
 // prec_requested: the src1 precision requested by the fused MUL_MATs.
 bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);
 

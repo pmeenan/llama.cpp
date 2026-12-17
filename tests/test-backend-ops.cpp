@@ -8157,6 +8157,93 @@ struct test_lowbit_experts : public test_case {
     }
 };
 
+struct test_moe_combine : public test_case {
+    const bool lowbit;
+    const bool expose;
+    ggml_tensor * down = nullptr;
+    ggml_tensor * result = nullptr;
+
+    test_moe_combine(bool lowbit, bool expose) : lowbit(lowbit), expose(expose) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MOE_COMBINE"; }
+    std::string vars() override { return VARS_TO_STR2(lowbit, expose); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return lowbit ? 5e-3 : 1e-10; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (expose) {
+            return { down, result };
+        }
+        return { result };
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int width = 256;
+        constexpr int tokens = 257;
+        constexpr int slots = 2;
+        if (lowbit) {
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, tokens);
+            ids = ggml_view_2d(ctx, ids, slots, tokens, ids->nb[1], 0);
+            ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 1, tokens);
+            ggml_tensor * gate = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_IQ3_S, 512, width, 4), input, ids);
+            ggml_tensor * up = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_IQ3_S, 512, width, 4), input, ids);
+            down = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_IQ4_NL, width, width, 4),
+                    ggml_swiglu_split(ctx, gate, up), ids);
+        } else {
+            down = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, slots, tokens);
+        }
+        if (expose) {
+            ggml_set_output(down);
+        }
+        ggml_tensor * weighted = ggml_mul(ctx, down, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, slots, tokens));
+        ggml_tensor * a = ggml_view_2d(ctx, weighted, width, tokens, weighted->nb[2], 0);
+        ggml_tensor * b = ggml_view_2d(ctx, weighted, width, tokens, weighted->nb[2], weighted->nb[1]);
+        ggml_tensor * shared = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, tokens);
+        ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, tokens);
+        result = ggml_add(ctx, ggml_add(ctx, a, b), ggml_mul(ctx, shared, ggml_sigmoid(ctx, logits)));
+        return result;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, 4, true);
+    }
+};
+
+struct test_hc_post_norm : public test_case {
+    const int tokens;
+    const bool extra_use;
+    const bool chain;
+
+    test_hc_post_norm(int tokens, bool extra_use, bool chain) : tokens(tokens), extra_use(extra_use), chain(chain) {}
+
+    std::string op_desc(ggml_tensor *) override { return "HC_POST_NORM"; }
+    std::string vars() override { return VARS_TO_STR3(tokens, extra_use, chain); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return extra_use || tokens < 128 ? 1e-10 : 3e-5; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int width = 256;
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, tokens);
+        ggml_tensor * streams = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 4, tokens);
+        for (int i = 0; i < (chain ? 2 : 1); ++i) {
+            ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, tokens);
+            if (i > 0) {
+                // The four-node gate fusion must leave the packed residual for the second post.
+                logits = ggml_scale(ctx, logits, 0.25f);
+            }
+            streams = ggml_dsv4_hc_post(ctx, x, streams, ggml_scale(ctx, ggml_sigmoid(ctx, logits), 2.0f), nullptr);
+            ggml_tensor * gamma = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 4);
+            ggml_tensor * norm = ggml_mul(ctx, ggml_rms_norm(ctx, streams, 1e-6f), gamma);
+            if (chain && i == 0) {
+                x = ggml_dsv4_hc_pre(ctx, norm, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, tokens));
+            } else {
+                ggml_tensor * gate = extra_use ? ggml_add(ctx, norm, streams) : norm;
+                x = ggml_dsv4_hc_pre_gated(ctx, streams, gate, 0.25f);
+            }
+        }
+        return x;
+    }
+};
+
 // A routed SwiGLU feeds a weighted reduction and two consecutive HC mixes.
 struct test_q80_hc_mix : public test_case {
     static constexpr int experts = 16;
@@ -15805,6 +15892,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_compute_type(dst, GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 4, 2, false, 135, 251, 256));
     }
 
+    test_cases.emplace_back(new test_moe_combine(false, false));
+    test_cases.emplace_back(new test_moe_combine(true, false));
+    test_cases.emplace_back(new test_moe_combine(true, true));
+    test_cases.emplace_back(new test_hc_post_norm(127, false, false));
+    test_cases.emplace_back(new test_hc_post_norm(128, false, false));
+    test_cases.emplace_back(new test_hc_post_norm(129, true, false));
+    test_cases.emplace_back(new test_hc_post_norm(129, false, true));
     test_cases.emplace_back(new test_q80_hc_mix(127, false));
     test_cases.emplace_back(new test_q80_hc_mix(128, false, true));
     test_cases.emplace_back(new test_q80_hc_mix(129, false));

@@ -429,6 +429,11 @@ llama_model_qwen4exp::graph::build_hc_mix(
     if (!w_down_inject && w_inject) {
         inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
         cb(inject, "hc_inject", il);
+
+        // Read the normalized streams before the down product and keep only the logits across the block.
+        if (w_inject->type == GGML_TYPE_F32 && w_down->type == GGML_TYPE_Q8_0) {
+            ggml_build_forward_expand(gf, inject);
+        }
     }
 
     return { mixed, inject };

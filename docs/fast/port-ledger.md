@@ -70,6 +70,10 @@ Adapted llmp `3c1be7502` (`src/kernels/ggml/lower.cc`, `src/kernels/ggml/llmp_fu
 
 Adapted the owner's llmp `3c1be7502` kernels under MIT (D-006) from `src/kernels/ggml/{q5k_q6k_int8_mma.cu,iq4_int8_mma.cu,q4k_q80_int8_mma_common.cuh}` and the reconstructed `policy551` trials (`nq540` expert kernels and tile loaders, `go538` F32 write-back). The fork interleaves IQ2_XXS, IQ2_S, IQ3_XXS and IQ3_S gate and up rows in one MMQ tile. SwiGLU writes F32 or packs D4 Q8_1 directly for a private IQ4_NL down projection. Routed IQ4_NL supports F32 and BF16 results. Dense J=128 Q6_K uses two asynchronous stages and keeps fused products on the existing path. Combined throughput and model quality remain unqualified.
 
+### Qwen3.8 Flash Next shared experts and HC post (Phase 1 big-win pass, Slice 8)
+
+Adapted the owner's llmp `3c1be7502` work under MIT (D-006) from `src/components/moe.cc` and `src/kernels/ggml/{llmp_moe.cu,iq4_int8_mma.cu,hc_norm.cu,lower.cc}` via the reconstructed `policy551` stack `nq540` (`join510`, `q38hc427`, `hcwide487`, `nncarry502`, `nq540/down`). CUDA combines the routed reduction and gated shared branch, with private BF16 output from IQ4_NL down when eligible. Qwen4exp schedules separate F32 injection before Q8_0 down. The fused HC post normalizes four streams and can pass BF16 residuals to a verified HC reader. Combined throughput and model quality remain unqualified.
+
 ## 1. llmp's carried ggml patches
 
 The original inventory covered 25 patches under `third_party/patches/ggml/`. The later llmp revision `3c1be7502` adds 0032, bringing the total to 26. The series replay and initial groups below refer to the original 25.

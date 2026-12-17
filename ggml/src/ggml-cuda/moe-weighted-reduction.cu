@@ -98,3 +98,63 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
     }
     CUDA_CHECK(cudaGetLastError());
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template <bool compact>
+static __device__ __forceinline__ float4 moe_load_expert(const float4 * x, size_t i) {
+    if constexpr (!compact) {
+        return x[i];
+    }
+    const auto * p = (const nv_bfloat162 *) x;
+    const float2 a = __bfloat1622float2(p[2*i]);
+    const float2 b = __bfloat1622float2(p[2*i+1]);
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+
+template <bool compact>
+static __global__ void moe_combine(const float4 * __restrict__ experts,
+                                   const float *  __restrict__ weights,
+                                   const float4 * __restrict__ shared,
+                                   const float *  __restrict__ gate,
+                                   float4 *       __restrict__ dst,
+                                   uint32_t width, uint32_t slots) {
+    const uint32_t token = blockIdx.y;
+    const uint32_t col   = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width) {
+        return;
+    }
+
+    const uint32_t i     = token * width + col;
+    const uint32_t first = token * slots;
+    const float    g     = 1.0f / (1.0f + expf(-gate[token]));
+    const float4   s     = shared[i];
+    const float4   x     = moe_load_expert<compact>(experts, first * width + col);
+    const float    w     = weights[first];
+    float4 sum = make_float4(x.x * w, x.y * w, x.z * w, x.w * w);
+    for (uint32_t j = 1; j < slots; ++j) {
+        const float4 v = moe_load_expert<compact>(experts, (first + j) * width + col);
+        const float  a = weights[first + j];
+        sum.x += v.x * a;
+        sum.y += v.y * a;
+        sum.z += v.z * a;
+        sum.w += v.w * a;
+    }
+
+    // Round the shared product before adding it to the routed sum.
+    dst[i] = make_float4(sum.x + __fmul_rn(s.x, g), sum.y + __fmul_rn(s.y, g),
+                         sum.z + __fmul_rn(s.z, g), sum.w + __fmul_rn(s.w, g));
+}
+
+void ggml_cuda_op_moe_combine(ggml_backend_cuda_context & ctx, const ggml_tensor * experts,
+                              const ggml_tensor * weights, ggml_tensor * dst, bool compact) {
+    const ggml_tensor * mul = dst->src[1];
+    const uint32_t width = (uint32_t) (dst->ne[0] / 4);
+    constexpr int threads = 256;
+    const dim3 blocks((width + threads - 1) / threads, dst->ne[1]);
+    auto kernel = compact ? moe_combine<true> : moe_combine<false>;
+    kernel<<<blocks, threads, 0, ctx.stream()>>>(
+        (const float4 *) experts->data, (const float *) weights->data, (const float4 *) mul->src[0]->data,
+        (const float *) mul->src[1]->src[0]->data, (float4 *) dst->data, width, (uint32_t) experts->ne[1]);
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif

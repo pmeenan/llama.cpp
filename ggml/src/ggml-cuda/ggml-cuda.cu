@@ -3643,6 +3643,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+                if (carry.hc_residual_node == i && node->op == GGML_OP_DSV4_HC_PRE) {
+                    ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, node, true);
+                    carry.hc_residual_node = -1;
+                    continue;
+                }
+
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i, carry);
                 GGML_ASSERT(carry.expert_node < 0 || carry.expert_node > i + nodes_to_skip);
                 GGML_ASSERT(carry.hc_residual_node < 0 || carry.hc_residual_node > i + nodes_to_skip);

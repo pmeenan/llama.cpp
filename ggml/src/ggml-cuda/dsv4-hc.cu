@@ -107,9 +107,9 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
-template <bool gated, typename T>
+template <bool gated, typename T, typename X>
 static __global__ void dsv4_hc_pre(
-        const T * x,
+        const X * x,
         const T * weights,
         T * dst,
         int64_t n_embd,
@@ -298,7 +298,7 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             eps, n_iter);
 }
 
-template <typename T>
+template <typename T, typename X = T>
 static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
@@ -323,9 +323,9 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    auto kernel = gated ? dsv4_hc_pre<true, T> : dsv4_hc_pre<false, T>;
+    auto kernel = gated ? dsv4_hc_pre<true, T, X> : dsv4_hc_pre<false, T, X>;
     ggml_cuda_kernel_launch(kernel, launch_params,
-            (const T *) x->data, (const T *) weights->data, (T *) dst->data,
+            (const X *) x->data, (const T *) weights->data, (T *) dst->data,
             n_embd, hc, n_tokens,
             nbx0 / sizeof(T), nbx1 / sizeof(T), nbx2 / sizeof(T),
             nbw0 / sizeof(T), nbw1 / sizeof(T), nbw2 / sizeof(T),
@@ -333,7 +333,12 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             scale);
 }
 
-void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool compact) {
+    if (compact) {
+        GGML_ASSERT(dst->type == GGML_TYPE_F32);
+        dsv4_hc_pre_cuda<float, nv_bfloat16>(ctx, dst);
+        return;
+    }
     switch (dst->type) {
         case GGML_TYPE_F32:
             dsv4_hc_pre_cuda<float>(ctx, dst);
@@ -449,6 +454,49 @@ static __device__ __forceinline__ float dsv4_hc_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+static __device__ __forceinline__ float4 dsv4_hc_store(float4 * streams, int i, float4 v, bool output) {
+    if (output) {
+        const nv_bfloat162 packed[2] = { __floats2bfloat162_rn(v.x, v.y), __floats2bfloat162_rn(v.z, v.w) };
+        uint2 raw;
+        memcpy(&raw, packed, sizeof(raw));
+        ((uint2 *) streams)[i] = raw;
+        v = dsv4_hc_unpack_bf16(raw);
+    } else {
+        streams[i] = v;
+    }
+    return v;
+}
+
+static __global__ __launch_bounds__(1024) void hc_post_norm(const float4 * x, const float4 * residual, const float * logits,
+        const float4 * gamma, float4 * streams, float4 * norm, int width, float scale, float eps, bool input, bool output) {
+    const int row = blockIdx.x;
+    const int col = threadIdx.x;
+    const int i = row * width + col;
+    const float p = scale * dsv4_hc_sigmoid(logits[row]);
+    const float4 a = x[(row / DSV4_HC) * width + col];
+    const float4 b = dsv4_hc_load(residual, i, input);
+    const float4 w = gamma[(row % DSV4_HC) * width + col];
+    float4 v = make_float4(a.x*p + b.x, a.y*p + b.y, a.z*p + b.z, a.w*p + b.w);
+    v = dsv4_hc_store(streams, i, v, output);
+
+    __shared__ float partial[1024 / WARP_SIZE];
+    const float ss = v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+    const float sum = block_reduce<block_reduce_method::SUM, 0>(ss, partial);
+    const float r = rsqrtf(sum / (4 * width) + eps);
+    norm[i] = make_float4(v.x*r*w.x, v.y*r*w.y, v.z*r*w.z, v.w*r*w.w);
+}
+
+void ggml_cuda_op_dsv4_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * post, ggml_tensor * dst,
+        bool input, bool output) {
+    const ggml_tensor * scale = post->src[2];
+    const int width = post->ne[0] / 4;
+    hc_post_norm<<<post->ne[2] * DSV4_HC, width, 0, ctx.stream()>>>(
+        (const float4 *) post->src[0]->data, (const float4 *) post->src[1]->data, (const float *) scale->src[0]->src[0]->data,
+        (const float4 *) dst->src[1]->data, (float4 *) post->data, (float4 *) dst->data, width,
+        ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(dst->src[0], 0), input, output);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // Quantize like quantize_mmq_q8_1 with the D4 layout. The eight lanes of a 32-value group are in one warp.
 static __device__ __forceinline__ void dsv4_hc_quantize_d4(float4 x, block_q8_1_mmq * dst, int k) {
     float amax = fabsf(x.x);
@@ -528,15 +576,7 @@ static __global__ void __launch_bounds__(1024) dsv4_hc_mix_prepare(
             if (streams) {
                 const float g = gains[s];
                 v = make_float4(out.x * g + v.x, out.y * g + v.y, out.z * g + v.z, out.w * g + v.w);
-                if (in.output) {
-                    const nv_bfloat162 packed[2] = { __floats2bfloat162_rn(v.x, v.y), __floats2bfloat162_rn(v.z, v.w) };
-                    uint2 raw;
-                    memcpy(&raw, packed, sizeof(raw));
-                    ((uint2 *) streams)[i] = raw;
-                    v = dsv4_hc_unpack_bf16(raw);
-                } else {
-                    streams[i] = v;
-                }
+                v = dsv4_hc_store(streams, i, v, in.output);
             }
             values[s] = v;
             // the contraction that rms_norm_f32 compiles to
