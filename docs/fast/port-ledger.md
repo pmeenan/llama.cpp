@@ -58,6 +58,10 @@ Adapted from llmp `3c1be7502` on top of `31f6835e4`. Owner code is MIT on port (
 | `lower.cc`, `llmp_ops.h`, ggml patch `0026-llmp-fattn-whole-tiles-sync.patch` | Recheck the ordered causal tail on graph reuse, scan complete mask tiles and keep the full KV extent for the last partial tile (`mlafit382`). |
 | `src/components/mla.cc` | Reconstruct D256 prompt K/V from the F16 latent cache for eligible DeepSeek2 layers. Decode retains absorbed MLA (`mla-prefill`). |
 
+### Server prompt checkpoint staging (Phase 1 big-win pass, Slice 5)
+
+Fork implementation on top of `ad45a5586` from the `split496/host.c` and `overlap468/host.c` scheduling trials (`gap556_a`). No llmp code or third-party source copied. Capture target and draft state in up to two reusable GPU host buffers (1 GiB total), then copy into ordinary checkpoint storage during generation. Busy or unavailable buffers and oversized saves use the synchronous path. CUDA batch copies borrow existing host mappings. Combined throughput and quality remain unqualified.
+
 ## 1. llmp's carried ggml patches
 
 The original inventory covered 25 patches under `third_party/patches/ggml/`. The later llmp revision `3c1be7502` adds 0032, bringing the total to 26. The series replay and initial groups below refer to the original 25.

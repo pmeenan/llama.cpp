@@ -53,20 +53,47 @@ static __global__ void ggml_cuda_batch_copy_kernel(const ggml_cuda_batch_copy_de
 struct ggml_cuda_batch_copy_mapping {
     void * host = nullptr;
     unsigned char * device = nullptr;
+    bool registered = false;
 
     ggml_cuda_batch_copy_mapping(void * host, size_t size) {
-        const cudaError_t err = cudaHostRegister(host, size, cudaHostRegisterMapped | cudaHostRegisterPortable);
-        if (err != cudaSuccess) {
-            (void) cudaGetLastError();
-            GGML_LOG_DEBUG("%s: failed to register %.2f MiB of pinned memory: %s\n", __func__,
-                           size / 1024.0 / 1024.0, cudaGetErrorString(err));
-            return;
+        bool already_pinned = false;
+        if (size > 0) {
+            cudaPointerAttributes attr_start = {};
+            cudaPointerAttributes attr_end = {};
+            void * host_end = (char *) host + size - 1;
+            const cudaError_t q0 = cudaPointerGetAttributes(&attr_start, host);
+            const cudaError_t q1 = cudaPointerGetAttributes(&attr_end, host_end);
+            if (q0 != cudaSuccess || q1 != cudaSuccess) {
+                (void) cudaGetLastError();
+            } else if (attr_start.type == cudaMemoryTypeHost && attr_end.type == cudaMemoryTypeHost) {
+                unsigned char * dev_start = nullptr;
+                unsigned char * dev_end = nullptr;
+                if (cudaHostGetDevicePointer((void **) &dev_start, host, 0) == cudaSuccess &&
+                        cudaHostGetDevicePointer((void **) &dev_end, host_end, 0) == cudaSuccess &&
+                        (uintptr_t) dev_end == (uintptr_t) dev_start + size - 1) {
+                    already_pinned = true;
+                    this->host = host;
+                    this->device = dev_start;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
         }
-        this->host = host;
-        if (cudaHostGetDevicePointer((void **) &device, host, 0) != cudaSuccess) {
-            (void) cudaGetLastError();
-            device = nullptr;
-            return;
+        if (!already_pinned) {
+            const cudaError_t err = cudaHostRegister(host, size, cudaHostRegisterMapped | cudaHostRegisterPortable);
+            if (err != cudaSuccess) {
+                (void) cudaGetLastError();
+                GGML_LOG_DEBUG("%s: failed to register %.2f MiB of pinned memory: %s\n", __func__,
+                               size / 1024.0 / 1024.0, cudaGetErrorString(err));
+                return;
+            }
+            registered = true;
+            this->host = host;
+            if (cudaHostGetDevicePointer((void **) &device, host, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                device = nullptr;
+                return;
+            }
         }
     }
 
@@ -74,7 +101,7 @@ struct ggml_cuda_batch_copy_mapping {
     ggml_cuda_batch_copy_mapping & operator=(const ggml_cuda_batch_copy_mapping &) = delete;
 
     ~ggml_cuda_batch_copy_mapping() {
-        if (host) {
+        if (registered) {
             // Release only the registration acquired by this object.
             CUDA_CHECK(cudaHostUnregister(host));
         }

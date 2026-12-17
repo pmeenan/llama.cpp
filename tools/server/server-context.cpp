@@ -1168,11 +1168,14 @@ private:
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
 
+    std::unique_ptr<common_checkpoint_pool> checkpoint_pool;
+
     bool sleeping = false;
 
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        checkpoint_pool.reset();
         spec.reset();
         spec_init.reset();
 
@@ -2788,8 +2791,10 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if (!checkpoint_pool) {
+            checkpoint_pool = std::make_unique<common_checkpoint_pool>();
+        }
+        const size_t captured = cur.save(*checkpoint_pool, ctx_tgt, ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
@@ -2798,7 +2803,7 @@ private:
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
-                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+                cur.pos_max, cur.n_tokens, (float) (captured + cur.data_spec.size()) / 1024 / 1024);
     }
 
     // checkpoints are appended to the slot save file, after the llama state payload
@@ -2858,6 +2863,7 @@ private:
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
         for (const auto & ckpt : slot.prompt.checkpoints) {
             const auto & cur = *ckpt;
+            cur.wait();
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);

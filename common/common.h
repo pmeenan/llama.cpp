@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <cstdio>
 #include <new>
 
@@ -1364,21 +1365,66 @@ struct common_no_init_allocator : std::allocator<T> {
 // sequence state data, filled by llama_state_seq_get_data_ext()
 using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
 
+// Single-owner staging pool; not thread-safe. Workers only access submitted byte ranges.
+struct common_checkpoint_pool {
+    common_checkpoint_pool();
+    ~common_checkpoint_pool();
+
+private:
+    friend struct common_prompt_checkpoint;
+    struct impl;
+    std::unique_ptr<impl> pimpl;
+};
+
 struct common_prompt_checkpoint {
-    int64_t n_tokens;
+private:
+    // Must stay declared before data_tgt and data_dft so copy/assign/move wait first.
+    struct pending_copy {
+        std::shared_future<void> done;
+
+        pending_copy() noexcept = default;
+        pending_copy(const pending_copy & other) noexcept { other.wait(); }
+        pending_copy & operator=(const pending_copy & other) noexcept {
+            wait();
+            other.wait();
+            done = {};
+            return *this;
+        }
+        void wait() const noexcept {
+            if (done.valid()) {
+                done.wait();
+            }
+        }
+    } pending;
+
+public:
+    common_prompt_checkpoint() = default;
+    common_prompt_checkpoint(const common_prompt_checkpoint &) = default;
+    common_prompt_checkpoint(common_prompt_checkpoint &&) = default;
+    common_prompt_checkpoint & operator=(const common_prompt_checkpoint &) = default;
+    common_prompt_checkpoint & operator=(common_prompt_checkpoint &&) = default;
+    ~common_prompt_checkpoint() { wait(); }
+
+    int64_t n_tokens = 0;
 
     // (optional) id of the task that created the checkpoint
     int id_task = -1;
 
-    llama_pos pos_min;
-    llama_pos pos_max;
+    llama_pos pos_min = 0;
+    llama_pos pos_max = 0;
 
+    // Call wait() before direct payload access after save().
     common_state_data data_tgt;
     common_state_data data_dft;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::vector<uint8_t> data_spec;
+
+    // Returns the captured byte count without waiting for the host copy.
+    size_t save(common_checkpoint_pool & pool, llama_context * tgt, llama_context * dft,
+                llama_seq_id seq_id, llama_state_seq_flags flags);
+    void wait() const { pending.wait(); }
 
     size_t size() const;
 

@@ -2429,15 +2429,165 @@ bool common_prompt_batch_decode(
     return true;
 }
 
+struct common_checkpoint_pool::impl {
+    struct slab {
+        ggml_backend_buffer_ptr buffer;
+        std::shared_future<void> done;
+
+        ~slab() {
+            if (done.valid()) {
+                done.wait();
+            }
+        }
+    };
+
+    slab slabs[2];
+    bool disabled = false;
+
+    slab * acquire(ggml_backend_buffer_type_t type, size_t size) {
+        constexpr size_t limit = size_t(2) * 1024 * 1024 * 1024;
+        if (disabled || size == 0 || size > limit || size > ggml_backend_buft_get_max_size(type)) {
+            return nullptr;
+        }
+
+        slab * candidate = nullptr;
+        size_t available = limit;
+        size_t reclaim = 0;
+        size_t idle_total = 0;
+        for (auto & s : slabs) {
+            const size_t capacity = s.buffer ? ggml_backend_buffer_get_size(s.buffer.get()) : 0;
+            available -= capacity;
+            if (s.done.valid() && s.done.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                continue;
+            }
+            if (capacity >= size && ggml_backend_buffer_get_type(s.buffer.get()) == type) {
+                return &s;
+            }
+            idle_total += capacity;
+            if (!candidate || capacity > reclaim) {
+                candidate = &s;
+                reclaim = capacity;
+            }
+        }
+        if (!candidate || size > available + idle_total) {
+            return nullptr;
+        }
+        if (size > available + reclaim) {
+            for (auto & s : slabs) {
+                if (&s == candidate || !s.buffer) {
+                    continue;
+                }
+                if (s.done.valid() && s.done.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                    continue;
+                }
+                available += ggml_backend_buffer_get_size(s.buffer.get());
+                s.buffer.reset();
+            }
+        }
+
+        const size_t budget = available + reclaim;
+        candidate->buffer.reset();
+        candidate->buffer.reset(ggml_backend_buft_alloc_buffer(type, size));
+        auto * buffer = candidate->buffer.get();
+        // Some backends return a regular CPU buffer when pinning fails.
+        if (!buffer) {
+            return nullptr;
+        }
+        if (ggml_backend_buffer_get_type(buffer) != type) {
+            candidate->buffer.reset();
+            disabled = true;
+            return nullptr;
+        }
+        if (ggml_backend_buffer_get_size(buffer) > budget) {
+            candidate->buffer.reset();
+            return nullptr;
+        }
+        return candidate;
+    }
+};
+
+common_checkpoint_pool::common_checkpoint_pool() : pimpl(new impl) {}
+common_checkpoint_pool::~common_checkpoint_pool() = default;
+
+static ggml_backend_buffer_type_t checkpoint_host_type(llama_context * ctx) {
+    for (auto * buffer : llama_memory_get_buffers(llama_get_memory(ctx))) {
+        if (!buffer || ggml_backend_buffer_is_host(buffer)) {
+            continue;
+        }
+        auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer));
+        if (dev && (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                    ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+            if (auto * type = ggml_backend_dev_host_buffer_type(dev)) {
+                return type;
+            }
+        }
+    }
+    return nullptr;
+}
+
+static void checkpoint_write(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags,
+                             uint8_t * dst, size_t size) {
+    const size_t n = llama_state_seq_get_data_ext(ctx, dst, size, seq_id, flags);
+    if (n != size) {
+        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", size, n);
+    }
+}
+
+size_t common_prompt_checkpoint::save(common_checkpoint_pool & pool, llama_context * tgt, llama_context * dft,
+                                      llama_seq_id seq_id, llama_state_seq_flags flags) {
+    wait();
+    GGML_ASSERT(tgt && !(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+    const size_t nt = llama_state_seq_get_size_ext(tgt, seq_id, flags);
+    const size_t nd = dft ? llama_state_seq_get_size_ext(dft, seq_id, flags) : 0;
+    GGML_ASSERT(nt <= SIZE_MAX - nd);
+    data_tgt.resize(nt);
+    data_dft.resize(nd);
+
+    common_checkpoint_pool::impl::slab * slab = nullptr;
+    try {
+        if (auto * type = checkpoint_host_type(tgt)) {
+            slab = pool.pimpl->acquire(type, nt + nd);
+        }
+    } catch (const std::bad_alloc &) {
+        // Staging is optional. Both destinations are already allocated.
+    }
+    auto * src = slab ? static_cast<uint8_t *>(ggml_backend_buffer_get_base(slab->buffer.get())) : nullptr;
+    checkpoint_write(tgt, seq_id, flags, src ? src : data_tgt.data(), nt);
+    if (dft) {
+        checkpoint_write(dft, seq_id, flags, src ? src + nt : data_dft.data(), nd);
+    }
+    if (slab) {
+        auto copy = [src, nt, nd, target = data_tgt.data(), draft = data_dft.data()] {
+            if (nt) {
+                memcpy(target, src, nt);
+            }
+            if (nd) {
+                memcpy(draft, src + nt, nd);
+            }
+        };
+        try {
+            slab->done = pending.done = std::async(std::launch::async, copy).share();
+        } catch (const std::system_error &) {
+            copy();
+        } catch (const std::bad_alloc &) {
+            copy();
+        }
+    }
+    return nt + nd;
+}
+
 size_t common_prompt_checkpoint::size() const {
+    wait();
     return data_tgt.size() + data_dft.size() + data_spec.size();
 }
 
 bool common_prompt_checkpoint::empty() const {
+    wait();
     return data_tgt.empty();
 }
 
 void common_prompt_checkpoint::clear() {
+    wait();
     n_tokens = 0;
 
     pos_min = 0;
@@ -2461,42 +2611,33 @@ void common_prompt_checkpoint::update_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,
         llama_state_seq_flags flags) {
+    wait();
     if (ctx == nullptr) {
         return;
     }
 
-    const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
-
-    data_tgt.resize(ckpt_size);
-
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
-    if (n != ckpt_size) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
-    }
+    data_tgt.resize(llama_state_seq_get_size_ext(ctx, seq_id, flags));
+    checkpoint_write(ctx, seq_id, flags, data_tgt.data(), data_tgt.size());
 }
 
 void common_prompt_checkpoint::update_dft(
         llama_context * ctx,
         llama_seq_id seq_id,
         llama_state_seq_flags flags) {
+    wait();
     if (ctx == nullptr) {
         return;
     }
 
-    const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
-
-    data_dft.resize(ckpt_size);
-
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
-    if (n != ckpt_size) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
-    }
+    data_dft.resize(llama_state_seq_get_size_ext(ctx, seq_id, flags));
+    checkpoint_write(ctx, seq_id, flags, data_dft.data(), data_dft.size());
 }
 
 bool common_prompt_checkpoint::load_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,
         llama_state_seq_flags flags) const {
+    wait();
     if (ctx == nullptr) {
         return true;
     }
@@ -2513,6 +2654,7 @@ bool common_prompt_checkpoint::load_dft(
         llama_context * ctx,
         llama_seq_id seq_id,
         llama_state_seq_flags flags) const {
+    wait();
     if (ctx == nullptr) {
         return true;
     }
@@ -2526,10 +2668,12 @@ bool common_prompt_checkpoint::load_dft(
 }
 
 void common_prompt_checkpoint::clear_tgt() {
+    wait();
     data_tgt.clear();
 }
 
 void common_prompt_checkpoint::clear_dft() {
+    wait();
     data_dft.clear();
     data_spec.clear();
 }

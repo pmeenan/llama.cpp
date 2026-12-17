@@ -153,6 +153,68 @@ struct case_state_load : ctx_test {
     }
 };
 
+struct case_checkpoint : ctx_test {
+    const char * name() const override { return "checkpoint"; }
+
+    const char * description() const override {
+        return "staged checkpoints match synchronous saves across restore, reuse and teardown";
+    }
+
+    case_result run(model_run & mr) const override {
+        auto ctx = mr.ctx();
+        if (!ctx || !decode_tokens(ctx.get(), mr.tokens)) {
+            return case_result::fail();
+        }
+
+        constexpr auto flags = LLAMA_STATE_SEQ_FLAGS_NONE;
+        common_prompt_checkpoint ref;
+        ref.update_tgt(ctx.get(), 0, flags);
+        CTX_REQUIRE(!ref.empty(), "empty reference checkpoint");
+
+        if (ref.size() > 32 * 1024 * 1024) {
+            return case_result::skip("checkpoint too large for the burst test");
+        }
+
+        common_prompt_checkpoint saved;
+        {
+            common_checkpoint_pool pool;
+            saved.save(pool, ctx.get(), nullptr, 0, flags);
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            CTX_REQUIRE(saved.load_tgt(ctx.get(), 0, flags), "immediate restore failed");
+            CTX_REQUIRE(saved.data_tgt == ref.data_tgt, "target bytes differ");
+
+            common_prompt_checkpoint restored;
+            restored.update_tgt(ctx.get(), 0, flags);
+            CTX_REQUIRE(restored.data_tgt == ref.data_tgt, "restored bytes differ");
+
+            std::list<common_prompt_checkpoint> burst;
+            for (int i = 0; i < 4; ++i) {
+                burst.emplace_back().save(pool, ctx.get(), nullptr, 0, flags);
+            }
+            burst.pop_front();
+            for (auto & item : burst) {
+                CTX_REQUIRE(item.size() == ref.size() && item.data_tgt == ref.data_tgt, "burst save differs");
+            }
+            burst.clear();
+            saved.save(pool, ctx.get(), ctx.get(), 0, flags);
+            CTX_REQUIRE(saved.load_dft(ctx.get(), 0, flags), "immediate draft restore failed");
+            saved.save(pool, ctx.get(), ctx.get(), 0, flags);
+            auto copied = saved;
+            CTX_REQUIRE(copied.data_dft == ref.data_tgt, "draft copy differs");
+            saved.save(pool, ctx.get(), nullptr, 0, flags);
+            auto moved = std::move(saved);
+            CTX_REQUIRE(moved.data_tgt == ref.data_tgt, "moved bytes differ");
+            saved.save(pool, ctx.get(), nullptr, 0, flags);
+            saved.clear();
+            CTX_REQUIRE(saved.empty(), "clear failed");
+            saved.save(pool, ctx.get(), ctx.get(), 0, flags);
+        }
+        CTX_REQUIRE(saved.load_dft(ctx.get(), 0, flags), "draft restore after pool teardown failed");
+        CTX_REQUIRE(saved.data_dft == ref.data_tgt, "draft bytes differ");
+        return case_result::pass();
+    }
+};
+
 // - load the state saved by the baseline case and replay its last token
 // - copy sequence 0 to sequence 1 over the given io path, clearing the cache in between
 // - continue on sequence 1 and compare against the baseline logits
@@ -850,6 +912,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_baseline>());
     cases.push_back(std::make_unique<case_seq_rm_isolated>());
     cases.push_back(std::make_unique<case_state_load>());
+    cases.push_back(std::make_unique<case_checkpoint>());
     cases.push_back(std::make_unique<case_seq_cp>(false));
     cases.push_back(std::make_unique<case_seq_cp>(true));
     cases.push_back(std::make_unique<case_seq_cp_scatter>(false));

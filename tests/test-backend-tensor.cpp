@@ -169,6 +169,23 @@ static bool test_tensor_n(ggml_backend_buffer_type_t buft) {
         if (memcmp(out, expected, sizeof(out)) != 0) {
             return false;
         }
+
+        // A state payload can start inside a backend-owned host allocation.
+        auto * dev = ggml_backend_buft_get_device(buft);
+        auto * host = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (host) {
+            ggml_backend_buffer_ptr pinned(ggml_backend_buft_alloc_buffer(host, sizeof(out) + 1));
+            if (pinned && ggml_backend_buffer_get_type(pinned.get()) == host) {
+                auto * dst = static_cast<uint8_t *>(ggml_backend_buffer_get_base(pinned.get())) + 1;
+                for (int i = 0; i < 2; ++i) {
+                    memset(dst, 0, sizeof(out));
+                    ggml_backend_tensor_get_n(tensors.data(), dst, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+                    if (memcmp(dst, expected, sizeof(out)) != 0) {
+                        return false;
+                    }
+                }
+            }
+        }
     }
 
     {
