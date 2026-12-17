@@ -18,6 +18,13 @@ Newest first. RE-numbers are never reused.
 
 ---
 
+<a id="re-009"></a>
+## RE-009: A cold completion can still save prompt state  (2026-12-17, status: open)
+
+A zero cache hit count measures reads. On a server with sliding-window attention or limited rollback, `cache_prompt=false` and `--cache-ram 0` can still leave writes enabled. On the RTX 3080 Ti, the combined Gemma 4 31B IQ2_XXS trial copied 1600 MiB of state to the host during one 4096-token completion. The save also split the prompt near its end. Fixed-batch timing missed both costs.
+
+In llmp a raw token array sets both reusable boundaries to zero. Structured chat can save a shared prefix and a turn, with some overlap between copying and writing. Restart spills can occur after the response. Trace the request boundaries, copies, registration, save and restore separately. Keep the default result. Use `--ctx-checkpoints 0` only to isolate the cost and test reuse on real chat turns. See [server costs](server-costs.md#when-llmp-saves-state).
+
 <a id="re-008"></a>
 ## RE-008: A rounded decay prefix can increase on CUDA  (2026-12-16, status: open)
 

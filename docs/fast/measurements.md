@@ -6,6 +6,10 @@ Use [the workflow](workflow.md) for reviews, provenance and host access. Record 
 
 Use separate Release builds of the same upstream base, previous fork and candidate. Use a persistent Ninja directory and ccache per host. Archive the complete previous `bin/` directory, including shared libraries and symlinks, before rebuilding. Select it with `LD_LIBRARY_PATH` as well as the executable path (RE-001). The harness does both.
 
+For Spark lock duration, use `~/.local/bin/spark-job status NAME --json`. The age column in the job list includes queue time even when the current state is `running`. Use `admitted - start` for the wait and `end - admitted` for time in the allocation, in seconds. A waiting job has no admission yet. For example, one Qwen4 timing block on GB10 B waited 638 seconds and used the allocation for 111 seconds. Keep build, staging and diagnostic jobs separate from timed blocks.
+
+Check cache hits in the environment used by the compiler. The phase 1 scratch builds set `CCACHE_DIR=$HOME/fast-p1/ccache` in the build subprocess. A separate shell can show statistics from a different cache. Check the Ninja CUDA launch command and the change in `ccache --show-stats` for the selected directory. A lifetime hit rate cannot establish how much a single build reused. On a shared host, account for both concurrent translation units and parallel compilation within each CUDA command.
+
 On the workstation wrap the build in `hostlock shared --label "fast-llama.cpp: build" -- bash build.sh`. On either GB10 use the installed `~/.local/bin/spark-job start --owner fast-llama --shared --name build-fast --timeout 2700 -- bash build.sh` followed by `~/.local/bin/spark-job wait build-fast`. Stage inputs separately using a shared job. Use a unique job name and output directory per run. Both llama.cpp tools require CUDA0. llmp sees the first device in `CUDA_VISIBLE_DEVICES`, defaulting to device 0.
 
 ```sh
@@ -37,11 +41,13 @@ On upstream `a10292098`, `io194/start.sh` ran `llama-server` in auto / direct / 
 | RTX 3080 Ti | Qwen3-8B Q4_0 | 4 | 0.734 | 1.085 |
 | RTX 3080 Ti | Qwen3-1.7B Q8_0 | 4 | 0.354 | 0.659 |
 
-Use direct I/O on the large DeepSeek file for new server comparisons on spark-b. It cut the mean by 66.16 s per load. Keep auto for the other four cases measured here. Recheck after a change of host, storage or file.
+Use direct I/O on the large DeepSeek file for new server comparisons on spark-b. It cut the mean by 66.16 s per load. For startup alone, auto was faster for the other four cases here. The later matched server screens on GB10 used direct I/O across the fork arms to keep the load mode fixed. Check the actual open mode or fallback message, not just the requested setting. Recheck after a change of host, storage or file.
 
 ## Ranking and combined throughput
 
 For every phase 1 comparison with llmp, including quick screens, set `history_rows = 0` on the measured model and run without a drafter. Verify both `history_rows=0` and `speculation=false` in the runtime's model settings before timing. History prediction can run even when speculation is false (RE-002). Keep history-enabled results in phase 2.
+
+Start from the [execution rules](execution-rules.md) and [planner index](planner-choices.md). Compare inputs, graph rewrites, implementation precedence, backend substitutions, actual launches, streams and response ordering. Inspect a completed request. Count warmup and replay separately. State the expected change before timing. Group inputs by the decision they exercise. Add an input when the selector, layout, fallback, quality risk or likely ranking changes. A trace should answer a remaining question about that decision.
 
 Use short, mirrored comparisons for the [phase inventory](plan.md#order-of-work-in-every-phase). Start with the [priority models on GB10](plan.md#priority-workloads). Keep missing GB10 results explicit even when RTX measurements are available. Save the actual builds, workload, which paths ran, quick output check and spread across blocks. Distinguish a direct measurement from an estimate, an operator result, a model slice and an unmeasured case. Never treat missing evidence as zero gain.
 
@@ -50,6 +56,10 @@ For large RTX checkpoints, record the card's VRAM, GGUF variant, tensor encoding
 For each model and GPU, hold the weights, context, prompt and output lengths, batch, microbatch, KV format, concurrency and timing method fixed. Report **absolute prefill and decode tokens/s** for unmodified upstream, the current fork and a build with all compatible optimizations enabled. Include comparable llmp rates. Keep separate rows for conflicting alternatives. Record the combined build's contents and omissions. If incomplete, label the target partial. For scheduling use [per-request completion time](#server-scheduling) as the primary measure and keep throughput alongside it.
 
 The combined rate is an empirical upper-end target for the measured set. It can change with the mix of optimizations. Never sum or multiply individual speedups, or combine the best prefill from one build with the best decode from another. Measure a component's additional value with it enabled and disabled in the same combination where gains overlap. Count a dependent group once.
+
+Before ranking, investigate gaps to llmp that could change the order. Check actual prompt chunks, cache hits, graph selection, intermediate precision and state transfers. Compare fixed batches with the server to locate missing work. Use a controlled change in one runtime to measure the cost. Keep diagnostics that disable features separate from the default rates. Check cold token arrays and repeated chat turns separately when a change affects reuse. For decode, check the queue, first and last output, sampling and device token handoff. The [phase 1 controls](server-costs.md) show why this matters.
+
+For checkpoint timing, compare the same save and restore points. Separate time to finish the response, background work and any wait that reaches the next request. Include an immediate follow-up and one after a measured pause for user input or a tool. Report both turns together after subtracting the planned pause. Check restored state, cached tokens, output and peak staging memory. Check a busy server before landing. Disabling checkpoints only bounds their cost.
 
 For each throughput metric report remaining tokens/s as `combined - current`. Where the combined improvement over upstream is clear and the builds are comparable, also show the share captured as `(current - upstream) / (combined - upstream)`. Keep regressions visible. If the denominator is small, noisy or negative, report the raw rates alone. Rank by additional benefit on real workloads and state the workload and metric behind each rank. Keep prompt lengths, hardware and concurrency visible instead of averaging unrelated percentages. Refresh the comparison after each landing. The [verdict rules](#verdict) apply separately to production candidates.
 

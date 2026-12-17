@@ -6,9 +6,9 @@ This is a single-developer fork that feeds upstream pull requests and may be use
 
 ## Before the loop
 
-Follow the [phase-wide order of work](plan.md#order-of-work-in-every-phase) (D-027). First make quick scratch ports across all milestones in the active phase. Use steps 1 and 2 of [Test order](#test-order) for these screens. Do only enough work to establish selection, detect bad output and estimate impact. Record blocked trials and move on. Keep the known failures visible.
+Follow the [phase-wide order of work](plan.md#order-of-work-in-every-phase) (D-027). First compare [how both engines select and schedule the work](execution-rules.md). Identify the earliest decision that differs, the affected graph families, an active input and a fallback. Predict what will change in the completed plan. Make a quick scratch port of that decision and reuse the comparison across milestones. A missing path or unexplained difference takes priority over another profile of an individual model. Use steps 1 and 2 of [Test order](#test-order) for these screens. Do only enough work to establish selection, detect bad output and estimate impact. Record blocked trials and move on. Keep the known failures visible.
 
-Measure [combined throughput](measurements.md#ranking-and-combined-throughput) and rank the whole inventory before spending time on production fixes, tuning, long tests or reviews of candidate code. At each handoff record the current stage, gaps and next comparison in the plan or its linked inventory. Once ranked, apply the loop to the largest remaining opportunity first, then recheck the ranking.
+Measure [combined throughput](measurements.md#ranking-and-combined-throughput) and rank the whole inventory before spending time on production fixes, tuning, long tests or reviews of candidate code. Choose each job from the open comparisons in the [plan](plan.md#phase-1-inventory-and-priority--in-progress) or its linked results. State which missing measurement or unexplained time could change the ranking. When a screen exposes a defect, record the risk and return to that list. Investigate the defect now only if it prevents a useful comparison. At each handoff record the current stage, gaps and next comparison. Once ranked, apply the loop to the largest remaining opportunity first, then recheck the ranking.
 
 ## The loop
 
@@ -94,7 +94,7 @@ The owner's list at kickoff. Details of the NVIDIA hosts are in llmp's `docs/env
 | Host | Hardware | Notes |
 | --- | --- | --- |
 | workstation (local) | RTX 3080 Ti (12 GB) | Shared with other measurement work: wrap anything heavy in `hostlock shared --label "fast-llama.cpp: <what>" -- <command>` and never work around the wait |
-| `spark`, `spark-b` (ssh) | GB10 DGX Spark | llmp's primary target and the main place to compare against llmp. Shared with llmp work: everything runs through `spark-job` (D-009) - `--gpu` (exclusive) for timing, `--gpu-functional` for GPU tests, `--shared` for builds. Never plain ssh for work, never a build inside an exclusive job. Procedure: llmp's `docs/workflow-reference.md`, "Long runs on the Sparks" |
+| `spark`, `spark-b` (ssh) | GB10 DGX Spark | llmp's primary target and the main place to compare against llmp. Shared with llmp work: everything runs through `spark-job` (D-009) - Reserve `--gpu` exclusively for a short timed comparison. Release it between panels. Use `--gpu-functional` for GPU checks and diagnostic traces and `--shared` for builds, input checks and CPU preparation. Never plain ssh for work, never a build inside an exclusive job. Procedure: llmp's `docs/workflow-reference.md`, "Long runs on the Sparks" |
 | `wsl` (ssh) | RTX 4080 SUPER | Second discrete NVIDIA generation |
 | `plex` (ssh) | Intel Arc Pro B50 | Reserve for SYCL builds and tests on the B50. Use the workstation or `wsl` for RTX builds. |
 | `m1` (ssh) | M1 Pro Mac | Phase 3 (Metal) |
