@@ -60,7 +60,11 @@ Adapted from llmp `3c1be7502` on top of `31f6835e4`. Owner code is MIT on port (
 
 ### Server prompt checkpoint staging (Phase 1 big-win pass, Slice 5)
 
-Fork implementation on top of `ad45a5586` from the `split496/host.c` and `overlap468/host.c` scheduling trials (`gap556_a`). No llmp code or third-party source copied. Capture target and draft state in up to two reusable GPU host buffers (1 GiB total), then copy into ordinary checkpoint storage during generation. Busy or unavailable buffers and oversized saves use the synchronous path. CUDA batch copies borrow existing host mappings. Combined throughput and quality remain unqualified.
+Fork implementation on top of `ad45a5586` from the `split496/host.c` and `overlap468/host.c` scheduling trials (`gap556_a`). No llmp code or third-party source copied. Capture target and draft state in up to two reusable GPU host buffers (2 GiB total), then copy into ordinary checkpoint storage during generation. Busy or unavailable buffers and oversized saves use the synchronous path. CUDA batch copies borrow existing host mappings. Combined throughput and quality remain unqualified.
+
+### Qwen4 routed experts and HC mix (Phase 1 big-win pass, Slice 6)
+
+Adapted llmp `3c1be7502` (`src/kernels/ggml/lower.cc`, `src/kernels/ggml/llmp_fused.cu`, `src/kernels/ggml/q4k_q80_int8_mma.cu` and `src/runtime/numerical_evidence.cc`) under D-006 via the `c456` trials (`joint347/expert`, `qwfit332`, `qtop420/wave`, `qsa-study/03-compact`, `carry456`). The owner's adaptation is MIT. Routed Q8_0 experts pack the GLU result for down directly. The HC mix folds four streams and can carry private expert and residual buffers in BF16 (rounding the residual streams to BF16 while keeping HC up products and pre-sigmoid gate logits in F32). QSA bounds each group's list by distinct pools and per-token tails. The later BF16 projection trials (`c478`) are excluded. Combined throughput and quality remain unqualified.
 
 ## 1. llmp's carried ggml patches
 

@@ -1897,3 +1897,16 @@ bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
 
 // prec_requested: the src1 precision requested by the fused MUL_MATs.
 bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);
+
+// MMQ of a dense src0 and ncols columns that are already quantized to Q8_1 in the layout of quantize_mmq_q8_1_cuda.
+// src0->ne[0] must be a multiple of MATRIX_ROW_PADDING. src1_q8_1 must be readable for ggml_cuda_mul_mat_q_q8_1_size bytes.
+size_t ggml_cuda_mul_mat_q_q8_1_size(const ggml_tensor * src0, int64_t ncols);
+void ggml_cuda_mul_mat_q_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const void * src1_q8_1, int64_t ncols, float * dst);
+
+// Whether a dense MMQ with src0 gives each dst column the same bits for any number of columns: no tile is split along K.
+bool ggml_cuda_mul_mat_q_cols_independent(const ggml_tensor * src0);
+
+// Whether ggml_cuda_mul_mat_q without fusion splits the K range of a dst tile between CUDA blocks (stream-k), which changes the order of the sums.
+// Dense: ncols src1 columns of one matrix, n_experts = 0. MUL_MAT_ID: ncols tokens with n_expert_used slots of n_experts experts.
+bool ggml_cuda_mmq_splits_k(ggml_type type, ggml_prec prec_requested, int64_t ne00, int64_t ne01, int64_t ncols, int64_t n_experts,
+        int64_t n_expert_used, int device);

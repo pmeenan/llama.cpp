@@ -827,11 +827,17 @@ public:
         return res;
     }
 
-    // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
-    // union of the group's picked blocks plus each token's own tail. a list then takes the same bytes at every group
-    // size, so the prompt-size reserve graph covers them all
-    static uint32_t n_sel_rows(uint32_t n_sel, uint32_t n_group) {
-        return n_group*GGML_PAD(n_sel, 256);
+    static constexpr uint32_t max_single_rows = 64;
+
+    int64_t n_sel_rows(const llama_cparams & cparams, int64_t n_top_pool) const {
+        // The prompt graph must reserve enough lists for decode, which uses one list per token.
+        if (std::min(cparams.n_ctx, cparams.n_ubatch) < n_group*max_single_rows) {
+            return n_group*GGML_PAD(int64_t(n_sel), 256);
+        }
+
+        // Each pool occurs at most once in a group. Each row keeps its own tail.
+        const int64_t n_picks = std::min(pool_idxs->ne[1], n_group*n_top_pool);
+        return GGML_PAD(n_picks*kpool + n_group*tail_idxs->ne[0], 256);
     }
 
     // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
@@ -844,7 +850,7 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= max_single_rows ? 1 : 8;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
@@ -1110,7 +1116,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
         const int64_t n_group = inp_kpool->n_group;
-        const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
+        const int64_t n_res   = inp_kpool->n_sel_rows(cparams, n_top_pool);
 
         *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
                 inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]

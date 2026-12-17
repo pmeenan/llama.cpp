@@ -11,8 +11,14 @@ bool ggml_cuda_should_fold_mmvq_scale(const ggml_tensor * dst);
 bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// Consumer indices of private F32 buffers that hold packed BF16 values for this evaluation.
+struct ggml_cuda_fusion_carry {
+    int expert_node = -1;
+    int hc_residual_node = -1;
+};
+
 // try and fuse nodes starting at node i and return the number of nodes to skip
-int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, ggml_cuda_fusion_carry & carry);
 
 // add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);

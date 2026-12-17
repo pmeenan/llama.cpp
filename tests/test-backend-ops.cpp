@@ -8121,6 +8121,100 @@ struct test_mul_mat_id_w4a4 : public test_mul_mat_id {
     }
 };
 
+// A routed SwiGLU feeds a weighted reduction and two consecutive HC mixes.
+struct test_q80_hc_mix : public test_case {
+    static constexpr int experts = 16;
+    static constexpr int slots   = 4;
+    static constexpr int width   = 128;
+    static constexpr int rank    = 256;
+    const int tokens;
+    const bool expose;
+    const bool shared_glu;
+    std::vector<ggml_tensor *> outputs;
+
+    test_q80_hc_mix(int tokens, bool expose, bool shared_glu = false)
+        : tokens(tokens), expose(expose), shared_glu(shared_glu) {}
+
+    std::string op_desc(ggml_tensor *) override { return "Q80_HC_MIX"; }
+    std::string vars() override { return VARS_TO_STR3(tokens, expose, shared_glu); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-3; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outputs.clear();
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, experts, tokens);
+        ids = ggml_view_2d(ctx, ids, slots, tokens, ids->nb[1], 0);
+        ggml_tensor * dense = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, tokens);
+        ggml_tensor * input = ggml_reshape_3d(ctx, dense, width, 1, tokens);
+        auto project = [&](ggml_tensor * x) {
+            return ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, width, width, experts), x, ids);
+        };
+        ggml_tensor * gate = project(input);
+        ggml_tensor * up   = project(input);
+        ggml_tensor * glu  = ggml_swiglu_split(ctx, gate, up);
+        ggml_tensor * shared;
+        if (shared_glu) {
+            ggml_tensor * g = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, width, width), dense);
+            ggml_tensor * u = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, width, width), dense);
+            shared = ggml_swiglu_split(ctx, g, u);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, glu);
+                ggml_build_forward_expand(gf, shared);
+            }
+            outputs.push_back(shared);
+        } else {
+            shared = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, tokens);
+        }
+        ggml_tensor * down = project(glu);
+        if (expose) {
+            ggml_set_output(down);
+            outputs.push_back(down);
+        }
+        ggml_tensor * weighted = ggml_mul(ctx, down, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, slots, tokens));
+        ggml_tensor * x = nullptr;
+        for (int j = 0; j < slots; ++j) {
+            ggml_tensor * row = ggml_view_2d(ctx, weighted, width, tokens, weighted->nb[2], j*weighted->nb[1]);
+            x = x ? ggml_add(ctx, x, row) : row;
+        }
+        ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, tokens);
+        x = ggml_add(ctx, x, ggml_mul(ctx, shared, ggml_sigmoid(ctx, logits)));
+
+        ggml_tensor * streams = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 4, tokens);
+        ggml_tensor * gains   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, tokens);
+        for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_BF16 }) {
+            streams = ggml_dsv4_hc_post(ctx, x, streams, ggml_scale(ctx, ggml_sigmoid(ctx, gains), 2.0f), nullptr);
+            if (expose) {
+                ggml_set_output(streams);
+                outputs.push_back(streams);
+            }
+            ggml_tensor * gamma = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 4);
+            ggml_tensor * norm  = ggml_mul(ctx, ggml_rms_norm(ctx, streams, 1e-6f), gamma);
+            ggml_tensor * flat  = ggml_reshape_2d(ctx, norm, width*4, tokens);
+            ggml_tensor * wd    = ggml_new_tensor_2d(ctx, type, width*4, rank + 4);
+            ggml_tensor * wu    = ggml_new_tensor_2d(ctx, type, rank, width*4);
+            ggml_tensor * scale = ggml_scale(ctx, ggml_mul_mat(ctx, wd, flat), 0.25f);
+            ggml_tensor * lo    = ggml_view_2d(ctx, scale, rank, tokens, scale->nb[1], 0);
+            ggml_tensor * g     = ggml_mul_mat(ctx, wu, ggml_silu(ctx, lo));
+            x = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, flat, width, 4, tokens),
+                    ggml_reshape_3d(ctx, g, width, 4, tokens), 0.25f);
+            gains = ggml_view_2d(ctx, scale, 4, tokens, scale->nb[1], rank*sizeof(float));
+            outputs.push_back(scale);
+            outputs.push_back(x);
+        }
+        return x;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, experts, shared_glu);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_BF16) {
+                init_tensor_uniform(t, -0.1f, 0.1f);
+            }
+        }
+    }
+};
+
 // GEGLU of the halves of a merged MXFP4 gate/up MUL_MAT_ID, optionally with the scaled down MUL_MAT_ID and the weighted sum of the slots.
 // The result is the chain minus the same chain with the merged product as an output, which cannot be fused: it must be exactly zero.
 struct test_mxfp4_geglu : public test_case {
@@ -14189,6 +14283,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_rows(type, 1001, 4, 70, 16, 3, true, 13, 2, 0, false, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 256, 0, 0, 16, 2, false, 3, 1, 1, false, 8));
         // QSA prefill: 8 tokens per list
+        test_cases.emplace_back(new test_top_k_rows(type, 1024, 4, 320, 320, 3, true, 13, 1, 232, true, 8));
+        test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 16, 1, 232, true, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 64, 1, 232, false, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 16, 1, 232, true, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 21, 1, 232, true, 8));
@@ -15657,6 +15753,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 12, 4, true, 256, 95, 288));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 12, 4, true, 256, 95, 256, 272));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 12, 4, true, 255, 95, 256));
+
+    test_cases.emplace_back(new test_q80_hc_mix(127, false));
+    test_cases.emplace_back(new test_q80_hc_mix(128, false, true));
+    test_cases.emplace_back(new test_q80_hc_mix(129, false));
+    test_cases.emplace_back(new test_q80_hc_mix(257, false));
+    test_cases.emplace_back(new test_q80_hc_mix(257, true));
 
     // GEGLU on the merged gate/up product, with partial tiles at 32, 64 and 128 columns
     test_cases.emplace_back(new test_mxfp4_geglu( 64,  95));

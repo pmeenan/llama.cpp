@@ -1,6 +1,12 @@
 #include "common.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "cp-async.cuh"
+#include "mma.cuh"
+#include "mmq.cuh"
+#include "unary.cuh"
+#endif
 
 
 static constexpr int DSV4_HC = 4;
@@ -407,3 +413,436 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
     }
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+static __device__ __forceinline__ float4 dsv4_hc_unpack_bf16(uint2 raw) {
+    nv_bfloat162 pair[2];
+    memcpy(pair, &raw, sizeof(raw));
+    const float2 a = __bfloat1622float2(pair[0]);
+    const float2 b = __bfloat1622float2(pair[1]);
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+
+static __device__ __forceinline__ float4 dsv4_hc_load(const float4 * p, int64_t idx, bool compact) {
+    return compact ? dsv4_hc_unpack_bf16(__ldcs((const uint2 *) p + idx)) : __ldcs(p + idx);
+}
+
+struct dsv4_hc_mix_input {
+    bool expert;
+    bool input;
+    bool output;
+    const float4 * residual;    // streams, or the residual of the HC post
+    const float4 * block;       // block output of the HC post
+    const float *  gains;       // gate logits of the HC post
+    size_t         gain_stride;
+    float          gain_scale;
+    const float4 * gamma;
+    float *        inv_rms;
+    const float4 * experts;     // weighted expert rows that make up the block output with block as shared expert
+    const float *  weights;
+    const float *  gate;        // gate logits of the shared expert
+    int            slots;
+};
+
+static __device__ __forceinline__ float dsv4_hc_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+// Quantize like quantize_mmq_q8_1 with the D4 layout. The eight lanes of a 32-value group are in one warp.
+static __device__ __forceinline__ void dsv4_hc_quantize_d4(float4 x, block_q8_1_mmq * dst, int k) {
+    float amax = fabsf(x.x);
+    amax = fmaxf(amax, fabsf(x.y));
+    amax = fmaxf(amax, fabsf(x.z));
+    amax = fmaxf(amax, fabsf(x.w));
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
+    }
+    const float d_inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    char4 q;
+    q.x = roundf(x.x * d_inv);
+    q.y = roundf(x.y * d_inv);
+    q.z = roundf(x.z * d_inv);
+    q.w = roundf(x.w * d_inv);
+    const int iqs = k % QK8_1_MMQ;
+    ggml_cuda_memcpy_1<4>(dst->qs + iqs, &q);
+    if (iqs % QK8_1 == 0) {
+        dst->d4[iqs / QK8_1] = amax > 0.0f ? 1.0f / d_inv : 0.0f;
+    }
+}
+
+// One block per token. Keep the float4 sum of squares, the reduction tree and the scaling of rms_norm_f32.
+// For block_q8_1_mmq the width must be a multiple of QK8_1_MMQ and gridDim.y the number of tokens.
+template <typename T>
+static __global__ void __launch_bounds__(1024) dsv4_hc_mix_prepare(
+        dsv4_hc_mix_input in, float4 * streams, T * normed, int width, int offset, float eps, bool resident) {
+    __shared__ float partial[DSV4_HC][1024 / WARP_SIZE];
+    __shared__ float gains[DSV4_HC];
+    __shared__ float weights[WARP_SIZE];
+    __shared__ float gate;
+    const int t    = offset + blockIdx.y;
+    const int col  = threadIdx.x;
+    const int lane = col % WARP_SIZE;
+    const int w4   = width / 4;
+
+    float4 out = {};
+    if (streams) {
+        if (col < DSV4_HC) {
+            gains[col] = in.gain_scale * dsv4_hc_sigmoid(in.gains[t * in.gain_stride + col]);
+        }
+        if (col < in.slots) {
+            weights[col] = in.weights[t * in.slots + col];
+        }
+        if (col == 0 && in.slots) {
+            gate = dsv4_hc_sigmoid(in.gate[t]);
+        }
+        __syncthreads();
+        if (col < w4) {
+            out = in.block[t * w4 + col];
+            if (in.slots) {
+                // the sum order of moe_weighted_reduction, then add the gated shared expert after rounding
+                const int64_t row = int64_t(t) * in.slots * w4 + col;
+                const float4 e = dsv4_hc_load(in.experts, row, in.expert);
+                float4 sum = make_float4(e.x * weights[0], e.y * weights[0], e.z * weights[0], e.w * weights[0]);
+                for (int j = 1; j < in.slots; ++j) {
+                    const float4 x = dsv4_hc_load(in.experts, row + j * w4, in.expert);
+                    sum.x += x.x * weights[j];
+                    sum.y += x.y * weights[j];
+                    sum.z += x.z * weights[j];
+                    sum.w += x.w * weights[j];
+                }
+                out = make_float4(sum.x + __fmul_rn(out.x, gate), sum.y + __fmul_rn(out.y, gate),
+                                  sum.z + __fmul_rn(out.z, gate), sum.w + __fmul_rn(out.w, gate));
+            }
+        }
+    }
+
+    float4 values[DSV4_HC] = {};
+#pragma unroll
+    for (int s = 0; s < DSV4_HC; ++s) {
+        float sum = 0.0f;
+        if (col < w4) {
+            const int i = (t * DSV4_HC + s) * w4 + col;
+            float4 v = dsv4_hc_load(in.residual, i, in.input);
+            if (streams) {
+                const float g = gains[s];
+                v = make_float4(out.x * g + v.x, out.y * g + v.y, out.z * g + v.z, out.w * g + v.w);
+                if (in.output) {
+                    const nv_bfloat162 packed[2] = { __floats2bfloat162_rn(v.x, v.y), __floats2bfloat162_rn(v.z, v.w) };
+                    uint2 raw;
+                    memcpy(&raw, packed, sizeof(raw));
+                    ((uint2 *) streams)[i] = raw;
+                    v = dsv4_hc_unpack_bf16(raw);
+                } else {
+                    streams[i] = v;
+                }
+            }
+            values[s] = v;
+            // the contraction that rms_norm_f32 compiles to
+            sum = __fmaf_rn(v.w, v.w, __fmaf_rn(v.z, v.z, __fmaf_rn(v.x, v.x, __fmul_rn(v.y, v.y))));
+        }
+        sum = warp_reduce_sum(sum);
+        if (lane == 0) {
+            partial[s][col / WARP_SIZE] = sum;
+        }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int s = 0; s < DSV4_HC; ++s) {
+        const float sum = warp_reduce_sum(lane < int(blockDim.x) / WARP_SIZE ? partial[s][lane] : 0.0f);
+        if (col >= w4) {
+            continue;
+        }
+        const int row = blockIdx.y * DSV4_HC + s;
+        const float r = rsqrtf(sum / width + eps);
+        if (col == 0) {
+            in.inv_rms[row] = r;
+        }
+        const float4 v = values[s];
+        const float4 a = in.gamma[s * w4 + col];
+        const float4 x = make_float4(r * v.x * a.x, r * v.y * a.y, r * v.z * a.z, r * v.w * a.w);
+        if constexpr (std::is_same_v<T, float>) {
+            ((float4 *) normed)[row * w4 + col] = x;
+        } else if constexpr (std::is_same_v<T, block_q8_1_mmq>) {
+            const int k = s * width + col * 4;
+            dsv4_hc_quantize_d4(x, normed + (k / QK8_1_MMQ) * gridDim.y + blockIdx.y, k);
+        } else {
+            static_assert(std::is_same_v<T, nv_bfloat16>, "unsupported type");
+            const __align__(8) nv_bfloat162 packed[2] = { __floats2bfloat162_rn(x.x, x.y), __floats2bfloat162_rn(x.z, x.w) };
+            uint2 pair;
+            ggml_cuda_memcpy_1<sizeof(pair)>(&pair, packed);
+            uint2 * dst = (uint2 *) normed + row * w4 + col;
+            if (resident) {
+                *dst = pair;
+            } else {
+                __stcs(dst, pair);
+            }
+        }
+    }
+}
+
+// Scale all rank + DSV4_HC columns like the SCALE node and write the activation of the low columns.
+template <typename T>
+static __global__ void dsv4_hc_silu(float * scaled, T * dst, int rank, float scale) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    if (col >= rank) {
+        return;
+    }
+    const int i = row * (rank + DSV4_HC) + col;
+    const float x = scaled[i] * scale;
+    scaled[i] = x;
+    if (col < DSV4_HC) {
+        scaled[i + rank] *= scale;
+    }
+    dst[row * rank + col] = ggml_cuda_cast<T>(ggml_cuda_op_silu_single(x));
+}
+
+// Run the graph's matrix multiplication on count tokens of other buffers.
+static void dsv4_hc_mmq(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, void * x, float * dst, int count) {
+    ggml_tensor src = *mm->src[1];
+    ggml_tensor out = *mm;
+    src.ne[1] = out.ne[1] = count;
+    src.data = x;
+    out.data = dst;
+    ggml_cuda_mul_mat_q(ctx, mm->src[0], &src, nullptr, &out);
+}
+
+static __global__ void dsv4_hc_fold_q8(
+        const float4 * gate, const float4 * streams, const float4 * gamma,
+        const float * inv_rms, float4 * mixed, int width4, int n, float scale, bool compact) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+
+    const int row = i / width4;
+    const int col = i - row * width4;
+    float4 sum = {};
+#pragma unroll
+    for (int s = 0; s < DSV4_HC; ++s) {
+        const int j = (row * DSV4_HC + s) * width4 + col;
+        const float4 z = dsv4_hc_load(streams, j, compact);
+        const float4 v = __ldcs(gate + j);
+        const float4 w = gamma[s * width4 + col];
+        const float r = inv_rms[row * DSV4_HC + s];
+        sum.x += r * z.x * w.x * dsv4_hc_sigmoid(v.x);
+        sum.y += r * z.y * w.y * dsv4_hc_sigmoid(v.y);
+        sum.z += r * z.z * w.z * dsv4_hc_sigmoid(v.z);
+        sum.w += r * z.w * w.w * dsv4_hc_sigmoid(v.w);
+    }
+    __stcs(mixed + i, make_float4(scale * sum.x, scale * sum.y, scale * sum.z, scale * sum.w));
+}
+
+// BF16 up product of a 128-token x 32-column tile for all four streams, folded with the gates in registers.
+// Each warp owns all four gates for its eight output columns.
+static __global__ void __launch_bounds__(256, 2) dsv4_hc_fold(
+        const nv_bfloat16 * up, const nv_bfloat16 * lo, const float2 * streams, const float2 * gamma,
+        const float * inv_rms, float * mixed, int tokens, int width, int rank, float scale, bool compact) {
+#if defined(AMPERE_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE)
+    using namespace ggml_cuda_mma;
+    constexpr int stride = 16; // BF16 pairs
+    __shared__ uint4 storage[2][2][128][4];
+    const int tid  = threadIdx.x;
+    const int lane = tid % ggml_cuda_get_physical_warp_size();
+    const int warp = tid / ggml_cuda_get_physical_warp_size();
+    const int wm   = warp / 4;
+    const int wn   = warp % 4;
+
+    // Group up to eight token tiles to reuse one weight tile in L2.
+    const int linear = blockIdx.y * gridDim.x + blockIdx.x;
+    const int first  = linear / (8 * gridDim.x) * 8;
+    const int height = min(8, int(gridDim.y) - first);
+    const int local  = linear - first * gridDim.x;
+    const int row0   = (first + local % height) * 128;
+    const int col0   = local / height * 32;
+
+    auto stage = [&](int step) {
+        const int k = step * 32 + tid % 4 * 8;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int r = tid / 4 + i * 64;
+            const int j = (tid % 4) ^ ((r / 2) % 4);
+            // A padded row never contributes to another token or reaches the epilogue.
+            const int row = min(row0 + r, tokens - 1);
+            const int col = (r / 8 % 4) * width + col0 + (r / 32) * 8 + r % 8;
+            cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(&storage[0][step % 2][r][j]), lo + row * rank + k);
+            cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(&storage[1][step % 2][r][j]), up + col * rank + k);
+        }
+        cp_async_commit_group();
+    };
+
+    tile<16, 8, float> acc[4][DSV4_HC] = {};
+    stage(0);
+    for (int step = 0; step < rank / 32; ++step) {
+        if (step + 1 < rank / 32) {
+            stage(step + 1);
+            cp_async_wait_group<1>();
+        } else {
+            cp_async_wait_group<0>();
+        }
+        __syncthreads();
+
+        const nv_bfloat162 * a = (const nv_bfloat162 *) storage[0][step % 2];
+        const nv_bfloat162 * b = (const nv_bfloat162 *) storage[1][step % 2];
+#pragma unroll
+        for (int k = 0; k < stride; k += 8) {
+            tile<8, 8, nv_bfloat162> w[DSV4_HC];
+#pragma unroll
+            for (int s = 0; s < DSV4_HC; ++s) {
+                load_ldmatrix_swizzled<stride>(w[s], b, (wn * 32 + s * 8) * stride + k);
+            }
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                tile<16, 8, nv_bfloat162> x;
+                load_ldmatrix_swizzled<stride>(x, a, (wm * 64 + m * 16) * stride + k);
+#pragma unroll
+                for (int s = 0; s < DSV4_HC; ++s) {
+                    mma(acc[m][s], x, w[s]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int col = col0 + wn * 8 + lane % 4 * 2;
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = row0 + wm * 64 + m * 16 + lane / 4 + h * 8;
+            if (row >= tokens) {
+                continue;
+            }
+            float2 out = {};
+#pragma unroll
+            for (int s = 0; s < DSV4_HC; ++s) {
+                const int i = (row * DSV4_HC + s) * width + col;
+                // Recover the normalized stream from the stream and the factor of the down product.
+                const float2 z = compact ? __bfloat1622float2(((const nv_bfloat162 *) streams)[i / 2]) : __ldcs(streams + i / 2);
+                const float2 w = gamma[(s * width + col) / 2];
+                const float r = inv_rms[row * DSV4_HC + s];
+                const float2 x = make_float2(r * z.x * w.x, r * z.y * w.y);
+                const float * v = acc[m][s].x + 2 * h;
+                out.x = fmaf(x.x, dsv4_hc_sigmoid(v[0]), out.x);
+                out.y = fmaf(x.y, dsv4_hc_sigmoid(v[1]), out.y);
+            }
+            __stcs((float2 *) (mixed + row * width + col), make_float2(scale * out.x, scale * out.y));
+        }
+    }
+#else
+    GGML_UNUSED_VARS(up, lo, streams, gamma, inv_rms, mixed, tokens, width, rank, scale, compact);
+    NO_DEVICE_CODE;
+#endif
+}
+
+void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * gamma,
+        const ggml_tensor * down_mm, ggml_tensor * scaled, const ggml_tensor * up_mm, ggml_tensor * mixed,
+        const ggml_tensor * gains, float gain_scale, const ggml_cuda_dsv4_hc_moe * moe, bool expert, bool input, bool output) {
+    const ggml_tensor * streams = rms->src[0];
+    const ggml_tensor * down    = down_mm->src[0];
+    const ggml_tensor * up      = up_mm->src[0];
+    const int width  = streams->ne[0];
+    const int hw     = width * DSV4_HC;
+    const int tokens = streams->ne[2];
+    const int rank   = up->ne[0];
+    const auto & dev = ggml_cuda_info().devices[ctx.device];
+
+    cudaStream_t stream = ctx.stream();
+    const bool mmq = down->type == GGML_TYPE_Q8_0;
+    // Write the Q8_1 input of the down product directly if no 128-value block crosses two streams.
+    const bool d4 = mmq && width % QK8_1_MMQ == 0 && mmq_get_q8_1_ds_layout(down->type) == MMQ_Q8_1_DS_LAYOUT_D4;
+
+    // The down product takes all tokens in one call, so that MMQ and cuBLAS split K as for the MUL_MAT of the graph.
+    // Only the Q8_0 up product and its fold run in token waves, which keeps the F32 up result in L2.
+    static thread_local int l2_bytes[GGML_CUDA_MAX_DEVICES] = {};
+    if (l2_bytes[ctx.device] == 0) {
+        CUDA_CHECK(cudaDeviceGetAttribute(&l2_bytes[ctx.device], cudaDevAttrL2CacheSize, dev.physical_device));
+    }
+    const int l2 = l2_bytes[ctx.device];
+    const int64_t bytes_per_row = hw * sizeof(nv_bfloat16);
+    const int64_t rows = int64_t(l2) * 2 / 3 / bytes_per_row - 2 * rank;
+    const bool resident = rows >= tokens;
+    const bool waves = mmq && ggml_cuda_mul_mat_q_cols_independent(up);
+    const int wave = std::max(32, std::min(256, l2 / 16384));
+    const int batch = waves ? std::min(tokens, wave) : tokens;
+
+    const size_t elem_size = mmq ? sizeof(float) : sizeof(nv_bfloat16);
+    const size_t normed_size = d4 ? ggml_cuda_mul_mat_q_q8_1_size(down, tokens) : size_t(hw) * tokens * elem_size;
+    // The Q8_0 up product reuses the buffer of the normalized streams.
+    ggml_cuda_pool_alloc<char> xn(ctx.pool(), std::max(normed_size, size_t(hw) * batch * elem_size));
+    ggml_cuda_pool_alloc<char> act(ctx.pool(), size_t(rank) * batch * elem_size);
+    ggml_cuda_pool_alloc<float> inv_rms(ctx.pool(), size_t(DSV4_HC) * tokens);
+
+    dsv4_hc_mix_input in = {};
+    in.expert = expert;
+    in.input = input;
+    in.output = output;
+    in.inv_rms  = inv_rms.get();
+    in.residual = (const float4 *) (gains ? streams->src[1] : streams)->data;
+    in.gamma    = (const float4 *) gamma->data;
+    if (gains) {
+        in.block       = (const float4 *) streams->src[0]->data;
+        in.gains       = (const float *) gains->data;
+        in.gain_stride = gains->nb[1] / sizeof(float);
+        in.gain_scale  = gain_scale;
+    }
+    if (moe) {
+        GGML_ASSERT(gains && moe->experts->ne[1] <= WARP_SIZE);
+        in.block   = (const float4 *) moe->shared->data;
+        in.gate    = (const float *) moe->gate->data;
+        in.experts = (const float4 *) moe->experts->data;
+        in.weights = (const float *) moe->weights->data;
+        in.slots   = moe->experts->ne[1];
+    }
+    float4 * bank = gains ? (float4 *) streams->data : nullptr;
+    const float eps         = ggml_get_op_params_f32(rms, 0);
+    const float down_scale  = ggml_get_op_params_f32(scaled, 0);
+    const float mix_scale   = ggml_get_op_params_f32(mixed, 0);
+    const int   threads     = GGML_PAD(width / 4, WARP_SIZE);
+    const int   projection  = rank + DSV4_HC;
+    const float alpha       = 1.0f;
+    const float beta        = 0.0f;
+    const dim3 prep_blocks(1, tokens);
+    if (d4) {
+        dsv4_hc_mix_prepare<<<prep_blocks, threads, 0, stream>>>(in, bank, (block_q8_1_mmq *) xn.get(), width, 0, eps, resident);
+        CUDA_CHECK(cudaGetLastError());
+        ggml_cuda_mul_mat_q_q8_1(ctx, down, xn.get(), tokens, (float *) scaled->data);
+    } else if (mmq) {
+        dsv4_hc_mix_prepare<<<prep_blocks, threads, 0, stream>>>(in, bank, (float *) xn.get(), width, 0, eps, resident);
+        CUDA_CHECK(cudaGetLastError());
+        dsv4_hc_mmq(ctx, down_mm, xn.get(), (float *) scaled->data, tokens);
+    } else {
+        dsv4_hc_mix_prepare<<<prep_blocks, threads, 0, stream>>>(in, bank, (nv_bfloat16 *) xn.get(), width, 0, eps, resident);
+        CUDA_CHECK(cudaGetLastError());
+        CUBLAS_CHECK(cublasGemmEx(ctx.cublas_handle(), CUBLAS_OP_T, CUBLAS_OP_N,
+                    projection, tokens, hw, &alpha, down->data, CUDA_R_16BF, hw, xn.get(), CUDA_R_16BF, hw,
+                    &beta, scaled->data, CUDA_R_32F, projection, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+    for (int t = 0; t < tokens; t += batch) {
+        const int count = std::min(batch, tokens - t);
+        const dim3 low_blocks((rank + 255) / 256, count);
+        float * result = (float *) scaled->data + int64_t(t) * projection;
+        const float * r = inv_rms.get() + int64_t(t) * DSV4_HC;
+        if (mmq) {
+            dsv4_hc_silu<<<low_blocks, 256, 0, stream>>>(result, (float *) act.get(), rank, down_scale);
+            CUDA_CHECK(cudaGetLastError());
+            dsv4_hc_mmq(ctx, up_mm, act.get(), (float *) xn.get(), count);
+            const int n = count * width / 4;
+            dsv4_hc_fold_q8<<<(n + 255) / 256, 256, 0, stream>>>((const float4 *) xn.get(),
+                    (const float4 *) streams->data + int64_t(t) * hw / (output ? 8 : 4), in.gamma, r,
+                    (float4 *) mixed->data + int64_t(t) * width / 4, width / 4, n, mix_scale, output);
+        } else {
+            dsv4_hc_silu<<<low_blocks, 256, 0, stream>>>(result, (nv_bfloat16 *) act.get(), rank, down_scale);
+            CUDA_CHECK(cudaGetLastError());
+            const dim3 blocks(width / 32, (count + 127) / 128);
+            dsv4_hc_fold<<<blocks, 256, 0, stream>>>((const nv_bfloat16 *) up->data, (const nv_bfloat16 *) act.get(),
+                    (const float2 *) streams->data + int64_t(t) * hw / (output ? 4 : 2), (const float2 *) gamma->data,
+                    r, (float *) mixed->data + int64_t(t) * width, count, width, rank, mix_scale, output);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+#endif

@@ -1247,3 +1247,105 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm*tiles_nwaves);
     return tiles_efficiency_percent >= 90;
 }
+
+static int ggml_cuda_mmq_get_J_best_q8_1(const ggml_tensor * src0, const int64_t ncols, int * nthreads) {
+    const int    id    = ggml_cuda_get_device();
+    const int    cc    = ggml_cuda_info().devices[id].cc;
+    const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+    GGML_ASSERT(ggml_cuda_mmq_get_prec_src1(src0->type, GGML_PREC_Q8, cc) == GGML_PREC_Q8);
+    const int J = ggml_cuda_mmq_get_J_best(src0->type, ncols, ggml_cuda_mmq_needs_fallback(src0->ne[1]), cc, smpbo, GGML_PREC_Q8, nthreads);
+    GGML_ASSERT(J > 0);
+    return J;
+}
+
+size_t ggml_cuda_mul_mat_q_q8_1_size(const ggml_tensor * src0, const int64_t ncols) {
+    int nthreads = 0;
+    const int J = ggml_cuda_mmq_get_J_best_q8_1(src0, ncols, &nthreads);
+    return ncols * GGML_PAD(src0->ne[0], MATRIX_ROW_PADDING) * sizeof(block_q8_1) / QK8_1 + mmq_src1_padding(J, nthreads);
+}
+
+void ggml_cuda_mul_mat_q_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const void * src1_q8_1, const int64_t ncols, float * dst) {
+    GGML_ASSERT(ggml_is_matrix(src0) && src0->nb[0] == ggml_type_size(src0->type));
+    GGML_ASSERT(src0->ne[0] % MATRIX_ROW_PADDING == 0);
+
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t s01  = src0->nb[1] / ggml_type_size(src0->type);
+    const int64_t s12  = ncols * ne00 * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
+    const int     J    = ggml_cuda_mmq_get_J_best_q8_1(src0, ncols, nullptr);
+
+    const mmq_args args = {
+        (const char *) src0->data, src0->type, (const int *) src1_q8_1, nullptr, nullptr, dst, GGML_TYPE_F32, nullptr,
+        ne00, ne01, ncols, s01, ncols, ne01,
+        1, 1, ne01 * s01, s12, ne01 * ncols,
+        1, 1, ne01 * s01, s12, ne01 * ncols,
+        (ncols + J - 1) / J, J, {}};
+    ggml_cuda_mul_mat_q_switch_type(ctx, args, ctx.stream(), GGML_PREC_Q8);
+}
+
+bool ggml_cuda_mul_mat_q_cols_independent(const ggml_tensor * src0) {
+    const int       cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const bool      fallback  = ggml_cuda_mmq_needs_fallback(src0->ne[1]);
+    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, GGML_PREC_UNDEFINED, cc);
+    // Stream-K splits a tile only at multiples of K_vram.
+    for (int J = 8; J <= 128; J += 8) {
+        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(src0->type, J, fallback, cc, prec_src1);
+        if (config.type != GGML_TYPE_COUNT && config.stream_k && src0->ne[0] > config.K_vram) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ggml_cuda_mmq_splits_k(
+        const ggml_type type, const ggml_prec prec_requested, const int64_t ne00, const int64_t ne01, const int64_t ncols, const int64_t n_experts,
+        const int64_t n_expert_used, const int device) {
+    const int    cc    = ggml_cuda_info().devices[device].cc;
+    const int    nsm   = ggml_cuda_info().devices[device].nsm;
+    const size_t smpbo = ggml_cuda_info().devices[device].smpbo;
+
+    // Same tile width as ggml_cuda_mul_mat_q.
+    const bool      fallback  = ggml_cuda_mmq_needs_fallback(ne01);
+    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(type, prec_requested, cc);
+    const int64_t   nrows_y   = n_experts > 0 ? ncols*n_expert_used : ncols;
+    const int64_t   ncols_opt = n_experts > 0 ? (nrows_y + n_experts - 1)/n_experts : ncols;
+    const int       J         = ggml_cuda_mmq_get_J_best(type, ncols_opt, fallback, cc, smpbo, prec_src1);
+    if (J == 0) {
+        return true;
+    }
+    const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
+    if (!config.stream_k) {
+        return false;
+    }
+
+    // Same choice of kernel and grid as launch_mul_mat_q.
+    const int64_t ntiles_dst               = ((nrows_y + J - 1)/J + std::max<int64_t>(n_experts, 0)) * ((ne01 + config.I - 1)/config.I);
+    const int64_t tiles_nwaves             = (ntiles_dst + nsm - 1) / nsm;
+    const int64_t tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
+    const bool    multi_block_cu           = GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc);
+    const int64_t stream_k_blocks          = multi_block_cu ? nsm * config.occupancy : nsm;
+    const int64_t k_chunks                 = (ne00 + config.K_vram - 1) / config.K_vram;
+    if (multi_block_cu && (tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks || k_chunks <= config.occupancy * tiles_nwaves)) {
+        return false;
+    }
+    const int64_t nwork   = ntiles_dst * k_chunks;
+    int64_t       nblocks = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : std::min(stream_k_blocks, nwork);
+    if (multi_block_cu && ntiles_dst < nsm) {
+        nblocks = std::min<int64_t>(nwork, nsm * std::max(1, 512 / config.nthreads));
+    }
+
+    // Without a fixup every block gets whole tiles, else check the first K block of each block as mul_mat_q.
+    if (ntiles_dst % nblocks == 0) {
+        return false;
+    }
+    const int64_t blocks_per_ne00 = ne00 / ggml_blck_size(type);
+    const int64_t blocks_per_iter = config.K_vram / ggml_blck_size(type);
+    for (int64_t b = 1; b < nblocks; ++b) {
+        int64_t kbc = b*ntiles_dst*blocks_per_ne00 / nblocks;
+        kbc -= kbc % blocks_per_ne00 % blocks_per_iter;
+        if (kbc % blocks_per_ne00 != 0) {
+            return true;
+        }
+    }
+    return false;
+}

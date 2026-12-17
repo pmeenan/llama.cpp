@@ -3589,6 +3589,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            ggml_cuda_fusion_carry carry;
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -3642,7 +3643,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i, carry);
+                GGML_ASSERT(carry.expert_node < 0 || carry.expert_node > i + nodes_to_skip);
+                GGML_ASSERT(carry.hc_residual_node < 0 || carry.hc_residual_node > i + nodes_to_skip);
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -3687,6 +3690,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
 
+            GGML_ASSERT(carry.expert_node < 0 && carry.hc_residual_node < 0);
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
 
