@@ -47,6 +47,17 @@ Adapted from llmp `3c1be7502` under MIT (D-006) on top of `baf9d7375`. Kernel pa
 | `fattn_owner_range.cuh`, `fattn_owner_kernel.cuh`, `stateless_attn.cu`, ggml patch `0026-llmp-fattn-whole-tiles-sync.patch` | Trim fully masked tile ends for F32 queries with F16 K/V and preserve stream-K order (`gh555` range path). Pipeline D=512 halves when shared memory permits. |
 | Fork decoder mask implementation (`mask403`) | Fill F16 causal mask spans after verifying the cache holds a contiguous prefix for one sequence. |
 
+### Native prefill and MLA (Phase 1 big-win pass, Slice 4)
+
+Adapted from llmp `3c1be7502` on top of `31f6835e4`. Owner code is MIT on port (D-006). Kernel paths are relative to `src/kernels/ggml/`. Model quality and throughput still need qualification.
+
+| Source | Integration |
+| --- | --- |
+| `fa2_prefill.h`, `fa2_prefill_kernels.cu` | Classify mask tiles and run native MMA prefill for measured head, GQA and device tiers (`fa2-study`, `gf526`). Preserve Tri Dao's BSD-3-Clause notice in [LICENSE-flash-attention](../../licenses/LICENSE-flash-attention). D512 GQA16 uses the range path when eligible, with multiple query tiles per KV head. |
+| `fattn_mla_decode.cu`, `fattn_mma_mla.cu` | Split the latent F16 cache across blocks for single-row D576/V512 decode with 17 to 32 query heads and combine partial outputs (`mlasplit50`). |
+| `lower.cc`, `llmp_ops.h`, ggml patch `0026-llmp-fattn-whole-tiles-sync.patch` | Recheck the ordered causal tail on graph reuse, scan complete mask tiles and keep the full KV extent for the last partial tile (`mlafit382`). |
+| `src/components/mla.cc` | Reconstruct D256 prompt K/V from the F16 latent cache for eligible DeepSeek2 layers. Decode retains absorbed MLA (`mla-prefill`). |
+
 ## 1. llmp's carried ggml patches
 
 The original inventory covered 25 patches under `third_party/patches/ggml/`. The later llmp revision `3c1be7502` adds 0032, bringing the total to 26. The series replay and initial groups below refer to the original 25.

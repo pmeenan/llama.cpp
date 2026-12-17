@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include "llama-kv-cache.h"
+
 float llama_model_deepseek2::get_yarn_attn_factor(const llama_cparams & cparams) const {
     // [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]
     // mscale == mscale_all_dim in the HF configs (yarn_apply_mscale in modeling_deepseek_v2.py), so the cos/sin magnitude cancels out to 1.0
@@ -456,6 +458,24 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
     auto * inp_attn_kv = !is_mla ? build_attn_inp_kv() : nullptr;
     auto * inp_attn_k  =  is_mla ? build_attn_inp_k()  : nullptr;
 
+    // Expand one complete prompt only. Keep the latent cache for decode.
+    const bool expand_prompt = is_mla && cparams.flash_attn && cparams.offload_kqv && !cparams.training &&
+            !inp_attn_scale && !hdmd && loras->empty() && n_tokens > 1 &&
+            n_embd_head_qk_rope > 0 && n_embd_head_qk_nope > 0 &&
+            n_embd_head_k == n_embd_head_v && n_embd_head_k == 256 &&
+            n_embd_head_qk_nope + n_embd_head_v < 2LL * kv_lora_rank &&
+            n_head > 0 && n_head <= INT32_MAX / 4 / n_embd_head_k / n_tokens &&
+            inp_attn_k->self_attn_mask.raw->ne[0] == n_tokens &&
+            inp_attn_k->self_attn_mask.raw->ne[3] == 1 && !inp_attn_k->self_attn_mask.rows;
+
+    const auto can_expand = [&](const ggml_tensor * w) {
+        return w && (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_MXFP4 || w->type == GGML_TYPE_F16) &&
+                ggml_is_contiguous(w) && w->ne[0] > 0 && w->ne[1] > 0 &&
+                w->ne[0] <= INT32_MAX / 4 / n_head / w->ne[1] && w->ne[0] * w->ne[1] % 256 == 0 &&
+                !get_weight_scale(w) && !get_input_scale(w) &&
+                !prec_policy.prec_acc.count(w) && !prec_policy.prec_src1.count(w);
+    };
+
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     for (int il = 0; il < n_layer; ++il) {
@@ -531,7 +551,51 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
             kv_cmpr = build_norm(kv_cmpr, model.layers[il].attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
             cb(kv_cmpr, "kv_cmpr", il);
 
-            if (is_mla) {
+            const auto & layer = model.layers[il];
+            const auto dev = expand_prompt ? ggml_backend_dev_type(model.dev_layer(il)) : GGML_BACKEND_DEVICE_TYPE_CPU;
+            ggml_tensor * cache = expand_prompt && can_expand(layer.wk_b) && can_expand(layer.wv_b) &&
+                    (dev == GGML_BACKEND_DEVICE_TYPE_GPU || dev == GGML_BACKEND_DEVICE_TYPE_IGPU) ?
+                    inp_attn_k->mctx->get_k(ctx0, il) : nullptr;
+            if (cache && cache->type == GGML_TYPE_F16 && cache->ne[1] == 1 && cache->ne[3] == 1) {
+                ggml_tensor * Qcur = ggml_rope_set_offset(build_rope(q, inp_pos, il), n_embd_head_qk_nope);
+                ggml_tensor * Kcur = ggml_concat(ctx0, ggml_reshape_3d(ctx0, kv_cmpr, kv_lora_rank, 1, n_tokens), k_pe, 0);
+                ggml_build_forward_expand(gf, Qcur);
+                ggml_build_forward_expand(gf, inp_attn_k->mctx->cpy_k(ctx0, Kcur, inp_attn_k->get_k_idxs(), il));
+
+                // Read the stored rows in mask order, including any permutation by the cache.
+                ggml_tensor * latent = ggml_view_2d(ctx0, cache, kv_lora_rank, n_tokens, cache->nb[2], 0);
+                latent = ggml_cast(ctx0, latent, GGML_TYPE_F32);
+                ggml_tensor * rope = ggml_view_3d(ctx0, cache, n_embd_head_qk_rope, 1, n_tokens,
+                        cache->nb[1], cache->nb[2], ggml_row_size(cache->type, kv_lora_rank));
+
+                // GET_ROWS decodes a full head at a time, so even a short MXFP4 row covers full super-blocks.
+                ggml_tensor * ids = nullptr;
+                const auto dense = [&](ggml_tensor * w) {
+                    if (w->type == GGML_TYPE_F16) {
+                        return w;
+                    }
+                    if (!ids) {
+                        ids = ggml_cast(ctx0, ggml_arange(ctx0, 0, (float) n_head, 1), GGML_TYPE_I32);
+                    }
+                    ggml_tensor * heads = ggml_reshape_2d(ctx0, w, w->ne[0] * w->ne[1], n_head);
+                    ggml_tensor * decoded = ggml_cast(ctx0, ggml_get_rows(ctx0, heads, ids), GGML_TYPE_F16);
+                    return ggml_reshape_3d(ctx0, decoded, w->ne[0], w->ne[1], n_head);
+                };
+                ggml_tensor * wk = ggml_cont(ctx0, ggml_transpose(ctx0, dense(layer.wk_b)));
+                wk = ggml_reshape_2d(ctx0, wk, kv_lora_rank, n_embd_head_qk_nope * n_head);
+                ggml_tensor * wv = ggml_reshape_2d(ctx0, dense(layer.wv_b), kv_lora_rank, n_embd_head_v * n_head);
+
+                ggml_tensor * k = ggml_cast(ctx0, build_lora_mm(wk, latent), GGML_TYPE_F16);
+                ggml_tensor * v = ggml_cast(ctx0, build_lora_mm(wv, latent), GGML_TYPE_F16);
+                k = ggml_reshape_3d(ctx0, k, n_embd_head_qk_nope, n_head, n_tokens);
+                v = ggml_reshape_3d(ctx0, v, n_embd_head_v, n_head, n_tokens);
+                k = ggml_concat(ctx0, k, ggml_repeat_4d(ctx0, rope, n_embd_head_qk_rope, n_head, n_tokens, 1), 0);
+                cb(k, "mla_expanded_k", il);
+                cur = build_attn_mha(Qcur, k, v, inp_attn_k->self_attn_mask.raw, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+                cb(cur, "kqv_out", il);
+                cur = build_lora_mm(layer.wo, cur);
+            } else if (is_mla) {
                 // split into {n_embd_head_qk_nope, n_head, n_tokens}
                 ggml_tensor * q_nope = ggml_view_3d(ctx0, q, n_embd_head_qk_nope, n_head, n_tokens,
                                                     q->nb[1], q->nb[2], 0);

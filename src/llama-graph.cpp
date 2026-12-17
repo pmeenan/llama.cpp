@@ -820,10 +820,15 @@ void llm_graph_input_attn_k::set_input(const llama_ubatch * ubatch) {
     mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
 }
 
+bool llm_graph_input_attn_k::use_causal_tail(const llama_ubatch & ubatch, const llama_cparams & params) const {
+    return ubatch.n_tokens >= 1024 && params.flash_attn && params.causal_attn && !params.training &&
+        !hparams.use_alibi && hparams.f_max_alibi_bias == 0.0f && mctx->type_k() == GGML_TYPE_F16 && mctx->has_ordered_tail(ubatch);
+}
+
 bool llm_graph_input_attn_k::can_reuse(const llm_graph_params & params) {
     mctx = static_cast<const llama_kv_cache_context *>(params.mctx);
 
-    return can_reuse_impl(params);
+    return can_reuse_impl(params) && causal_tail == use_causal_tail(params.ubatch, params.cparams);
 }
 
 bool llm_graph_input_attn_k::can_reuse_impl(const llm_graph_params & params) {
@@ -3253,7 +3258,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+                bool   causal_tail) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3298,6 +3304,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         } else {
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+
+            // Private FLASH_ATTN_EXT word 9 hints at the schedule only. The kernel still reads the mask.
+            if (causal_tail && kq_mask && !kq_mask->view_src &&
+                    q->ne[1] == n_tokens && kq_mask->ne[0] == k->ne[1] && kq_mask->ne[1] == n_tokens &&
+                    kq_mask->ne[2] == 1 && kq_mask->ne[3] == 1) {
+                cur->op_params[9] = 1;
+            }
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
@@ -3654,6 +3667,7 @@ llm_graph_input_attn_k * llm_graph_context::build_attn_inp_k() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
 
     auto inp = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
+    inp->causal_tail = inp->use_causal_tail(ubatch, cparams);
 
     return (llm_graph_input_attn_k *) res->add_input(std::move(inp));
 }
@@ -3693,7 +3707,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+            nullptr, nullptr, inp->causal_tail && !inp->self_attn_mask.block_uniform);
     cb(cur, "kqv_out", il);
 
     if (wo) {

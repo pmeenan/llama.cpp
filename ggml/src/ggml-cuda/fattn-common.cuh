@@ -1094,7 +1094,7 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
-        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const uint3 ne33, const int64_t s33) {
+        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t n_full_tiles, const int64_t s31, const uint3 ne33, const int64_t s33) {
     const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
     int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
 
@@ -1111,6 +1111,14 @@ static __global__ void flash_attn_mask_to_KV_max(
     }
     ggml_cuda_pdl_sync();
     __syncthreads();
+
+    // An unpadded final tile has fewer than ncols1 mask rows. Keep its full KV range.
+    if (jt >= n_full_tiles) {
+        if (tid == 0) {
+            KV_max[sequence*ne31 + jt] = ne30 * FATTN_KQ_STRIDE;
+        }
+        return;
+    }
 
     int KV_max_sj = (ne30 - 1) * FATTN_KQ_STRIDE;
     for (; KV_max_sj >= 0; KV_max_sj -= FATTN_KQ_STRIDE) {
@@ -1575,11 +1583,19 @@ void launch_fattn(
     const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
     const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
 
-    // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
-    // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
-    //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
-    // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+    // The full tiles of an ordered causal tail skip at least n_full*(n_full - stride)/2 query-key pairs.
+    // Charge a partial tile in full and require a saving of at least a quarter of the work.
+    const int64_t n_full = Q->ne[1] - Q->ne[1] % ncols1;
+    const bool causal_mla = stream_k && ncols2 > 1 && !async_kv_preload && V_is_K_view && K->ne[0] > DV &&
+        Q->ne[1] >= 1024 && Q->ne[3] == 1 && !kv_rows && ggml_get_op_params_i32(KQV, 9) == 1 &&
+        mask && !mask->view_src && mask->ne[0] == n_kv_cols && mask->ne[1] == Q->ne[1] && mask->ne[3] == 1 && ggml_get_op_params_f32(KQV, 1) == 0.0f &&
+        K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && ampere_mma_available(cc) &&
+        Q->ne[1] <= n_kv_cols && n_kv_cols <= INT32_MAX &&
+        2*n_full*(n_full - FATTN_KQ_STRIDE) >= int64_t(ntiles_x)*ncols1*n_kv_cols;
+
+    // Scan complete mask tiles as before. Only causal MLA can add an unpadded final tile.
+    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 &&
+        (mask->ne[1]/ncols1 >= ntiles_x || causal_mla) &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     const auto launch_KV_max = [&]() {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -1592,7 +1608,7 @@ void launch_fattn(
 
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
+            (const half2 *) mask->data, KV_max.ptr, iter_k, mask->ne[1]/ncols1, s31, init_fastdiv_values(mask->ne[3]), s33);
         CUDA_CHECK(cudaGetLastError());
     };
     if (scan_mask) {
@@ -1623,11 +1639,11 @@ void launch_fattn(
         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
         const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
 
-        auto should_use_stream_k = [prefer_whole_tiles](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
-            const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
-            const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
+        auto should_use_stream_k = [prefer_whole_tiles, use_causal_mla = causal_mla && scan_mask](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
+            const int64_t tiles_nwaves         = (int64_t(ntiles_dst) + max_blocks - 1) / max_blocks;
+            const int tiles_efficiency_percent = 100LL * ntiles_dst / (max_blocks*tiles_nwaves);
 
-            if (prefer_whole_tiles && tiles_efficiency_percent >= 75) {
+            if ((prefer_whole_tiles || (use_causal_mla && tiles_nwaves >= 2)) && tiles_efficiency_percent >= 75) {
                 return false;
             }
             if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) {
@@ -1703,7 +1719,7 @@ void launch_fattn(
 
     // The range kernels skip fully masked K/V blocks at both ends of a tile and keep the stream-K partition and K/V order.
     // Split tiles add up to one tile of work per block, so require 4 tiles per block if stream-K splits tiles.
-    const bool scan_range = run_range && Q->type == GGML_TYPE_F32 && stream_k && !use_sparse && Q->ne[3] == 1 && Q->ne[2] == K->ne[2]*ncols2 && K->ne[3] == 1 &&
+    const bool scan_range = run_range && Q->type == GGML_TYPE_F32 && stream_k && !use_sparse && Q->ne[3] == 1 && gqa_ratio % ncols2 == 0 && K->ne[3] == 1 &&
         Q->ne[1] >= 1024 && Q->ne[1] <= n_kv_cols && n_kv_cols % FATTN_KQ_STRIDE == 0 &&
         !kv_rows && !sinks && !ggml_flash_attn_ext_has_bias(dst) && mask && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
         mask->ne[0] == n_kv_cols && mask->ne[1] >= Q->ne[1] && ggml_is_contiguous(mask) && ggml_cuda_is_aligned(mask, 16) &&

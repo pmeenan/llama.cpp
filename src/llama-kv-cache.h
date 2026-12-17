@@ -432,6 +432,8 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    bool has_ordered_tail(const llama_ubatch & ubatch) const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 

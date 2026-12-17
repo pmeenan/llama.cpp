@@ -481,6 +481,8 @@ public:
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
 
     llm_attn_mask self_attn_mask;
+    bool causal_tail = false;
+    bool use_causal_tail(const llama_ubatch & ubatch, const llama_cparams & params) const;
 
     const llama_hparams hparams;
     const llama_cparams cparams;
@@ -1386,7 +1388,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+                   bool   causal_tail = false) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

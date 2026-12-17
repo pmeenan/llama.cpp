@@ -11916,6 +11916,30 @@ struct test_flash_attn_ext : public test_case {
     }
 };
 
+struct test_flash_attn_ext_mla_decode : public test_flash_attn_ext {
+    test_flash_attn_ext_mla_decode(int64_t gqa, int64_t n_seq, int64_t kv)
+        : test_flash_attn_ext(576, 512, 1, {gqa, n_seq}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, true) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",mla_decode";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(m), ggml_fp32_to_fp16(-INFINITY));
+
+        // For multiple streams, vary the visible prefix and mask the last stream.
+        for (int64_t seq = 0; seq < nr23[1]; ++seq) {
+            const int64_t visible = nr23[1] == 1 ? kv : (kv - 1)*(nr23[1] - seq - 1)/(nr23[1] - 1);
+            for (int64_t i = 0; i < visible; ++i) {
+                data[seq*kv + i] = ggml_fp32_to_fp16(0.125f*((i + 3*seq)%13 - 6));
+            }
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
 struct test_flash_attn_ext_swa : public test_flash_attn_ext {
     const int64_t n_swa;
     const int64_t pos_shift;
@@ -12031,6 +12055,37 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     void initialize_tensors(ggml_context * ctx) override {
         test_flash_attn_ext::initialize_tensors(ctx);
         init_tensor_uniform(ggml_get_tensor(ctx, "q"), -(float) q_range, (float) q_range);
+    }
+};
+
+struct test_flash_attn_ext_causal_tail : public test_flash_attn_ext {
+    const bool causal_tail;
+
+    test_flash_attn_ext_causal_tail(int64_t dk, int64_t dv, int64_t kv_heads, int64_t gqa, int64_t kv, int64_t nb, bool causal_tail)
+        : test_flash_attn_ext(dk, dv, kv_heads, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16,
+                              {0, 2, 1, 3}, false, dk != dv), causal_tail(causal_tail) {
+        GGML_ASSERT(nb <= kv);
+    }
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + "," + VAR_TO_STR(causal_tail);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_flash_attn_ext::build_graph(ctx);
+        out->op_params[9] = causal_tail;
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(m), ggml_fp32_to_fp16(-INFINITY));
+        for (int64_t iq = 0; iq < nb; ++iq) {
+            const int64_t visible = causal_tail ? kv - nb + iq + 1 : kv;
+            std::fill_n(data.begin() + iq*kv, visible, ggml_fp32_to_fp16(0.0f));
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
     }
 };
 
@@ -17387,6 +17442,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {8, 1}, 4096,  24, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1}, 4096,  24, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false));
 
+    for (int gqa : {16, 17, 20, 31, 32, 33, 48, 64, 128}) {
+        test_cases.emplace_back(new test_flash_attn_ext_mla_decode(gqa, 1, 1280));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_mla_decode(20, 2, 2304));
+    test_cases.emplace_back(new test_flash_attn_ext_mla_decode(20, 4, 2304));
+    test_cases.emplace_back(new test_flash_attn_ext_mla_decode(20, 1, 8192));
+    test_cases.emplace_back(new test_flash_attn_ext_mask_shared(576, 512, 1, {20, 2}, 1280, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 1280, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 1280, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {32, 1}, 1280, 1, true, true,  0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {32, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, true, 512));
+
     // Sparse mask hint: supported decode/prefill layouts and dense fallbacks.
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 2}, 4096, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  768));
@@ -17496,6 +17563,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2560, 4,  512, 129, true));
     }
     test_cases.emplace_back(new test_flash_attn_ext_swa(2, 6, 2048, 8, 512, 129));
+
+    // Query counts on both sides of the prefill thresholds, including a partial query tile.
+    for (int nb : {127, 128, 1023, 1024}) {
+        test_cases.emplace_back(new test_flash_attn_ext_swa(1, 1, 1024, nb, 1024, 0, false, GGML_TYPE_F16, 256));
+    }
+    for (int gqa : {2, 8}) {
+        for (int nb : {255, 256, 257}) {
+            test_cases.emplace_back(new test_flash_attn_ext_swa(1, gqa, 512, nb, 129, 0, false, GGML_TYPE_F16, 256));
+        }
+    }
+    for (int gqa : {1, 2, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext_swa(1, gqa, 256, 128, 256, 0, false, GGML_TYPE_F16, 512));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_swa(1, 8, 256, 127, 256, 0, false, GGML_TYPE_F16, 512));
+
+    // Two query tiles per KV head must reuse the same K and V in the range kernel.
+    test_cases.emplace_back(new test_flash_attn_ext_swa(2, 16, 1280, 1280, 256, 0, false, GGML_TYPE_F16, 512));
 
     // Causal, windowed and rotated masks, including a short batch below the range threshold.
     for (int d : {256, 512}) {
@@ -17701,6 +17785,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {4, 1}, 512, 3, true, true, 8, 10, GGML_PREC_F32,
         GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 4));
+
+    // A causal right edge and a fully visible mask with the same physical layout.
+    for (bool causal_tail : {false, true}) {
+        test_cases.emplace_back(new test_flash_attn_ext_causal_tail(576, 512, 1, 20, 1024, 1024, causal_tail));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_causal_tail(320, 256, 1, 32, 1280, 1025, true));
+    test_cases.emplace_back(new test_flash_attn_ext_causal_tail(576, 512, 1, 16, 1280, 1025, true));
+    // Partial last tiles on either side of the work threshold and a head size without MLA.
+    test_cases.emplace_back(new test_flash_attn_ext_causal_tail(576, 512, 1, 4, 2048, 1297, true));
+    test_cases.emplace_back(new test_flash_attn_ext_causal_tail(576, 512, 1, 4, 1280, 1265, true));
+    test_cases.emplace_back(new test_flash_attn_ext_causal_tail(576, 512, 1, 4, 2048, 1281, true));
+    test_cases.emplace_back(new test_flash_attn_ext_causal_tail(128, 128, 1, 4, 1280, 1265, true));
 
     // FLASH_ATTN_EXT: large logits
     test_cases.emplace_back(new test_flash_attn_ext_large_logits( 64,  64, 16, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));

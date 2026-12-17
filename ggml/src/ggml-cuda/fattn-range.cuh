@@ -54,7 +54,7 @@ template<int D, int ncols1, int ncols2, bool pipe>
 __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(D, D, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(D, D, ncols1*ncols2))
 static __global__ void flash_attn_range(
         const float2 * q, const half2 * k, const half2 * v, const half * mask, const int2 * bounds,
-        float2 * dst, float2 * meta, const float scale, const uint3 rows, const int heads,
+        float2 * dst, float2 * meta, const float scale, const uint3 rows, const int heads, const int groups_per_kv,
         const int iter_j, const int iter_k, const int work, const int parts,
         const int sq1, const int sq2, const int sk1, const int sk2, const int sv1, const int sv2) {
 #if defined(AMPERE_MMA_AVAILABLE)
@@ -121,10 +121,11 @@ static __global__ void flash_attn_range(
 
     const int offset = base*batch;
     const int hq = h*ncols2;
+    const int hk = h/groups_per_kv;
     const auto run = [&](auto needs_fixup, auto is_fixup) {
         flash_attn_ext_f16_process_tile<D, D, ncols1, ncols2, nwarps, false, false, false,
             decltype(needs_fixup)::value, decltype(is_fixup)::value, half2, half2, pipe>(
-            q + sq2*hq, k + sk2*h + sk1*offset, v + sv2*h + sv1*offset, mask + offset, nullptr, nullptr,
+            q + sq2*hq, k + sk2*hk + sk1*offset, v + sv2*hk + sv1*offset, mask + offset, nullptr, nullptr,
             dst + hq*(D/2), meta, scale, 1.0f, 0.0f, rows, heads, ncols2, size*batch,
             sq1, sq2, sk1, sv1, iter_k*batch, jt, 0, kb0, kb0 + len, size);
     };
@@ -136,7 +137,7 @@ static __global__ void flash_attn_range(
         run(std::false_type{}, std::true_type{});
     }
 #else
-    GGML_UNUSED_VARS(q, k, v, mask, bounds, dst, meta, scale, rows, heads, iter_j, iter_k, work, parts, sq1, sq2, sk1, sk2, sv1, sv2);
+    GGML_UNUSED_VARS(q, k, v, mask, bounds, dst, meta, scale, rows, heads, groups_per_kv, iter_j, iter_k, work, parts, sq1, sq2, sk1, sk2, sv1, sv2);
     NO_DEVICE_CODE;
 #endif
 }
@@ -151,7 +152,8 @@ static void launch_fattn_range(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     constexpr int groups = 4;
     const int iter_k = k->ne[1]/batch;
     const int iter_j = (q->ne[1] + ncols1 - 1)/ncols1;
-    const int tiles = iter_j*k->ne[2];
+    const int groups_per_kv = q->ne[2]/k->ne[2]/ncols2;
+    const int tiles = iter_j*k->ne[2]*groups_per_kv;
     ggml_cuda_pool_alloc<int2> bounds(ctx.pool(), iter_j);
 
     const ggml_cuda_kernel_launch_params scan(dim3(iter_j), dim3(WARP_SIZE, 2*groups), 0, ctx.stream());
@@ -165,7 +167,7 @@ static void launch_fattn_range(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     ggml_cuda_kernel_launch(flash_attn_range<D, ncols1, ncols2, pipe>, params,
         static_cast<const float2 *>(q->data), static_cast<const half2 *>(k->data),
         static_cast<const half2 *>(v->data), static_cast<const half *>(mask->data), bounds.get(), static_cast<float2 *>(dst->data),
-        meta, ggml_get_op_params_f32(dst, 0), init_fastdiv_values(q->ne[1]), int(q->ne[2]), iter_j, iter_k, tiles*iter_k, parts,
+        meta, ggml_get_op_params_f32(dst, 0), init_fastdiv_values(q->ne[1]), int(q->ne[2]), groups_per_kv, iter_j, iter_k, tiles*iter_k, parts,
         int(q->nb[1]/sizeof(float2)), int(q->nb[2]/sizeof(float2)), int(k->nb[1]/sizeof(half2)), int(k->nb[2]/sizeof(half2)),
         int(v->nb[1]/sizeof(half2)), int(v->nb[2]/sizeof(half2)));
 }

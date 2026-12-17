@@ -3245,6 +3245,27 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+bool llama_kv_cache_context::has_ordered_tail(const llama_ubatch & ubatch) const {
+    if (ubatch.n_tokens < 2 || ubatch.n_seqs_unq != 1 || !ubatch.pos ||
+            i_cur >= ubatches.size() || i_cur >= sinfos.size() || ubatch.pos != ubatches[i_cur].pos) {
+        return false;
+    }
+
+    // Later queries must occupy the last columns of the physical mask in position order.
+    const auto & slot = sinfos[i_cur];
+    if (slot.n_stream() != 1 || slot.empty() || slot.size() != ubatch.n_tokens ||
+            int64_t(slot.idxs[0].back()) + 1 != n_kv || !slot.is_contiguous()) {
+        return false;
+    }
+
+    for (uint32_t i = 1; i < ubatch.n_tokens; ++i) {
+        if (ubatch.pos[i] <= ubatch.pos[i - 1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }
