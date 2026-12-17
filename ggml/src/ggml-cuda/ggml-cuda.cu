@@ -2766,7 +2766,7 @@ static void ggml_cuda_op_mul_mat_scale_impl(ggml_backend_cuda_context & ctx, ggm
     CUDA_CHECK(cudaGetLastError());
 }
 
-static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     switch (dst->type) {
         case GGML_TYPE_F32:
             ggml_cuda_op_mul_mat_scale_impl<GGML_TYPE_F32>(ctx, dst);

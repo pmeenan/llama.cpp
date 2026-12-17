@@ -225,8 +225,35 @@ int main() {
             return sinfo.head();
         };
 
+        // Query a padded prefix out of order, then repeat after another sequence occupies the padding.
+        const auto check_mask = [&]() {
+            llama_seq_id id = 0;
+            llama_seq_id * ids[] = { &id, &id, &id };
+            llama_pos pos[] = { 7, 0, 3 };
+            llama_ubatch ubatch = {};
+            ubatch.n_tokens = ubatch.n_seq_tokens = 3;
+            ubatch.n_seqs = ubatch.n_seqs_unq = ubatch.n_pos = 1;
+            ubatch.seq_id = ids;
+            ubatch.pos = pos;
+
+            ggml_context_ptr ctx(ggml_init({ 4096, nullptr, true }));
+            llm_attn_mask mask = {};
+            mask.raw = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 32, 3);
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+            GGML_ASSERT(buf);
+            ggml_backend_buffer_clear(buf.get(), 0x55);
+            kv.set_input_attn_mask(mask, &ubatch, true);
+            for (int q = 0; q < 3; ++q) {
+                for (int k = 0; k < 32; ++k) {
+                    GGML_ASSERT(static_cast<const ggml_fp16_t *>(mask.raw->data)[q*32 + k] == ggml_fp32_to_fp16(k <= pos[q] ? 0.0f : -INFINITY));
+                }
+            }
+        };
+
         GGML_ASSERT(add(0, 0, 8) == 0);
+        check_mask();
         GGML_ASSERT(add(1, 0, 4) == 8);
+        check_mask();
 
         // the tail of sequence 0, the other sequence keeps its cells
         GGML_ASSERT(kv.seq_rm(0, 5, -1));

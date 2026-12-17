@@ -1126,6 +1126,7 @@ static __device__ __forceinline__ void mmq_get_tile_indices(
 
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 // force_tiling lets the host use the native tiled path for configs that normally use Stream-K.
+// With force_tiling, column_group > 0 selects a 1D grid of expert tiles in column groups, see launch_mul_mat_q.
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, mmq_iter_order iter_order = MMQ_ITER_ORDER_IWZJ>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
@@ -1137,7 +1138,7 @@ static __global__ void mul_mat_q(
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const uint3 ntj, const uint3 ntizw, const ggml_type type_dst, const int q8_layout) {
+        const uint3 ntj, const uint3 ntizw, const ggml_type type_dst, const int q8_layout, const int column_group) {
 
 #ifdef TURING_MMA_AVAILABLE
     constexpr bool fusion_available = true;
@@ -1198,12 +1199,21 @@ static __global__ void mul_mat_q(
         int       zt = tmp2.y;
 #if defined(GGML_USE_HIP)
         // Row tiles innermost for MoE, see launch_mul_mat_q.
-        const int jt = ids_dst ? blockIdx.y : blockIdx.x;
-        const int it = ids_dst ? blockIdx.x : blockIdx.y;
+        int jt = ids_dst ? blockIdx.y : blockIdx.x;
+        int it = ids_dst ? blockIdx.x : blockIdx.y;
 #else
-        const int jt = blockIdx.x;
-        const int it = blockIdx.y;
+        int jt = blockIdx.x;
+        int it = blockIdx.y;
 #endif // defined(GGML_USE_HIP)
+        if (force_tiling && column_group > 0) {
+            // All row tiles of column_group entries of the tile list, then the next entries.
+            const int span  = column_group*int(nti);
+            const int first = blockIdx.x / span * column_group;
+            const int width = min(column_group, int(ntj.z) - first);
+            const int r     = blockIdx.x % span;
+            it = r / width;
+            jt = first + r % width;
+        }
 
         // Defaults for regular matrix multiplication:
         int col_low        = jt*J;
@@ -1585,6 +1595,14 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
 }
 
+// About one expert's entries of the tile list of an expert product, see mm_ids_helper, or 0 for a single group.
+// The list has ntj - nexperts entries at the seams of the expert-sorted columns, then one entry per expert.
+static int mmq_get_expert_column_group(const int64_t ntj, const int64_t nexperts) {
+    const int64_t nseams = std::max(ntj - nexperts, int64_t(0));
+    const int64_t group  = std::max((nseams + nexperts - 1) / nexperts, int64_t(1));
+    return group < ntj ? int(group) : 0;
+}
+
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
 static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
@@ -1634,7 +1652,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd, make_uint3(0, 0, 0), args.type_dst, args.q8_layout);
+             ntj_fd, make_uint3(0, 0, 0), args.type_dst, args.q8_layout, 0);
         return;
     }
 
@@ -1654,16 +1672,22 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         (tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
          k_chunks <= config.occupancy * tiles_nwaves);
 
-    if (force_tiling) {
-        GGML_ASSERT(nti <= 65535);
+    // With full waves on NVIDIA, stream-k gives each block one whole tile. Expert products with at least 64 columns then use
+    // tiling instead, in column groups: the src1 tiles of a group stay in L2 while all its row tiles use them.
+    const int column_group = J >= 64 && args.ids_dst && GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 && ntzw == 1 ?
+        mmq_get_expert_column_group(args.ntj, args.nchannels_x) : 0;
+
+    if (force_tiling || column_group > 0) {
+        GGML_ASSERT(column_group > 0 || nti <= 65535);
+        const dim3 block_nums = column_group > 0 ? dim3(ntiles_dst, 1, 1) : block_nums_xy_tiling;
         CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true>), nbytes_shared);
-        mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+        mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums, block_dims, nbytes_shared, stream>>>
             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd, make_uint3(0, 0, 0), args.type_dst, args.q8_layout);
+             ntj_fd, make_uint3(0, 0, 0), args.type_dst, args.q8_layout, column_group);
         return;
     }
 
@@ -1714,7 +1738,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntj_fd, ntizw_fd, args.type_dst, args.q8_layout);
+         ntj_fd, ntizw_fd, args.type_dst, args.q8_layout, 0);
 
     if (!fixup_needed) {
         return;
@@ -1857,6 +1881,8 @@ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion = nullptr, ggml_tensor * down = nullptr);
+
+bool ggml_cuda_mxfp4_geglu(ggml_backend_cuda_context & ctx, const ggml_tensor * merged, ggml_tensor * dst);
 
 bool ggml_cuda_mmq_can_pack_glu(const ggml_backend_cuda_context & ctx, const ggml_tensor * down);
 

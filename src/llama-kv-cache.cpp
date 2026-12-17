@@ -1713,6 +1713,36 @@ struct args_set_input_attn_mask {
     bool block_uniform;
 };
 
+// A dense prefix in position order gives each causal query one visible span.
+static bool fill_mask_spans(const args_set_input_attn_mask & args, ggml_fp16_t * dst) {
+    const auto & ubatch = *args.ubatch;
+    if (!ubatch.n_tokens || ubatch.n_tokens != args.n_tps || args.rows || args.block_uniform ||
+            args.n_stream != 1 || ubatch.n_seqs_unq != 1 || args.n_swa) {
+        return false;
+    }
+
+    const llama_seq_id id = ubatch.seq_id[0][0];
+    const auto & cells = args.v_cells.at(args.seq_to_stream[id]);
+    const uint32_t n = cells.used_max_p1();
+    if (n > args.n_kv || cells.get_used() != n) {
+        return false;
+    }
+    for (uint32_t j = 0; j < n; ++j) {
+        if (cells.pos_get(j) != (llama_pos) j || !cells.seq_has(j, id)) {
+            return false;
+        }
+    }
+
+    const auto drop = llama_cast<ggml_fp16_t>(-INFINITY);
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        const int64_t hi = std::clamp<int64_t>(int64_t(ubatch.pos[i]) + 1, 0, n);
+        memset(dst, 0, hi*sizeof(*dst));
+        std::fill(dst + hi, dst + args.n_kv, drop);
+        dst += args.n_kv;
+    }
+    return true;
+}
+
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
 static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data) {
   //const auto & hparams = args.hparams;
@@ -1981,7 +2011,10 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         };
 
         if (dst->type == GGML_TYPE_F16) {
-            set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
+            if (!causal_attn || swa_type != LLAMA_SWA_TYPE_NONE || hparams.use_alibi || ubatch->is_pos_2d() ||
+                    !fill_mask_spans(args, (ggml_fp16_t *) dst->data)) {
+                set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
+            }
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
         }

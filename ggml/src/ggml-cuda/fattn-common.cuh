@@ -1402,12 +1402,15 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
 }
 
+using fattn_range_t = void (*)(ggml_backend_cuda_context &, ggml_tensor *, dim3, size_t, int, float2 *);
+
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
     const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
+    const int warp_size = WARP_SIZE, const bool async_kv_preload = false,
+    const fattn_range_t run_range = nullptr, const size_t range_smem = 0
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1578,21 +1581,26 @@ void launch_fattn(
     // The scan reads ncols1 mask rows per tile, including the last tile.
     const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
-    if (scan_mask) {
+    const auto launch_KV_max = [&]() {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
 
         const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
         const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
 
-        const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
         const int iter_k = n_kv_cols / FATTN_KQ_STRIDE;
 
-        KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
             (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
         CUDA_CHECK(cudaGetLastError());
+    };
+    if (scan_mask) {
+        // allocate before dst_tmp/dst_tmp_meta to preserve LIFO pool free order if launch_KV_max runs on fallback
+        KV_max.alloc(ntiles_x*Q->ne[3]);
+        if (!run_range) {
+            launch_KV_max();
+        }
     }
 
     // K/V are shared by all slices when read through kv_rows
@@ -1693,6 +1701,22 @@ void launch_fattn(
         }
     }
 
+    // The range kernels skip fully masked K/V blocks at both ends of a tile and keep the stream-K partition and K/V order.
+    // Split tiles add up to one tile of work per block, so require 4 tiles per block if stream-K splits tiles.
+    const bool scan_range = run_range && Q->type == GGML_TYPE_F32 && stream_k && !use_sparse && Q->ne[3] == 1 && Q->ne[2] == K->ne[2]*ncols2 && K->ne[3] == 1 &&
+        Q->ne[1] >= 1024 && Q->ne[1] <= n_kv_cols && n_kv_cols % FATTN_KQ_STRIDE == 0 &&
+        !kv_rows && !sinks && !ggml_flash_attn_ext_has_bias(dst) && mask && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+        mask->ne[0] == n_kv_cols && mask->ne[1] >= Q->ne[1] && ggml_is_contiguous(mask) && ggml_cuda_is_aligned(mask, 16) &&
+        ggml_cuda_is_aligned(Q, 16) && ggml_cuda_is_aligned(K, 16) && ggml_cuda_is_aligned(V, 16) &&
+        K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && ggml_are_same_shape(K, V) &&
+        ggml_nbytes(Q) <= INT_MAX && ggml_nbytes(K) <= INT_MAX && ggml_nbytes(V) <= INT_MAX && ggml_nbytes(mask) <= INT_MAX &&
+        ntiles_dst >= max_blocks_per_sm*nsm && ntiles_dst <= INT_MAX/ntiles_KV && ntiles_dst/(int) blocks_num.x <= 65532 &&
+        (ntiles_dst % blocks_num.x == 0 || ntiles_dst >= 4*(int) blocks_num.x);
+
+    if (scan_mask && run_range && !scan_range) {
+        launch_KV_max();
+    }
+
     float scale         = 1.0f;
     float max_bias      = 0.0f;
     float logit_softcap = 0.0f;
@@ -1717,31 +1741,35 @@ void launch_fattn(
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
-    ggml_cuda_kernel_launch(fattn_kernel, launch_params,
-        (const float2 *) Q->data,
-        (const char *) K_data,
-        (const char *) V_data,
-        mask ? ((const half *) mask->data) : nullptr,
-        sinks ? ((const float *) sinks->data) : nullptr,
-        KV_max.ptr,
-        kv_rows ? (const int *) kv_rows->data : nullptr,
-        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
-        scale, max_bias, m0, m1, n_head_log2, logit_softcap,
-        Q->ne[0], ne01, Q->ne[2], Q->ne[3],
-        int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
-        K->ne[0], n_kv, K->ne[2], K->ne[3],
-        int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
-        int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
-        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
-        fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
-                           bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
-                           bias_indexed ? bias->ne[0] : 0,
-                           bias_indexed ? bias_idxs->ne[0] : 0,
-                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0}
-    );
+    if (scan_range) {
+        run_range(ctx, dst, block_dim, range_smem, blocks_num.x, dst_tmp_meta.ptr);
+    } else {
+        ggml_cuda_kernel_launch(fattn_kernel, launch_params,
+            (const float2 *) Q->data,
+            (const char *) K_data,
+            (const char *) V_data,
+            mask ? ((const half *) mask->data) : nullptr,
+            sinks ? ((const float *) sinks->data) : nullptr,
+            KV_max.ptr,
+            kv_rows ? (const int *) kv_rows->data : nullptr,
+            !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
+            scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+            Q->ne[0], ne01, Q->ne[2], Q->ne[3],
+            int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
+            K->ne[0], n_kv, K->ne[2], K->ne[3],
+            int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
+            int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
+            mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+            mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+            mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
+            mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+            fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
+                               bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
+                               bias_indexed ? bias->ne[0] : 0,
+                               bias_indexed ? bias_idxs->ne[0] : 0,
+                               bias_indexed ? bias->ne[0]*bias->ne[1] : 0}
+        );
+    }
     CUDA_CHECK(cudaGetLastError());
 
     if (stream_k) {

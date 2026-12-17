@@ -7,6 +7,10 @@
 
 #include "mma.cuh"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+#include "mmq-mxfp4-experts.cuh"
+#endif
+
 #include <cstdint>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -918,6 +922,14 @@ static void ggml_cuda_mul_mat_q_impl(
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
     const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+    // Native MXFP4 gathers packed tokens with the forward map instead of scattering them to the slots.
+    if ((dedup_bcast || (ne11 == n_expert_used && ne11 > 1)) && !fusion && use_native_fp4 && src0->type == GGML_TYPE_MXFP4 &&
+            ggml_cuda_mxfp4::try_experts(ctx, src0, src1, ids, dst, J_best, ntj, ids_src1.get(), ids_dst.get(), tile_spec.get())) {
+        return;
+    }
+#endif
+
     {
         GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
         const int si1  = ids->nb[1] / ggml_element_size(ids);
@@ -991,6 +1003,94 @@ void ggml_cuda_mul_mat_q(
         CUDA_CHECK(cudaGetLastError());
         ggml_cuda_mul_mat_q_impl(ctx, down->src[0], dst, nullptr, down, nullptr, -1, /*prequantized =*/ true);
     }
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+// Reuse the expert map for the down product and pack GEGLU directly into its Q8_1 input.
+static bool mmq_mxfp4_ds4_down(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
+        const ggml_tensor * ids, ggml_tensor * dst, int J, int ntj, int32_t * ids_src1, int32_t * ids_dst, ggml_cuda_mm_id_tile_spec * tile_spec) {
+    const auto & dev = ggml_cuda_info().devices[ctx.device];
+    const int64_t tokens  = x->ne[2];
+    const int64_t experts = w->ne[2];
+    const int64_t pairs   = tokens*ids->ne[0];
+    const int64_t ncols   = (pairs + experts - 1)/experts;
+    const ggml_tensor * down      = dst->src[0];
+    const ggml_prec     prec_down = ggml_prec_get_src(dst, 1);
+    const bool          fallback  = ggml_cuda_mmq_needs_fallback(down->ne[1]);
+    int nthreads = 0;
+    if (!ggml_is_quantized(down->type) || !ggml_is_contiguous(down) || down->ne[1] <= 0 || down->ne[1] > INT_MAX/pairs ||
+            down->ne[0] != w->ne[1]/2 || down->ne[2] != experts || down->ne[3] != 1 || down->nb[0] != ggml_type_size(down->type) ||
+            dst->ne[0] != down->ne[1] || !ggml_cuda_mmq_prec_src1_supported(prec_down) ||
+            ggml_cuda_mmq_get_prec_src1(down->type, prec_down, dev.cc) != GGML_PREC_Q8 || !ggml_cuda_should_use_mmq(down->type, dev.cc, tokens, experts) ||
+            mmq_get_q8_1_ds_layout(down->type) != MMQ_Q8_1_DS_LAYOUT_DS4 ||
+            ggml_cuda_mmq_get_J_best(down->type, ncols, fallback, dev.cc, dev.smpbo, GGML_PREC_Q8, &nthreads) != J ||
+            ggml_cuda_mmq_get_config(down->type, J, fallback, dev.cc, GGML_PREC_Q8).K_vram != MMQ_ITER_K) {
+        return false;
+    }
+
+    const size_t padding = mmq_src1_padding(J, nthreads);
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), pairs*(GGML_PAD(down->ne[0], MMQ_ITER_K)/QK8_1_MMQ)*sizeof(block_q8_1_mmq) + padding);
+    if (!ggml_cuda_mxfp4::try_experts<ggml_cuda_mxfp4::output::geglu_q8>(
+            ctx, w, x, ids, dst, J, ntj, ids_src1, ids_dst, tile_spec, src1_q8_1.get())) {
+        return false;
+    }
+
+    const size_t ts = ggml_type_size(down->type);
+    const mmq_args args = {
+        (const char *) down->data, down->type, (const int *) src1_q8_1.get(), ids_dst, tile_spec, dst->data, dst->type, nullptr,
+        down->ne[0], down->ne[1], pairs, int64_t(down->nb[1]/ts), pairs, int64_t(dst->nb[1]/sizeof(float)),
+        experts, 1, int64_t(down->nb[2]/ts), 0, int64_t(dst->nb[2]/sizeof(float)),
+        1, 1, 0, 0, 0,
+        ntj, J, {}};
+    ggml_cuda_mul_mat_q_switch_type(ctx, args, ctx.stream(), GGML_PREC_Q8);
+    return true;
+}
+#endif
+
+bool ggml_cuda_mxfp4_geglu(ggml_backend_cuda_context & ctx, const ggml_tensor * merged, ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+    const ggml_tensor * w   = merged->src[0];
+    const ggml_tensor * x   = merged->src[1];
+    const ggml_tensor * ids = merged->src[2];
+
+    const int       cc      = ggml_cuda_info().devices[ctx.device].cc;
+    const size_t    smpbo   = ggml_cuda_info().devices[ctx.device].smpbo;
+    const int64_t   tokens  = x->ne[2];
+    const int64_t   slots   = ids->ne[0];
+    const int64_t   experts = w->ne[2];
+    const ggml_prec prec    = ggml_prec_get_src(merged, 1);
+
+    // The merged product must take the native MXFP4 path of ggml_cuda_mul_mat_q.
+    if (w->type != GGML_TYPE_MXFP4 || x->ne[1] != 1 || tokens <= 0 || tokens >= (1 << 22) || slots < 2 || slots >= (1 << 10) ||
+            experts <= 0 || experts > UINT16_MAX || dst->ne[1] != slots || !ggml_cuda_mmq_prec_src1_supported(prec) ||
+            ggml_cuda_mmq_get_prec_src1(w->type, prec, cc) != GGML_PREC_Q4 || !ggml_cuda_should_use_mmq(w->type, cc, tokens, experts)) {
+        return false;
+    }
+
+    const int64_t pairs = tokens*slots;
+    if (w->ne[1] <= 0 || w->ne[1] > INT_MAX/pairs) {
+        return false;
+    }
+    const int64_t ncols = (pairs + experts - 1)/experts;
+    const int     J     = ggml_cuda_mmq_get_J_best(w->type, ncols, ggml_cuda_mmq_needs_fallback(w->ne[1]), cc, smpbo, GGML_PREC_Q4);
+    if (J == 0 || (pairs + J - 1)/J + experts > UINT16_MAX) {
+        return false;
+    }
+    const int ntj = (pairs + J - 1)/J + experts;
+
+    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), pairs);
+    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), pairs + J - 1);
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
+    if (dst->op != GGML_OP_MUL_MAT_ID) {
+        return ggml_cuda_mxfp4::try_experts<ggml_cuda_mxfp4::output::geglu>(
+            ctx, w, x, ids, dst, J, ntj, ids_src1.get(), ids_dst.get(), tile_spec.get());
+    }
+
+    return mmq_mxfp4_ds4_down(ctx, w, x, ids, dst, J, ntj, ids_src1.get(), ids_dst.get(), tile_spec.get());
+#else
+    GGML_UNUSED_VARS(ctx, merged, dst);
+    return false;
+#endif
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
