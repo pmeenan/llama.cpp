@@ -40,6 +40,8 @@ Every slice follows [the workflow](workflow.md). Evaluate every applicable llmp 
 
 ### Phase 1 inventory and priority  `in progress`
 
+Run all llmp references with [history prediction and other drafting disabled](measurements.md#ranking-and-combined-throughput). Measure their contribution separately in phase 2.
+
 - [x] Reconcile [26 carried patches and 115 overlapping routes](phase-1-inventory.md) across P1b-P1d at llmp `3c1be7502`. Record an impact estimate, explicit evidence gap or exclusion for each. Check for new donor changes before selecting a port.
 - [ ] Record matched individual and combined rates by workload and GPU. Check for overlap, shared work and missing combinations.
 - [ ] Publish one impact ranking across P1b-P1d, with the remaining gap in tokens/s. Resolve gaps that could change the order before selecting a port.

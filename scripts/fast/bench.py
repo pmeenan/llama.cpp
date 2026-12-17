@@ -56,6 +56,14 @@ def build_env(bin_dir):
     return dict(os.environ, LD_LIBRARY_PATH=str(bin_dir.resolve()) + (os.pathsep + path if path else ""))
 
 
+def verify_plain_decode(log):
+    # llmp can copy history even when speculation is false.
+    settings = [line for line in log.read_text().splitlines() if line.startswith("llmp-runtime: model bench: settings ")]
+    flags = [word for line in settings for word in line.split() if word.startswith(("history_rows=", "speculation="))]
+    if len(settings) != 1 or sorted(flags) != ["history_rows=0", "speculation=false"]:
+        raise ValueError(f"expected llmp history_rows=0 and speculation=false in {log}, got {flags}")
+
+
 @contextlib.contextmanager
 def server(args, bin_dir, log_dir):
     port = free_port()
@@ -67,7 +75,9 @@ def server(args, bin_dir, log_dir):
                                           extra_toml="history_rows = 0",
                                           runtime_env={"CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]})
         try:
-            yield llmp.start(log_dir)
+            url = llmp.start(log_dir)
+            verify_plain_decode(log_dir / "llmp-runtime.log")
+            yield url
         finally:
             llmp.stop()
         return

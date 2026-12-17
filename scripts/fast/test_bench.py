@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -131,6 +132,28 @@ class TestBenchmark(unittest.TestCase):
         with patch.object(bench, "request", side_effect=[(0.5, None), (0.3, None)]):
             with self.assertRaises(ValueError):
                 bench.measure("", True, [1, 2], 5, True)
+
+    def test_llmp_plain_decode(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench.fast_abba, "LlmpRuntimeServer") as runtime:
+            folder = Path(tmp)
+            args = SimpleNamespace(runtime="llmp", artifact=folder / "model", depth=[1024], gen=97, slots=1, kv="f16")
+            log = folder / "llmp-runtime.log"
+            prefix = "llmp-runtime: model bench: settings context=1121 "
+            good = prefix + "speculation=false (derived) draft_rows=3 (fallback) history_rows=0 (override)"
+            runtime.return_value.start.return_value = "test"
+            log.write_text(good)
+            with bench.server(args, None, folder) as url:
+                self.assertEqual(url, "test")
+            self.assertEqual(runtime.call_args.kwargs["extra_toml"], "history_rows = 0")
+            for text in ("", prefix + "speculation=false", prefix + "history_rows=0",
+                         good.replace("history_rows=0", "history_rows=15"), good.replace("false", "true"),
+                         good.replace("model bench:", "model other:"), good + "\n" + good):
+                runtime.return_value.stop.reset_mock()
+                log.write_text(text)
+                with self.subTest(text=text), self.assertRaises(ValueError):
+                    with bench.server(args, None, folder):
+                        self.fail("unverified llmp settings")
+                runtime.return_value.stop.assert_called_once()
 
     def test_cross_engine(self):
         with patch.object(bench, "request", side_effect=[(0.5, None), (0.75, None)]) as request:
