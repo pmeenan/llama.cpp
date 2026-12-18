@@ -55,6 +55,9 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 
+// Set the sequence readback request before decode. Replay can cross a lazy grammar trigger.
+bool common_sampler_needs_raw_logits(const struct common_sampler * gsmpl, int32_t n_step_outputs = 1, bool replay = false);
+
 // extended sampling implementation:
 //
 // - set logits

@@ -4820,6 +4820,17 @@ private:
                 }
             });
         }
+
+        for (const auto & slot : slots) {
+            if (!slot.task || !slot.smpl || !slot.task->params.sampling.backend_sampling) {
+                continue;
+            }
+            const int32_t n_outputs = std::max<int32_t>(1, slot.spec_i_batch.size());
+            const bool replay = slot.spec_is_replay || (slot.use_spec_rejection() && !slot.spec_draft_q.empty());
+            const bool needs_logits = slot.task->params.sampling.n_probs > 0 ||
+                common_sampler_needs_raw_logits(slot.smpl.get(), n_outputs, replay);
+            llama_set_seq_needs_logits(ctx_tgt, slot.id, needs_logits);
+        }
     }
 
     // see https://github.com/ggml-org/llama.cpp/pull/29969

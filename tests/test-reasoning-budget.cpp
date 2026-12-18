@@ -376,8 +376,19 @@ static void test_utf8_boundary_detection() {
 }
 
 int main(void) {
-    // Reasoning budget sampler tests
     printf("Testing reasoning budget sampler... ");
+    {
+        auto * budget = common_reasoning_budget_init(nullptr, {{1}}, {{2}}, {2}, 3);
+        GGML_ASSERT(!common_reasoning_budget_will_force_within(budget, 1));
+        llama_sampler_accept(budget, 1);
+        GGML_ASSERT(!common_reasoning_budget_will_force_within(budget, 2));
+        GGML_ASSERT(common_reasoning_budget_will_force_within(budget, 3));
+        GGML_ASSERT(common_reasoning_budget_force(budget));
+        GGML_ASSERT(common_reasoning_budget_will_force_within(budget, 1));
+        llama_sampler_accept(budget, 2);
+        GGML_ASSERT(!common_reasoning_budget_will_force_within(budget, 1));
+        llama_sampler_free(budget);
+    }
 
     // Test 1: Basic budget with start/end tokens - no forcing (natural end before budget exhausted)
     {
@@ -512,7 +523,7 @@ int main(void) {
     test_reasoning_budget_force_manual();
     test_reasoning_budget_end_match();
 
-    printf("OK (12 tests passed)\n");
+    printf("OK (13 tests passed)\n");
 
     printf("Testing UTF-8 boundary detection... ");
     test_utf8_boundary_detection();

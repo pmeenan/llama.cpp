@@ -2768,6 +2768,14 @@ static struct llama_sampler_i llama_sampler_grammar_i = {
     /* .copy_state        = */ nullptr,
 };
 
+bool llama_sampler_grammar_is_dormant(const llama_sampler * smpl) {
+    if (!smpl || smpl->iface != &llama_sampler_grammar_i) {
+        return false;
+    }
+    const auto * ctx = (const llama_sampler_grammar *) smpl->ctx;
+    return !ctx->grammar || ctx->grammar->awaiting_trigger;
+}
+
 static struct llama_sampler * llama_sampler_init_grammar_impl(
         const struct llama_vocab * vocab,
                       const char * grammar_str,

@@ -1399,6 +1399,14 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         return;
     }
 
+    if (params.sampling.backend_sampling) {
+        for (int i = 0; i < (int) pimpl->samplers.size(); ++i) {
+            if (common_sampler_needs_raw_logits(pimpl->samplers[i].get(), 1, /*replay=*/true)) {
+                llama_set_seq_needs_logits(lctx, i, true);
+            }
+        }
+    }
+
     pimpl->context.reset(lctx);
 
     set_process_priority(params.cpuparams.priority);

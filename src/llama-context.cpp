@@ -1168,6 +1168,9 @@ float * llama_context::get_logits_ith(int32_t i) {
         }
 
         const int64_t j = output_resolve_row(i);
+        if (!sampling.raw_logits.empty() && !sampling.raw_logits.at(j)) {
+            return nullptr;
+        }
         return logits.data + j*model.vocab.n_tokens();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
@@ -1754,7 +1757,18 @@ bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
 
+void llama_context::set_seq_needs_logits(llama_seq_id seq_id, bool needs_logits) {
+    if (needs_logits) {
+        sampling.seqs_need_logits.insert(seq_id);
+    } else {
+        sampling.seqs_need_logits.erase(seq_id);
+    }
+}
+
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+    if (!sampler) {
+        sampling.seqs_need_logits.erase(seq_id);
+    }
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
     }
@@ -2184,23 +2198,6 @@ static void copy_tensor_async_rows(
     }
 }
 
-static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
-    for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
-        if (!ubatch.output[i]) {
-            continue;
-        }
-
-        // Check if the output token has at least one sequence without a backend sampler.
-        for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
-            llama_seq_id seq_id = ubatch.seq_id[i][j];
-            if (samplers.find(seq_id) == samplers.end()) {
-                return true;
-            }
-        }
-    }
-    return false; // all sequences use backend sampling
-}
-
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2387,6 +2384,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -2;
     };
 
+    if (has_samplers && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        sampling.raw_logits.resize(n_outputs_all, 0);
+    }
+
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
         llama_sampler_backend_begin(entry.second);
@@ -2499,17 +2500,52 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+        if (logits.data && t_logits && n_outputs > 0) {
+            GGML_ASSERT(n_outputs_prev + n_outputs <= n_outputs_all);
+            GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
+
+            auto * backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
-            GGML_ASSERT(logits.data != nullptr);
 
-            float * logits_out = logits.data + n_outputs_prev*n_vocab;
+            auto copy_rows = [&](int64_t first, int64_t end) {
+                const size_t row_bytes = n_vocab*sizeof(float);
+                ggml_backend_tensor_get_async(backend_res, t_logits, logits.data + (n_outputs_prev + first)*n_vocab,
+                        first*row_bytes, (end - first)*row_bytes);
+            };
 
-            if (n_outputs) {
-                GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
-                GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+            if (sampling.raw_logits.empty()) {
+                copy_rows(0, n_outputs);
+            } else {
+                auto * rows = sampling.raw_logits.data() + n_outputs_prev;
+                int64_t row = 0;
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    if (!ubatch.output[i]) {
+                        continue;
+                    }
+                    GGML_ASSERT(row < n_outputs);
+                    for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                        const auto seq = ubatch.seq_id[i][j];
+                        if (!sampling.samplers.count(seq) || sampling.seqs_need_logits.count(seq)) {
+                            rows[row] = 1;
+                            break;
+                        }
+                    }
+                    ++row;
+                }
+                GGML_ASSERT(row == n_outputs);
+
+                for (int64_t first = 0; first < n_outputs; ) {
+                    if (!rows[first]) {
+                        ++first;
+                        continue;
+                    }
+                    int64_t end = first + 1;
+                    while (end < n_outputs && rows[end]) {
+                        ++end;
+                    }
+                    copy_rows(first, end);
+                    first = end;
+                }
             }
         }
 
@@ -2705,6 +2741,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 //
 
 uint32_t llama_context::output_reserve(int32_t n_outputs) {
+    sampling.raw_logits.clear();
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
@@ -2910,6 +2947,10 @@ void llama_context::output_reorder() {
     for (size_t s = 0; s < output_swaps.size(); ++s) {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
+
+        if (!sampling.raw_logits.empty()) {
+            std::swap(sampling.raw_logits[i0], sampling.raw_logits[i1]);
+        }
 
         if (logits.size > 0) {
             for (uint64_t k = 0; k < n_vocab; k++) {
@@ -4887,6 +4928,15 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
     ctx->synchronize();
 
     return ctx->get_embeddings_layer_inp(lid);
+}
+
+void llama_set_seq_needs_logits(llama_context * ctx, llama_seq_id seq_id, bool needs_logits) {
+    ctx->set_seq_needs_logits(seq_id, needs_logits);
+}
+
+const float * llama_get_raw_logits_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+    return ctx->get_logits_ith(i);
 }
 
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {

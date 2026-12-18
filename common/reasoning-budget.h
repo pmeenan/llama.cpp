@@ -41,6 +41,8 @@ struct llama_sampler * common_reasoning_budget_init(
         int32_t                           budget,
         common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE);
 
+bool common_reasoning_budget_will_force_within(const struct llama_sampler * smpl, int32_t n_steps);
+
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl);
 
 // The end sequence that transitioned the sampler to DONE, or nullptr if none

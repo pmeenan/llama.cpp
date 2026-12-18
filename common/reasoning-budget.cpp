@@ -273,6 +273,16 @@ struct llama_sampler * common_reasoning_budget_init(
     return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state);
 }
 
+bool common_reasoning_budget_will_force_within(const llama_sampler * smpl, int32_t n_steps) {
+    if (!smpl) {
+        return false;
+    }
+    const auto * ctx = (const common_reasoning_budget_ctx *) smpl->ctx;
+    return ctx->state == REASONING_BUDGET_FORCING ||
+        (ctx->state == REASONING_BUDGET_COUNTING && ctx->remaining <= n_steps) ||
+        (n_steps > 1 && (ctx->state == REASONING_BUDGET_WAITING_UTF8 || ctx->budget < n_steps));
+}
+
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl) {
     if (!smpl) {
         return REASONING_BUDGET_IDLE;

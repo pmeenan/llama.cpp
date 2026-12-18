@@ -392,3 +392,20 @@ Qualified in 4-block mirrored ABBA on GB10 A (`spark`, vs `5beb82fbe`), RTX 3080
 | CPU (`--device none`) Gemma 4 E2B MTP C1 (12 blocks) | 9.80 | 9.73 | 0.9929x [0.9817, 1.0042] (48/48 exact) |
 
 `test-speculative-schedule` and `test-history-draft` passed.
+
+### Phase 2 tool-call and grammar backend-sampling fast path (Slice 2, Item 7)
+
+Fork implementation inspired by llmp `85c074541` (`docs/tool-calls.md`, `src/chat/tool_sampling.*`, `src/runtime/llm_generation.cc`; no XGrammar dependency; MIT). Adds per-sequence `llama_set_seq_needs_logits` with span-coalesced per-output-row async raw-logits D2H readback (preserving CUDA graphs without toggling `llama_set_sampler`), keeps `--backend-sampling` enabled when `grmr`/`rbudget` are attached, validates greedy backend argmax in O(1) against active grammars before falling back to host `chain_cpu`, handles lazy-grammar triggers mid-speculative-verify, and wires non-server `common_init_from_params` callers safely.
+
+Qualified in 4-block mirrored ABBA on RTX 3080 Ti (vs `290af4715`), GB10 A screen, and non-CUDA CPU (`--device none`, D-004):
+
+| Host and workload (`--jinja --backend-sampling`) | Before tok/s | Candidate tok/s | Ratio [95% CI] | Greedy match |
+| --- | ---: | ---: | --- | ---: |
+| RTX 3080 Ti Gemma 4 E2B tool auto (`grammar_lazy`) | 232.5 | 252.1 | 1.086x [1.025, 1.151] | 8/8 |
+| RTX 3080 Ti Gemma 4 E2B JSON schema (active) | 238.8 | 253.1 | 1.061x [1.029, 1.093] | 8/8 |
+| RTX 3080 Ti Gemma 4 E2B mixed C2 | 423.8 | 459.4 | 1.085x [1.015, 1.160] | 8/8 staggered |
+| RTX 3080 Ti unaffected controls (`--backend-sampling` off) | - | - | 1.000x-1.012x | - |
+| GB10 A Gemma 4 26B MXFP4 tool auto (screen) | 50.46 | 53.00 | +5.0% (-121.7 ms) | 8/8 |
+| CPU (`--device none`) Gemma 4 E2B Track D | - | - | PASS | 2/2 |
+
+`test-sampling`, `test-reasoning-budget`, and `test-backend-sampler --test test_grammar_readback` passed.

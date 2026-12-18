@@ -2060,6 +2060,108 @@ static void test_multi_output_cpu_suffix(const test_params & params) {
     printf("backend multi-output CPU suffix test PASSED\n");
 }
 
+static void test_grammar_readback(const test_params & params) {
+    common_params_sampling sp;
+    sp.backend_sampling = true;
+    sp.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+    sp.top_k = 1;
+    sp.logit_bias = { { 10, 10000.0f }, { 11, 5000.0f } };
+    sp.grammar = { COMMON_GRAMMAR_TYPE_USER, "root ::= <[10]> <[10]> <[11,12]>" };
+    sp.grammar_lazy = true;
+    sp.grammar_triggers = { { COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN, "", 10 } };
+
+    common_sampler_ptr lazy(common_sampler_init(params.model.get(), sp));
+    GGML_ASSERT(sp.backend_sampling && !common_sampler_needs_raw_logits(lazy.get(), 3));
+    GGML_ASSERT(common_sampler_needs_raw_logits(lazy.get(), 3, true));
+
+    sp.grammar_lazy = false;
+    sp.grammar_triggers.clear();
+    sp.grammar = { COMMON_GRAMMAR_TYPE_USER, "root ::= <[11,12]>" };
+    common_sampler_ptr active(common_sampler_init(params.model.get(), sp));
+    GGML_ASSERT(sp.backend_sampling && common_sampler_needs_raw_logits(active.get()));
+
+    std::vector<llama_sampler_seq_config> configs = {
+        { 0, common_sampler_get(lazy.get()) },
+        { 1, common_sampler_get(active.get()) },
+    };
+    test_context test(params, configs, 3, 5, 0, 3);
+    auto * ctx = test.ctx.get();
+    llama_set_seq_needs_logits(ctx, 1, true);
+
+    common_batch batch(ctx);
+    batch.add(20, 0, 0, true);
+    batch.add(10, 1, 0, true);
+    batch.add(10, 2, 0, true);
+    batch.add(20, 0, 1, true);
+    batch.add(20, 0, 2, true);
+    GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    for (int i = 0; i < 3; ++i) {
+        GGML_ASSERT(!llama_get_raw_logits_ith(ctx, i));
+        GGML_ASSERT(llama_get_sampled_token_ith(ctx, i) == 10);
+    }
+    GGML_ASSERT(llama_get_raw_logits_ith(ctx, 3));
+    GGML_ASSERT(llama_get_raw_logits_ith(ctx, 4));
+    GGML_ASSERT(llama_get_sampled_token_ith(ctx, 3) == 10);
+
+    // The trigger and first legal argmax need no raw row. The rejected bonus must wait for the next decode.
+    const auto accepted = common_sampler_sample_and_accept_n(lazy.get(), ctx, llama_tokens{ 10, 10 });
+    GGML_ASSERT(accepted == llama_tokens({ 10, 10 }));
+    GGML_ASSERT(common_sampler_needs_raw_logits(lazy.get()));
+
+    // The backend top-1 has dropped the legal tokens. The CPU chain must apply the bias to the full row.
+    sp.backend_sampling = false;
+    common_sampler_ptr reference(common_sampler_init(params.model.get(), sp));
+    GGML_ASSERT(common_sampler_sample(reference.get(), ctx, 4) == 11);
+    common_sampler_ptr saved(common_sampler_clone(active.get()));
+    GGML_ASSERT(common_sampler_sample(active.get(), ctx, 3) == 11);
+    common_sampler_accept(active.get(), 11, true);
+    common_sampler_copy(saved.get(), active.get());
+    GGML_ASSERT(common_sampler_sample(active.get(), ctx, 3) == 11);
+
+    llama_set_seq_needs_logits(ctx, 1, false);
+    llama_set_seq_needs_logits(ctx, 0, true);
+    test.seq_positions = { { 0, 3 }, { 1, 1 } };
+    GGML_ASSERT(test.decode_tokens({ { 0, 10 }, { 1, 11 } }));
+    GGML_ASSERT(!llama_get_raw_logits_ith(ctx, 1));
+    GGML_ASSERT(common_sampler_sample(lazy.get(), ctx, 0) == 11);
+
+    // The stochastic chain must sample from legal tokens even when top-k excluded all of them.
+    sp.backend_sampling = true;
+    sp.seed = 17;
+    sp.n_probs = 1;
+    common_sampler_ptr stochastic(common_sampler_init(params.model.get(), sp));
+    GGML_ASSERT(llama_set_sampler(ctx, 1, common_sampler_get(stochastic.get())));
+    llama_set_seq_needs_logits(ctx, 1, true);
+    GGML_ASSERT(test.decode_token(20, 1));
+    GGML_ASSERT(common_sampler_sample(stochastic.get(), ctx, 0, false) == 11);
+    GGML_ASSERT(common_sampler_sample(stochastic.get(), ctx, 0, true) == 11);
+    GGML_ASSERT(common_sampler_get_candidates(stochastic.get(), true)->data[0].p == 1.0f);
+    GGML_ASSERT(llama_set_sampler(ctx, 1, nullptr));
+
+    // Unregistering clears the override. A zero budget must still force a token outside top-1.
+    GGML_ASSERT(llama_set_sampler(ctx, 0, nullptr));
+    common_params_sampling budget;
+    budget.backend_sampling = true;
+    budget.top_k = 1;
+    budget.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+    budget.logit_bias = sp.logit_bias;
+    budget.reasoning_budget_start = { 10 };
+    budget.reasoning_budget_end = { { 11 } };
+    budget.reasoning_budget_forced = { 11 };
+    budget.reasoning_budget_tokens = 0;
+    common_sampler_ptr forced(common_sampler_init(params.model.get(), budget));
+    GGML_ASSERT(llama_set_sampler(ctx, 0, common_sampler_get(forced.get())));
+    GGML_ASSERT(test.decode_token(20));
+    GGML_ASSERT(!llama_get_raw_logits_ith(ctx, 0));
+    common_sampler_accept(forced.get(), 10, true);
+    GGML_ASSERT(common_sampler_needs_raw_logits(forced.get()));
+    llama_set_seq_needs_logits(ctx, 0, true);
+    GGML_ASSERT(test.decode_token(10));
+    GGML_ASSERT(llama_get_sampled_token_ith(ctx, 0) == 10);
+    GGML_ASSERT(common_sampler_sample(forced.get(), ctx, 0) == 11);
+    GGML_ASSERT(llama_set_sampler(ctx, 0, nullptr));
+}
+
 struct backend_test_case {
     std::string name;
     void (*fn)(const test_params &);
@@ -2069,6 +2171,7 @@ struct backend_test_case {
 // note: test names are "test_<suffix>" and match the function implementing them
 static const backend_test_case BACKEND_TESTS[] = {
     // single sampler
+    { "test_grammar_readback",       test_grammar_readback,       true },
     { "test_greedy",                 test_greedy,                 true },
     { "test_greedy_filtered",        test_greedy_filtered,        true },
     { "test_greedy_filtered_common", test_greedy_filtered_common, true },

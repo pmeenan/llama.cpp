@@ -1474,6 +1474,15 @@ extern "C" {
     // note: prefer initializing the context with llama_context_params.samplers when possible
     LLAMA_API bool llama_set_sampler(struct llama_context * ctx, llama_seq_id seq_id, struct llama_sampler * smpl);
 
+    // Request unfiltered logits for this sequence on subsequent decodes. Removing the sampler clears the request.
+    LLAMA_API void llama_set_seq_needs_logits(struct llama_context * ctx, llama_seq_id seq_id, bool needs_logits);
+
+    // Returns NULL if the unfiltered row was not copied to the host.
+    LLAMA_API const float * llama_get_raw_logits_ith(struct llama_context * ctx, int32_t i);
+
+    // True if a native grammar sampler is waiting for a trigger or has no grammar.
+    LLAMA_API bool llama_sampler_grammar_is_dormant(const struct llama_sampler * smpl);
+
     // mirror of llama_sampler_i:
     LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
     LLAMA_API const char *           llama_sampler_name  (const struct llama_sampler * smpl);
