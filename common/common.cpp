@@ -1745,6 +1745,23 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
     return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
 }
 
+uint32_t common_params_speculative::need_n_rs_seq() const {
+    if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_HISTORY) != types.end()) {
+        return common_speculative_n_max(this);
+    }
+
+    bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
+        return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
+               t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
+               t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+               t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+               t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+               t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+    });
+
+    return needs_rs_seq ? draft.n_max : 0u;
+}
+
 struct llama_context_params common_context_params_to_llama(const common_params & params) {
     auto cparams = llama_context_default_params();
 

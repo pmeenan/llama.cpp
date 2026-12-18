@@ -5,6 +5,7 @@
 #include "ggml-cpp.h"
 #include "llama.h"
 #include "log.h"
+#include "history-draft.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
@@ -82,6 +83,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
+    {"history",        COMMON_SPECULATIVE_TYPE_HISTORY},
     {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
 };
 
@@ -2907,6 +2909,42 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+struct common_speculative_impl_history : public common_speculative_impl {
+    std::vector<common_history_index> indices;
+    common_cross_history_pool pool;
+
+    common_speculative_impl_history(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_HISTORY, n_seq, std::max(0, params.history_n_max))
+        , indices(n_seq), pool(params.cross_history_mib) {}
+
+    void begin(llama_seq_id seq_id, const llama_tokens &) override {
+        GGML_ASSERT(seq_id >= 0 && seq_id < (llama_seq_id) n_seq);
+        indices[seq_id].sync(nullptr, 0);
+    }
+
+    bool process(const common_batch &) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        for (size_t i = 0; i < dparams.size(); ++i) {
+            auto & dp = dparams[i];
+            if (!dp.drafting) {
+                continue;
+            }
+            const auto * data = dp.prompt_data ? dp.prompt_data : dp.prompt->data();
+            const size_t size = dp.prompt_data ? dp.prompt_size : dp.prompt->size();
+            const size_t limit = dp.n_max >= 0 ? std::min<size_t>(n_max, dp.n_max) : size_t(n_max);
+            const size_t min_n = dp.temp > 0.3f ? 8 : dp.n_active_slots >= 4 ? 6 : 4;
+            indices[i].sync(data, size);
+            auto local = indices[i].propose_match(data, size, limit, min_n, dp.id_last);
+            *dp.result = pool.select(std::move(local), dp.conv_id, data, size, limit, min_n, dp.id_last).proposals;
+        }
+    }
+
+    void accept(llama_seq_id, uint16_t, bool) override {}
+};
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -2918,6 +2956,35 @@ struct common_speculative {
 
     std::vector<double> synth_probs;
 };
+
+bool common_speculative_needs_text_prompt(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+    return std::any_of(spec->impls.begin(), spec->impls.end(), [](const auto & impl) {
+        switch (impl->type) {
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                return true;
+            default:
+                return false;
+        }
+    });
+}
+
+void common_speculative_publish_history(common_speculative * spec, int64_t conv_id, const llama_token * data, size_t size) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        if (impl->type == COMMON_SPECULATIVE_TYPE_HISTORY) {
+            static_cast<common_speculative_impl_history &>(*impl).pool.append(conv_id, data, size);
+        }
+    }
+}
 
 static common_ngram_map get_common_ngram_map(
         common_speculative_type type,
@@ -2976,6 +3043,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
+        case COMMON_SPECULATIVE_TYPE_HISTORY:        return "history";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
         default:                                     return "unknown";
     }
@@ -3076,6 +3144,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
                 n_max = std::max(n_max, std::max(0, spec->ngram_mod.n_max));
+                break;
+            case COMMON_SPECULATIVE_TYPE_HISTORY:
+                n_max = std::max(n_max, spec->history_n_max);
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
@@ -3368,10 +3439,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_HISTORY);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
@@ -3444,6 +3516,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 }
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_HISTORY: {
+                impls.push_back(std::make_unique<common_speculative_impl_history>(config.params, n_seq));
+                break;
+            }
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {
                 common_ngram_map ngram_map = get_common_ngram_map(config.type, config.params.ngram_simple);
 
@@ -3502,6 +3578,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_HISTORY:
                 return false;
             default:
                 return true;
@@ -3650,7 +3727,7 @@ void common_speculative_draft(common_speculative * spec) {
 
                 if (!result.empty()) {
                     SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
-                            common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
+                            common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt_data ? dp.prompt_size : dp.prompt->size(),
                             impl.get()->n_call_draft, result.size());
 
                     // remember which implementation was used

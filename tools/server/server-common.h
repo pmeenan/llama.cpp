@@ -242,6 +242,9 @@ public:
     // for compatibility with speculative decoding, ctx shift
     const llama_tokens & get_tokens() const;
 
+    // Includes LLAMA_TOKEN_NULL placeholders for media.
+    const llama_tokens & get_tokens_with_media() const { return tokens; }
+
     llama_tokens get_text_tokens() const;
 
     std::vector<char> serialize() const;

@@ -309,6 +309,9 @@ struct server_slot {
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
     llama_tokens spec_prompt;
+    int64_t conv_id = -1;
+    size_t n_cross_published = 0;
+    size_t n_cross_generated = 0;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
@@ -683,12 +686,36 @@ struct server_slot {
         prompt.tokens.insert(spec_draft);
     }
 
+    void publish_history(bool final) {
+        if (conv_id < 0) {
+            return;
+        }
+        const auto & tokens = prompt.tokens.get_tokens_with_media();
+        size_t end = tokens.size();
+        if (final) {
+            if (stats.n_gen <= n_cross_generated) {
+                return;
+            }
+            // Stop strings can terminate a request in the middle of an accepted draft.
+            end = std::min(end, n_cross_published + size_t(stats.n_gen) - n_cross_generated - 1);
+        }
+        if (end > n_cross_published) {
+            common_speculative_publish_history(spec, conv_id, tokens.data() + n_cross_published, end - n_cross_published);
+            n_cross_published = end;
+        }
+        if (final) {
+            common_speculative_publish_history(spec, conv_id, &sampled, 1);
+        }
+    }
+
     void release() {
         if (is_processing()) {
             GGML_ASSERT(task);
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
+            publish_history(true);
+            conv_id = -1;
             t_last_used = ggml_time_us();
 
             state = SLOT_STATE_IDLE;
@@ -3848,8 +3875,11 @@ private:
 
                     new_tokens.resize(slot.prompt.tokens.size() - n_discard);
 
+                    slot.publish_history(false);
                     slot.prompt.clear();
                     slot.prompt.tokens.insert(new_tokens);
+                    slot.n_cross_published = new_tokens.size();
+                    slot.n_cross_generated = slot.stats.n_gen > 0 ? slot.stats.n_gen - 1 : 0;
                 }
 
                 slot.truncated = true;
@@ -3864,6 +3894,10 @@ private:
 
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
+
+        const int32_t n_active_slots = spec ? std::count_if(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return slot.is_processing();
+        }) : 0;
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
@@ -3915,7 +3949,10 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        const auto & tokens = slot.prompt.tokens.get_tokens_with_media();
+                        if (common_speculative_needs_text_prompt(spec.get())) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -3929,6 +3966,10 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .prompt_data = */ tokens.data(),
+                            /* .prompt_size = */ tokens.size(),
+                            /* .conv_id     = */ slot.conv_id,
+                            /* .n_active_slots = */ n_active_slots,
                         };
 
                         drafting.push_back(&slot);
@@ -4866,6 +4907,12 @@ private:
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (slot.can_speculate()) {
+                    slot.conv_id = slot.task->is_child() ? -1 : slot.task->id;
+                    slot.n_cross_published = std::min<size_t>(
+                            slot.stats.n_prompt_cached > 0 ? size_t(slot.stats.n_prompt_cached) : 0,
+                            slot.prompt.tokens.get_tokens_with_media().size());
+                    slot.n_cross_generated = 0;
+                    slot.publish_history(false);
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
