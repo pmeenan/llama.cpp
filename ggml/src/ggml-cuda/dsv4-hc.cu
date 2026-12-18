@@ -656,8 +656,9 @@ static __global__ __launch_bounds__(1024) void hc_post_norm(const float4 * x, co
     const float4 a = x[(row / DSV4_HC) * width + col];
     const float4 b = dsv4_hc_load(residual, i, input);
     const float4 w = gamma[(row % DSV4_HC) * width + col];
-    float4 v = make_float4(a.x*p + b.x, a.y*p + b.y, a.z*p + b.z, a.w*p + b.w);
-    v = dsv4_hc_store(streams, i, v, output);
+    const float4 v = make_float4(a.x*p + b.x, a.y*p + b.y, a.z*p + b.z, a.w*p + b.w);
+    // norm is final here; no kernel reapplies its scale to the BF16 streams.
+    dsv4_hc_store(streams, i, v, output);
 
     __shared__ float partial[1024 / WARP_SIZE];
     const float ss = v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;

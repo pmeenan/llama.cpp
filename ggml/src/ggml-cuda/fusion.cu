@@ -3207,7 +3207,11 @@ static int ggml_cuda_fuse_lowbit_pair(ggml_backend_cuda_context & ctx, ggml_cgra
                 !ggml_cuda_tensors_overlap(down, ids) && !ggml_cuda_tensors_overlap(down, down->src[0]) &&
                 !ggml_cuda_tensors_overlap(down, up->src[0]) && !ggml_cuda_tensors_overlap(down, gate->src[0]) &&
                 !ggml_cuda_tensors_overlap(down, up->src[1])) {
-            const int reader = carry.expert_node < 0 ? ggml_cuda_find_moe_combine(ctx, graph, i + 3) : -1;
+            // BF16 down carry only pays off when expert tiles are dense (>= 16 routed columns per expert).
+            const bool dense_enough = ids->ne[0] > 0 && ids->ne[1] > 0 && up->src[0]->ne[2] > 0 &&
+                up->src[0]->ne[2] <= INT64_MAX / 16 &&
+                (ids->ne[0] > INT64_MAX / ids->ne[1] || ids->ne[0] * ids->ne[1] >= 16 * up->src[0]->ne[2]);
+            const int reader = dense_enough && carry.expert_node < 0 ? ggml_cuda_find_moe_combine(ctx, graph, i + 3) : -1;
             if (ggml_cuda_try_lowbit_pair(ctx, up, gate, glu, down, reader >= 0)) {
                 if (reader >= 0) {
                     carry.expert_node = reader;
