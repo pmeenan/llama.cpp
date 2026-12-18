@@ -18,6 +18,13 @@ Newest first. RE-numbers are never reused.
 
 ---
 
+<a id="re-011"></a>
+## RE-011: Direct F16->F32 cuBLAS output regresses half-rate GeForce tensor cores (2026-12-17, status: fixed)
+
+In `53dbcf2fe`, `ggml_cuda_cublas_preferred_type` enabled direct F16->F32 `cublasGemmEx` (`CUBLAS_COMPUTE_32F`) for all NVIDIA GPUs from Volta up. On RTX 3080 Ti (SM86), interleaved `test-backend-ops perf` for F16 weights x F32 activations regressed latency by +45.2% to +58.4% across 2048x512x2048 through 4096x4096x4096 because consumer GeForce tensor cores run F32-accumulated FP16 MMA at half rate compared to `CUBLAS_COMPUTE_16F` (SM86 measured; Turing SM75, Ada SM89 and Blackwell SM120 per NVIDIA specs).
+
+Fixed in `86de0f43a` by gating direct F16->F32 cuBLAS output on `GGML_CUDA_CC_IS_NVIDIA(cc) && device.prefer_fp32_acc` (already populated in `ggml_cuda_init()` for GB10 and Ampere-or-newer workstation Quadro/RTX parts; Volta SM70 remains covered by its existing check). On RTX 3080 Ti, `MUL_MAT(type_a=f16,type_b=f32)` passed 323/323 and `m=4096,n=512,k=14336` recovered to 93.17 TFLOPS.
+
 <a id="re-010"></a>
 ## RE-010: Intermittent Q80 HC mix NaN after other HC tests (2026-12-17, status: fixed)
 

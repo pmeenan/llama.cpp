@@ -2,6 +2,22 @@
 
 These short screens estimate how much speed is still available on the [priority workloads](plan.md#priority-workloads). Start with [what the engines do differently](execution-rules.md), the [order by measured gain](#provisional-order-by-measured-gain) and the [effects of individual changes](#individual-changes-on-the-current-fork). The [inventory](phase-1-inventory.md) reconciles the donor's 26 patches and 122 overlapping route labels. Only the combined build on one workload sets its throughput target. The ranking covers P1b, P1c and P1d together. No trial below has passed the production gates on these results alone.
 
+## Landed fast branch screening summary (GB10 and RTX 3080 Ti)
+
+These are single-ABBA-block per-slice server screens and short 4-8 chunk NLL checks collected while landing the 10-slice Phase 1 big-win pass (`602ee9765` through `53dbcf2fe`) and initial Pass 2 fixes (`87fe4f2df` RE-010, `86de0f43a` `prefer_fp32_acc`, `94a2df680` fused MMQ `column_group`). Only DeepSeek V4 Flash was timed at `94a2df680`; the other GB10 rows were timed at the intermediate commits listed (`16b7ddca6` or `424b30151`) and full single-HEAD three-way qualification plus full-corpus `llama-perplexity` remain open. Host prefixes `A` and `B` denote GB10 A (`spark`) and GB10 B (`spark-b`). All GB10 runs use F16 KV, ordinary checkpoints on, and `llmp 3c1be7502` with drafting and history prediction off; negative reply gap means `fast` was faster than `llmp`.
+
+| GB10 and checkpoint | Prompt / output, ubatch | Timed commit | `fast` prefill / decode (t/s) | `llmp` prefill / decode (t/s) | Reply gap vs `llmp` | Short NLL screen vs upstream `a10292098` (4-8 chunks) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| A Gemma 4 31B Q8_0 | 4096 / 17, 4096 | `16b7ddca6` | 1,116.1 / 6.61 | 1,067.8 / 6.76 | -111.0 ms | `53dbcf2fe`: ub512 -0.00447 PASS; ub4096 +0.01346 FAIL (4 chat chunks; 0 kernel bugs) |
+| A Gemma 4 26B MXFP4_MOE | 4096 / 17, 4096 | `16b7ddca6` | 5,378.7 / 52.34 | 4,762.7 / 61.01 | -55.5 ms | `53dbcf2fe`: ub512 -0.00685 PASS; ub4096 +0.00357 FAIL (8 chat chunks; 0 kernel bugs) |
+| A GLM 4.7 Flash MXFP4_MOE | 4096 / 33, 4096 | `16b7ddca6` | 4,423.4 / 58.66 | 4,020.1 / 68.73 | -13.1 ms | `53dbcf2fe`: chunks 2-8 -0.02439 PASS; chunk 1 FAIL from Layer 2 MoE router tie on exact `1.0*V` vs upstream `0.99986*V` |
+| B Qwen4 35B Q8_0 | 4096 / 33, 4096 | `424b30151` | 4,097.4 / 52.10 | 4,476.8 / 48.10 | +33.9 ms (+2.1%) | `87fe4f2df`: ub4096 -0.00330 PASS; ub512 +0.00390 FAIL (4 chunks; RE-010 NaN fixed) |
+| B Qwen3.8 Flash Next IQ3_XXS | 4096 / 33, 4096 | `424b30151` | 1,771.4 / 34.40 | 1,790.2 / 35.10 | +41.9 ms (+1.3%) | `87fe4f2df`: ub4096 +0.00199 FAIL, ub512 +0.00143 FAIL (4 chunks) |
+| A Gemma 4 31B Q4_K_XL | 4096 / 17, 512 | `16b7ddca6` | 1,001.9 / 10.66 | 1,043.1 / 10.72 | +169.1 ms (+3.1%) | `53dbcf2fe`: ub512 +0.00016 PASS; ub4096 +0.00543 FAIL (4 chat chunks; 0 kernel bugs) |
+| B DeepSeek V4 Flash IQ2_XXS | 8192 / 17, 512 | `94a2df680` | 655.0 / 17.85 | 662.3 / 19.47 | +212.9 ms (+1.6%) | `94a2df680`: ub512 and 2048/512 -0.000518 PASS (4 chunks) |
+
+On RTX 3080 Ti (SM86, one ABBA block comparing `87fe4f2df` vs pre-merge `7dffeaf48`, pp4096/tg129, F16 KV, prior to `86de0f43a`): Gemma 4 31B IQ2_XXS (ub512) gained +8.04% prefill (`1,185.1 -> 1,280.4 t/s`), +0.35% decode, -4.23% reply ms; Gemma 4 26B-A4B IQ2_M (ub256) gained +9.70% prefill (`3,765.1 -> 4,130.4 t/s`), +0.86% decode, -5.46% reply ms. The SM86 F16 cuBLAS regression was fixed in `86de0f43a` ([RE-011](rough-edges.md#re-011)).
+
 ## Remaining gaps to llmp
 
 **How much of each large gap is left on GB10?** Each row compares the starting combination, an updated combination and llmp within a single short run. Both fork builds still save checkpoints. The two rightmost columns give a separate diagnostic with saves disabled on the updated build, when measured. It cannot count as a replacement for the same service with rollback. All differences are in ms per request. Positive gaps favor llmp. Subtract the time saved once from the initial reply gap to get the remaining reply gap.
