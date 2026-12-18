@@ -1130,7 +1130,7 @@ static __device__ __forceinline__ void mmq_get_tile_indices(
 
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 // force_tiling lets the host use the native tiled path for configs that normally use Stream-K.
-// With force_tiling, column_group > 0 selects a 1D grid of expert tiles in column groups, see launch_mul_mat_q.
+// On tiled paths, column_group > 0 selects a 1D grid of expert tiles in column groups, see launch_mul_mat_q.
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, mmq_iter_order iter_order = MMQ_ITER_ORDER_IWZJ>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1),
@@ -1211,12 +1211,13 @@ static __global__ void mul_mat_q(
         int jt = blockIdx.x;
         int it = blockIdx.y;
 #endif // defined(GGML_USE_HIP)
-        if (force_tiling && column_group > 0) {
+        if (column_group > 0) {
             // All row tiles of column_group entries of the tile list, then the next entries.
-            const int span  = column_group*int(nti);
-            const int first = blockIdx.x / span * column_group;
-            const int width = min(column_group, int(ntj.z) - first);
-            const int r     = blockIdx.x % span;
+            const int nti_dst = (nrows_x + I_dst - 1) / I_dst;
+            const int span    = column_group * nti_dst;
+            const int first   = blockIdx.x / span * column_group;
+            const int width   = min(column_group, int(ntj.z) - first);
+            const int r       = blockIdx.x % span;
             it = r / width;
             jt = first + r % width;
         }
@@ -1650,42 +1651,44 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const uint3 channel_ratio_fd   = init_fastdiv_values(channel_ratio);
     const uint3 sample_ratio_fd    = init_fastdiv_values(sample_ratio);
 
+    const int64_t ntiles_dst = int64_t(args.ntj) * nti * ntzw;
+    const int64_t tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
+    const int64_t tiles_efficiency_percent = tiles_nwaves > 0 ? 100 * ntiles_dst / (int64_t(nsm) * tiles_nwaves) : 0;
+
+    // With full waves on NVIDIA, expert products with at least 64 columns use tiling in column groups so src1 tiles stay in L2.
+    const int column_group = J >= 64 && args.ids_dst && GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 &&
+        ntzw == 1 && ntiles_dst > 0 && ntiles_dst <= INT_MAX ?
+        mmq_get_expert_column_group(args.ntj, args.nchannels_x) : 0;
+
     if (has_fusion || !config.stream_k) {
-        GGML_ASSERT((rows_innermost ? args.ntj : nti) <= 65535); // gridDim.y limit
-        mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+        const int column_group_tiling = has_fusion ? column_group : 0;
+        GGML_ASSERT(column_group_tiling > 0 || (rows_innermost ? args.ntj : nti) <= 65535); // gridDim.y limit
+        const dim3 block_nums = column_group_tiling > 0 ? dim3(int(ntiles_dst), 1, 1) : block_nums_xy_tiling;
+        mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums, block_dims, nbytes_shared, stream>>>
             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntj_fd, make_uint3(0, 0, 0), args.type_dst, args.q8_layout, 0);
+             ntj_fd, make_uint3(0, 0, 0), args.type_dst, args.q8_layout, column_group_tiling);
         return;
     }
 
-    // Stream-K adds scheduling and fixup overhead when regular tiling already provides enough parallel work.
-    const int ntiles_dst = args.ntj * nti * ntzw;
-    const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
-    const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
     // GCN and CDNA configs run several blocks per CU, so stream-k uses one block per occupancy slot.
     const bool multi_block_cu = GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc);
     const int stream_k_blocks = multi_block_cu ? nsm * config.occupancy : nsm;
 
     const int k_chunks = (args.ncols_x + config.K_vram - 1) / config.K_vram;
-    // Use tiling when Stream-K is unlikely to improve performance:
+    // Stream-K adds scheduling and fixup overhead when regular tiling already provides enough parallel work.
     // With at least 2 full waves of tiles, tiling already saturates the device and Stream-K only adds overhead.
     // With few K chunks per tile, the extra parallelism of Stream-K is not needed.
     const bool force_tiling = multi_block_cu &&
         (tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
          k_chunks <= config.occupancy * tiles_nwaves);
 
-    // With full waves on NVIDIA, stream-k gives each block one whole tile. Expert products with at least 64 columns then use
-    // tiling instead, in column groups: the src1 tiles of a group stay in L2 while all its row tiles use them.
-    const int column_group = J >= 64 && args.ids_dst && GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 && ntzw == 1 ?
-        mmq_get_expert_column_group(args.ntj, args.nchannels_x) : 0;
-
     if (force_tiling || column_group > 0) {
         GGML_ASSERT(column_group > 0 || nti <= 65535);
-        const dim3 block_nums = column_group > 0 ? dim3(ntiles_dst, 1, 1) : block_nums_xy_tiling;
+        const dim3 block_nums = column_group > 0 ? dim3(int(ntiles_dst), 1, 1) : block_nums_xy_tiling;
         CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true>), nbytes_shared);
         mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums, block_dims, nbytes_shared, stream>>>
             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
@@ -1699,8 +1702,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
-    const int nwork = ntiles_dst * k_chunks; // Maximum number of CUDA blocks that can do useful work.
-    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : std::min(stream_k_blocks, nwork);
+    const int nwork = int(ntiles_dst) * k_chunks; // Maximum number of CUDA blocks that can do useful work.
+    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? int(ntiles_dst) : std::min(stream_k_blocks, nwork);
     if (multi_block_cu && ntiles_dst < nsm) {
         // Use a 512-thread budget per CU when the tiles do not fill the device.
         nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
