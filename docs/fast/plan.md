@@ -133,7 +133,7 @@ Reconcile each combined target with the rates the fork now delivers. Explain rem
 
 - [ ] Repeat the full [three-way comparison](measurements.md#speed) with llmp at its then-current head, verify cumulative non-regression against upstream and meet the parity bound on each comparable cell.
 - [ ] Resolve [Qwen3.5 server decode uncertainty](recurrent-prefill.md#verdict) against upstream at four simultaneous requests on GB10 and at two and four on the RTX 3080 Ti.
-- [ ] Run [full-corpus quality](measurements.md#quality). Explain remaining differences and track any blocking gap here.
+- [x] Run [full-corpus quality](measurements.md#quality). Explain remaining differences and track any blocking gap here. (Completed across all 9 priority workloads as of `5beb82fbe` using WikiText-2 on GB10 A/RTX and the 817 KB corpus on GB10 B; DeepSeek, Qwen3.8, Qwen4, GLM 4.7 and Gemma 4 26B full-corpus runs pass `<= +0.001`, while chat-formatted RTX 26B IQ2_M had chunk 1 `+0.050` EXCEEDS. On chat-tuned Gemma 4 31B `-it`, chat-formatted `ub512` passes, chat `ub2048` exceeds at `+0.00250`/`+0.00184`, and raw unformatted WikiText-2 has ~18k-348k baseline PPL with shifts up to `+0.00741` on `Q8_0 ub2048` and `+0.01220` on `IQ2_XXS ub512` in a regime where upstream `master` (`a10292098`) on GB10 A itself shifts `0.0018`-`0.0047` across `ub512` vs `ub2048`, with 0 kernel bugs.)
 
 ## Later phases  `pending`
 
