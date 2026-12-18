@@ -3332,8 +3332,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     return use_cuda_graph;
 }
 
+// single-row and multi-row graphs get separate cache entries when nodes[0] tracks batch rows
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    if (cgraph->n_nodes == 0 || !cgraph->nodes[0]) {
+        return nullptr;
+    }
+    GGML_ASSERT((uintptr_t(cgraph->nodes[0]) & 1u) == 0);
+    const uintptr_t multi_row = ggml_nrows(cgraph->nodes[0]) > 1 ? 1u : 0u;
+    return (const void *) (uintptr_t(cgraph->nodes[0]) | multi_row);
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
@@ -3418,21 +3424,59 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
+static std::vector<ggml_cuda_graph_kernel_sig> ggml_cuda_graph_get_kernel_sigs(cudaGraph_t cuda_graph) {
+    std::vector<ggml_cuda_graph_kernel_sig> sigs;
+    size_t n_nodes = 0;
+    CUDA_CHECK(cudaGraphGetNodes(cuda_graph, nullptr, &n_nodes));
+    if (n_nodes == 0) {
+        return sigs;
+    }
+    std::vector<cudaGraphNode_t> nodes(n_nodes);
+    CUDA_CHECK(cudaGraphGetNodes(cuda_graph, nodes.data(), &n_nodes));
+    sigs.reserve(n_nodes);
+    for (size_t i = 0; i < n_nodes; ++i) {
+        cudaGraphNodeType type;
+        CUDA_CHECK(cudaGraphNodeGetType(nodes[i], &type));
+        if (type != cudaGraphNodeTypeKernel) {
+            continue;
+        }
+        cudaKernelNodeParams params = {};
+        const cudaError_t stat = cudaGraphKernelNodeGetParams(nodes[i], &params);
+        if (stat == cudaErrorInvalidDeviceFunction) {
+            // Driver-API (e.g. cuBLAS/rocBLAS) kernel nodes have no runtime host stub.
+            (void) cudaGetLastError();
+            sigs.push_back({ nullptr, 0, dim3(0, 0, 0) });
+        } else {
+            CUDA_CHECK(stat);
+            sigs.push_back({ params.func, params.sharedMemBytes, params.blockDim });
+        }
+    }
+    return sigs;
+}
+
 static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
+    std::vector<ggml_cuda_graph_kernel_sig> kernel_sigs = ggml_cuda_graph_get_kernel_sigs(cuda_graph);
+    bool need_reinstantiate = instance.kernel_sigs != kernel_sigs;
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
-    if (instance.clusters != clusters) {
-        if (ggml_cuda_graph_debug_enabled()) {
-            GGML_LOG_DEBUG("%s: cluster dims changed, re-instantiating CUDA graph\n", __func__);
-        }
-        CUDA_CHECK(cudaGraphExecDestroy(instance));
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
-        instance.clusters = std::move(clusters);
-        return;
-    }
+    need_reinstantiate = need_reinstantiate || instance.clusters != clusters;
 #else
     GGML_UNUSED(device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+
+    if (need_reinstantiate) {
+        if (ggml_cuda_graph_debug_enabled()) {
+            GGML_LOG_DEBUG("%s: kernel signatures or cluster dims changed, re-instantiating CUDA graph\n", __func__);
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(instance));
+        instance.handle = nullptr;
+        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+        instance.kernel_sigs = std::move(kernel_sigs);
+#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+        instance.clusters = std::move(clusters);
+#endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+        return;
+    }
 
 #if CUDART_VERSION >= 12000
     cudaGraphExecUpdateResultInfo result_info;
@@ -3479,6 +3523,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back();
         CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
+        graph->instances[idx].kernel_sigs = ggml_cuda_graph_get_kernel_sigs(cuda_graph);
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
         graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK

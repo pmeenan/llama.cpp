@@ -29,8 +29,21 @@ struct ggml_cuda_graph_cluster {
 };
 #endif
 
+// kernel launch signature, re-instantiate when it changes
+struct ggml_cuda_graph_kernel_sig {
+    const void * func;
+    unsigned int shared_mem_bytes;
+    dim3         block_dim;
+
+    bool operator==(const ggml_cuda_graph_kernel_sig & other) const {
+        return func == other.func && shared_mem_bytes == other.shared_mem_bytes &&
+               block_dim.x == other.block_dim.x && block_dim.y == other.block_dim.y && block_dim.z == other.block_dim.z;
+    }
+};
+
 struct ggml_cuda_graph_instance {
     cudaGraphExec_t handle = nullptr;
+    std::vector<ggml_cuda_graph_kernel_sig> kernel_sigs;
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters;
 #endif
