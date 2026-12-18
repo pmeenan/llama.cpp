@@ -53,18 +53,22 @@ struct server_prompt {
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
 };
 
+struct common_speculative;
+
 struct server_prompt_data {
     common_state_data main;
     common_state_data drft;
+    std::vector<uint8_t> spec;
 
     size_t size() const {
-        return main.size() + drft.size();
+        return main.size() + drft.size() + spec.size();
     }
 };
 
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+    llama_pos pos_min = -1;
 
     size_t size() const {
         size_t res = data.size();
@@ -78,11 +82,14 @@ struct server_prompt_cache_state {
 };
 
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, int32_t n_swa, bool has_recurrent)
+        : n_swa_reuse(has_recurrent ? 0 : n_swa), can_trim(!has_recurrent && n_swa == 0) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
     }
 
+    const int32_t n_swa_reuse;
+    const bool can_trim;
     std::list<server_prompt_cache_state> states;
 
     // in bytes, 0 = no limit
@@ -95,7 +102,7 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, std::vector<uint8_t> spec, llama_pos pos_min);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
@@ -105,7 +112,7 @@ struct server_prompt_cache {
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
     // restore the result of find_better into the slot `id_slot`
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec);
 
     void update();
 };

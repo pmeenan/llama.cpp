@@ -3,6 +3,7 @@
 #include "common.h"
 #include "llama.h"
 #include "log.h"
+#include "speculative.h"
 
 #include <algorithm>
 
@@ -22,7 +23,8 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold) {
+    // A copied short SWA prefix can continue directly before the first eviction.
+    if (pos_min < pos_min_thold || (pos_min == 0 && has_new_tokens && n_prefix == n_tokens() && n_prefix <= n_swa)) {
         return res;
     }
 
@@ -81,12 +83,20 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, std::vector<uint8_t> spec, llama_pos pos_min) {
+    // A longer SWA or recurrent state can lose the state at a branch point.
+    const auto covers = [&](const server_prompt & longer, int len) {
+        return can_trim || longer.n_tokens() == len ||
+            std::any_of(longer.checkpoints.begin(), longer.checkpoints.end(), [len](const auto & ckpt) {
+                return ckpt->n_tokens == len;
+            });
+    };
+
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+        if (cur_lcp_len == prompt.n_tokens() && covers(it->prompt, cur_lcp_len) && are_lora_equal(it->prompt.lora, prompt.lora)) {
             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
             return nullptr;
         }
@@ -98,7 +108,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         checkpoints_size += ckpt->size();
     }
 
-    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+    const size_t state_size_new = state_size_tgt + state_size_dft + spec.size() + checkpoints_size;
 
     // skip over-limit entries to avoid disturbing the cache
     if (limit_size > 0 && state_size_new > limit_size) {
@@ -111,7 +121,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     for (auto it = states.begin(); it != states.end();) {
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+        if (len == it->prompt.n_tokens() && len < prompt.n_tokens() && covers(prompt, len) && are_lora_equal(it->prompt.lora, prompt.lora)) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
             it = states.erase(it);
@@ -150,15 +160,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     states.push_back({
-        /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
-            /*.lora        =*/ prompt.lora,
-        },
-        /*.data   =*/ {
-            /*.main =*/ std::move(state_data_tgt),
-            /*.drft =*/ std::move(state_data_dft),
-        },
+        prompt.clone(),
+        { std::move(state_data_tgt), std::move(state_data_dft), std::move(spec) },
+        pos_min,
     });
 
     return &states.back();
@@ -196,6 +200,10 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             continue;
         }
 
+        if (!can_trim && lcp_cur > 0 && it->prompt.get_reuse(lcp_cur, lcp_cur < (int) tokens_new.size(), n_swa_reuse, it->pos_min).n_past == 0) {
+            continue;
+        }
+
         if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
@@ -218,14 +226,10 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
     return find_better(prompt, tokens_new, lora_new, lcp) != states.cend();
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, common_speculative * spec) {
     int lcp_best = 0;
 
-    const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
-
-    // an empty erase gives a mutable iterator to the same entry, its prompt is moved out below
-    const auto it_best = states.erase(it_found, it_found);
-
+    const auto it_best = find_better(prompt, tokens_new, lora_new, lcp_best);
     if (it_best != states.end()) {
         const int64_t t_start = ggml_time_us();
 
@@ -264,9 +268,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
         }
 
-        prompt = std::move(it_best->prompt);
-
-        states.erase(it_best);
+        common_speculative_set_state(spec, id_slot, it_best->data.spec);
+        prompt = it_best->prompt.clone();
+        states.splice(states.end(), states, it_best);
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
     }

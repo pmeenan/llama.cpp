@@ -338,6 +338,7 @@ Three unlanded experiments merit a comparison in llmp. Check ordered attention f
 | `3c1be7502`, `src/kernels/ggml/capabilities.cc`, `src/kernels/ggml/ops_ext.cu`, `src/kernels/ggml/lower.cc`, `src/components/hc.cc` | `125c4a7a8`: gate low-bit BF16 expert-down carry on `>= 16` avg routed columns/expert and compute `hc_post_norm` F32 `norm` from unrounded F32 register `v` while still storing BF16 `streams`. | Brought Qwen3.8 101-chunk ub512 NLL from +0.001020 FAIL to +0.000962 PASS with no measured speed loss at ub4096. Check `hc_post_norm` F32 `v` reuse in llmp. |
 | `3c1be7502`, `src/providers/cuda/cuda_device_runtime.cc`, `src/providers/cuda/cuda_conditional_graph.cu`, `src/kernels/ggml/launch.cu` | `d2596290d`: tag `ggml_cuda_graph_get_key` bit 0 for multi-row graphs and re-instantiate instead of `cudaGraphExecUpdate` when kernel `(func, sharedMemBytes, blockDim)` changes (tolerating `cudaErrorInvalidDeviceFunction` on cuBLAS/rocBLAS nodes). | Recovered +5.25% RTX 3080 Ti Gemma 4 26B IQ2_M decode after a 4-token checkpoint prefill tail, cutting the two-block closing-matrix gap vs llmp from +154.9 ms (`5b402defc`) to +113.0 ms (`5beb82fbe`). Check whether llmp hits the same SM86 `cudaGraphExecUpdate` carveout slowdown across shape swaps. |
 | `85c074541`, `src/execution/history_drafts.cc`, `src/execution/cross_history.cc`, `src/execution/sampling.cc` | Phase 2 baseline & Slice 3: `fast --spec-type history` reached 107.11 tok/s vs llmp 100.73 tok/s (+6.33%) on GB10 A Gemma 4 26B MXFP4 Track A (4-block ABBA, reasoning off, 40/40 exact matches); `fast` sampled MTP3 (`--spec-draft-sampling probabilistic`) reached 76.78 tok/s vs llmp 62.02 tok/s (+23.8%) on GB10 A Gemma 4 26B MXFP4 Track B C1. | Check llmp's sampled MTP verification overhead and history-only dispatch overhead on GB10 A Gemma 4 26B MXFP4. |
+| `85c074541`, `src/runtime/llm.cc`, `src/engine/decoding.cc` | Phase 2 GB10 B baseline: `fast` Qwen4 35B Q8_0 C4 MTP3 reached 101.23 tok/s vs llmp 74.98 tok/s (+35.0%); `fast` DeepSeek V4 Flash DSpark beat llmp at C1 (25.81 vs 25.10) and C4 (36.95 vs 35.58). Also `llmp-runtime` refused DeepSeek V4 Flash Track A (`history_rows=15`) with rc=1 (`a verify of 16 rows writes layer 2 state compressed_kv's 8 cells twice`). | Check llmp's C4 MTP scheduling on Qwen4 35B and DeepSeek V4 Flash 16-row verify `compressed_kv` cell-count guard. |
 
 ### Phase 2 history drafts (Slice 3, Item 2)
 
@@ -353,3 +354,21 @@ Qualified on GB10 A (`spark`), RTX 3080 Ti, and non-CUDA CPU (`-ngl 0 --device n
 | CPU (`--device none`) Gemma 4 E2B Q4_K_M | 5.47 (21.83 decode) | - | 6.28 (46.84 decode) | - | 1.148x wall (2.146x decode) | - | 5/5 |
 
 Default-thinking divergence root cause (GB10 A Gemma 4 26B MXFP4): `ngram-cache` also diverged from plain (3/5), reproducing `history` exactly on both divergences; all 4 `history` divergences swapped the top-2 near-tied tokens; and with `-ub 1` (single-row verification), `history` matched plain 5/5 (100%) while accepting 385/688 drafts, confirming ordinary multi-row FP tie-breaking rather than a state bug.
+
+### Phase 2 checkpoints and concurrent shared-prefix reuse (Slice 1, Item 3)
+
+Fork implementation inspired by llmp `85c074541` prefix-reuse and checkpoint boundary policies (no llmp code copied; MIT). Gates `do_checkpoint` on `cache_prompt && !is_stateless() && !is_enc_dec`, removes redundant `{4 + n_ubatch}` tail splits (keeping `{4}` with `tail_window = n_ubatch` on recurrent/RS models), makes `server_prompt_cache::load()` non-destructive (clone + LRU splice) with branch-point retention, adds three-path concurrent shared-prefix reuse (warm-slot divergence save, aligned busy-peer snapshot, generalized `SLOT_STATE_WAIT_OTHER` cold leader/follower with cancellation promotion), and serializes speculative state across cache restore and slot copy.
+
+Qualified on GB10 A (`spark`), RTX 3080 Ti, and non-CUDA CPU (`--device none`, D-004) in mirrored ABBA blocks (Track C):
+
+| Host and workload | Before ms | Candidate ms | Speedup [95% CI] | Concurrent reuse |
+| --- | ---: | ---: | --- | --- |
+| GB10 A Gemma 4 26B MXFP4 C4 (4 blocks) | 17,054 | 9,901 | 1.723x [1.710, 1.735] (cold -284 ms) | 1/4 -> 4/4 |
+| GB10 A Gemma 4 31B Q4_K_XL C4 (2 blocks) | 67,766 | 42,683 | 1.588x [1.566, 1.610] (cold -490 ms) | 1/4 -> 4/4 |
+| GB10 A Gemma 4 31B Q4_K_XL C1 (2 blocks) | 38,283 | 36,210 | 1.057x [1.025, 1.090] (warm -250..-260 ms) | - |
+| GB10 A Gemma 4 26B plain control (4 blocks) | 3,167 | 2,886 | 1.097x [1.094, 1.101] (decode 1.0011x) | - |
+| RTX 3080 Ti Gemma 4 E2B C4 (4 blocks) | 2,984.3 | 1,972.3 | 1.513x [1.504, 1.522] (conc 1,201 -> 261 ms) | 1/4 -> 4/4 |
+| RTX 3080 Ti Gemma 4 31B IQ2_XXS C1 (2 blocks) | 14,692.9 | 13,133.0 | 1.119x [1.094, 1.144] (8/8 exact) | - |
+| CPU (`--device none`) Gemma 4 E2B C2 | 110,642.5 | 76,930.1 | 1.438x (conc 33,261 -> 3,068 ms) | 1/2 -> 2/2 |
+
+Post-review B3 fix (`min_branch = n_ubatch` on warm-slot save) verified on RTX E2B C4 (2 mirrored blocks): Turn 2 improved from 171.6 ms (`before`) to 157.8 ms (`candidate`) while keeping C4 concurrent latency at 258.0 ms vs 1,238.8 ms (4/4 reuse). `test-server-component` passed (73 tests, 370 assertions, 0 failures).

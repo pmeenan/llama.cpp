@@ -141,7 +141,7 @@ static std::vector<llama_token> server_sample_and_accept_synth(
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
 enum slot_state {
     SLOT_STATE_IDLE,
-    SLOT_STATE_WAIT_OTHER, // after assigning a task, but waiting for parent slot to process prompt
+    SLOT_STATE_WAIT_OTHER, // after assigning a task, but waiting for another slot to process a prefix
     SLOT_STATE_STARTED,    // after assigning a task and about to process prompt
     SLOT_STATE_PROCESSING_PROMPT,
     SLOT_STATE_DONE_PROMPT,
@@ -352,6 +352,9 @@ struct server_slot {
 
     // state
     slot_state state = SLOT_STATE_IDLE;
+    int32_t wait_slot_id  = -1;
+    int32_t wait_n_tokens = 0;
+    bool prompt_copy_pending = false;
 
     server_prompt prompt;
 
@@ -370,7 +373,10 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        std::vector<uint8_t> data_spec;
+        common_speculative_get_state(spec, id, data_spec);
+        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, std::move(data_spec), pos_min);
         if (cur == nullptr) {
             return false;
         }
@@ -389,7 +395,7 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, spec);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -444,6 +450,8 @@ struct server_slot {
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
+        wait_slot_id  = -1;
+        wait_n_tokens = 0;
         spec_is_replay = false;
 
         last_nl_pos    = 0;
@@ -903,24 +911,23 @@ struct server_slot {
     }
 
     // the other slot continues from the tokens processed so far
-    void copy_prompt_to(server_slot & other) const {
+    void copy_prompt_to(server_slot & other, bool cross_stream = true) const {
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
 
+        std::vector<uint8_t> data_spec;
+        common_speculative_get_state(spec, id, data_spec);
+        common_speculative_set_state(other.spec, other.id, data_spec);
         other.prompt = prompt.clone();
+        other.prompt_copy_pending = cross_stream;
     }
 
     void copy_state_to(server_slot & other) const {
         GGML_ASSERT(state == SLOT_STATE_DONE_PROMPT);
 
-        mem.seq_rm(other.id,     -1, -1);
-        mem.seq_cp(id, other.id, -1, -1);
-
+        copy_prompt_to(other);
         other.i_batch = i_batch;
-
-        other.stats = stats;
-
-        other.prompt = prompt.clone();
+        other.stats   = stats;
         other.init_sampler();
     }
 };
@@ -1619,6 +1626,33 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                // if a leader was cancelled, continue with the first waiter and its common prefix
+                server_slot * leader = nullptr;
+                const int32_t min_wait = (int32_t) llama_n_ubatch(ctx_tgt);
+                for (auto & peer : slots) {
+                    if (peer.wait_slot_id != id_slot) {
+                        continue;
+                    }
+                    if (!leader) {
+                        leader = &peer;
+                        peer.wait_slot_id  = -1;
+                        peer.wait_n_tokens = 0;
+                        peer.state = SLOT_STATE_STARTED;
+                    } else {
+                        const int32_t new_wait = std::min({ peer.wait_n_tokens, leader->task->n_tokens() - 1,
+                                (int32_t) leader->task->tokens.get_common_prefix(peer.task->tokens) });
+                        const int32_t own_lcp = are_lora_equal(peer.prompt.lora, peer.lora)
+                                ? peer.prompt.tokens.get_common_prefix(peer.task->tokens) : 0;
+                        if (new_wait > own_lcp && new_wait >= min_wait && leader->prompt.n_tokens() < new_wait) {
+                            peer.wait_slot_id  = leader->id;
+                            peer.wait_n_tokens = new_wait;
+                        } else {
+                            peer.wait_slot_id  = -1;
+                            peer.wait_n_tokens = 0;
+                            peer.state = SLOT_STATE_STARTED;
+                        }
+                    }
+                }
                 queue_tasks.pop_deferred_task(id_slot);
             };
 
@@ -1682,7 +1716,8 @@ private:
             }
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, n_swa,
+                    llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt));
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -1911,7 +1946,7 @@ private:
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        if (task.params.cache_prompt && !slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
@@ -1980,6 +2015,83 @@ private:
     // per-request lora if given, otherwise the global config
     std::vector<common_adapter_lora_info> get_task_lora(const server_task & task) const {
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
+    }
+
+    bool can_share_prompt(const server_task & task) const {
+        return slots.size() > 1 && prompt_cache && !is_enc_dec && task.type == SERVER_TASK_TYPE_COMPLETION &&
+            task.params.cache_prompt && !task.is_stateless() && !task.is_parent() && !task.is_child() &&
+            !task.tokens.empty() && !task.tokens.n_media();
+    }
+
+    // save a warm branch before it diverges, or obtain a better snapshot from a busy peer
+    bool prepare_shared_prompt(server_slot & slot, const server_task & task) {
+        const auto lora = get_task_lora(task);
+        if (lora_all_alora(lora)) {
+            return false;
+        }
+
+        const int32_t min_branch = (int32_t) llama_n_ubatch(ctx_tgt);
+        const int32_t local = are_lora_equal(slot.prompt.lora, lora) ? slot.prompt.tokens.get_common_prefix(task.tokens) : 0;
+        int cached = 0;
+        prompt_cache->find_better({}, task.tokens, lora, cached);
+        if (local > cached && local >= min_branch && slot.prompt.n_tokens() - local >= min_branch) {
+            slot.prompt_save(*prompt_cache);
+            prompt_cache->update();
+        }
+
+        const float local_f_keep = slot.prompt.n_tokens() > 0 ? float(local) / slot.prompt.n_tokens() : 0.0f;
+        const float local_f_sim  = float(local) / task.tokens.size();
+
+        const server_slot * best = nullptr;
+        int32_t best_len = std::max(local, cached);
+        for (const auto & peer : slots) {
+            if (!peer.is_processing() || !can_share_prompt(*peer.task) || !are_lora_equal(peer.prompt.lora, lora)) {
+                continue;
+            }
+
+            const int32_t len = peer.prompt.tokens.get_common_prefix(task.tokens);
+            if ((peer.state == SLOT_STATE_STARTED || peer.state == SLOT_STATE_PROCESSING_PROMPT) &&
+                    peer.prompt.tokens.size() < peer.task->tokens.get_common_prefix(task.tokens)) {
+                continue;
+            }
+            const float peer_f_keep = peer.prompt.n_tokens() > 0 ? float(len) / peer.prompt.n_tokens() : 0.0f;
+            const float peer_f_sim  = float(len) / task.tokens.size();
+            if (len <= best_len || peer_f_sim <= slot_sched.slot_prompt_similarity ||
+                    peer_f_keep < 0.25f || peer_f_keep <= local_f_keep || peer_f_sim <= local_f_sim) {
+                continue;
+            }
+            const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), peer.id);
+            if (pos_min >= 0 && peer.prompt.get_reuse(len, len < task.n_tokens(), n_swa_reuse, pos_min).n_past > 0) {
+                best = &peer;
+                best_len = len;
+            }
+        }
+        return best && best->prompt_save(*prompt_cache);
+    }
+
+    void wait_for_shared_prompt(server_slot & slot) {
+        const auto & task = *slot.task;
+        if (lora_all_alora(slot.lora) || !slot.can_split()) {
+            return;
+        }
+
+        int32_t best_len = slot.prompt.tokens.get_common_prefix(task.tokens);
+        for (const auto & peer : slots) {
+            if (&peer == &slot || (peer.state != SLOT_STATE_STARTED && peer.state != SLOT_STATE_PROCESSING_PROMPT) ||
+                    !can_share_prompt(*peer.task) || !are_lora_equal(slot.lora, peer.lora) || !peer.can_split()) {
+                continue;
+            }
+
+            // both requests need at least one token of their own to obtain logits
+            const int32_t len = std::min({ (int32_t) task.tokens.get_common_prefix(peer.task->tokens),
+                    task.n_tokens() - 1, peer.task->n_tokens() - 1 });
+            if (len > best_len && len >= (int32_t) llama_n_ubatch(ctx_tgt) && peer.prompt.n_tokens() < len) {
+                slot.wait_slot_id  = peer.id;
+                slot.wait_n_tokens = len;
+                slot.state = SLOT_STATE_WAIT_OTHER;
+                best_len = len;
+            }
+        }
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
@@ -3117,7 +3229,9 @@ private:
                     }
 
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
+                    const bool share = can_share_prompt(task);
+                    const bool saved_peer = share && prepare_shared_prompt(*slot, task);
+                    if ((plan.update_cache || saved_peer) && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }
 
@@ -3131,6 +3245,9 @@ private:
                         break; // drop the task
                     }
 
+                    if (share) {
+                        wait_for_shared_prompt(*slot);
+                    }
                     cache_idle_slots();
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
@@ -3818,6 +3935,7 @@ private:
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
+            slot.prompt_copy_pending = false;
             if (slot.task && (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME)) {
                 // TTS and realtime conversation slots drive their own decode loop, never enter the shared batch
                 return;
@@ -4063,10 +4181,10 @@ private:
                     return;
                 }
 
-                // check if this is a child slot
                 if (slot.state == SLOT_STATE_WAIT_OTHER) {
-                    SLT_DBG(slot, "%s", "waiting for parent slot to complete\n");
-                    SLT_DBG(slot, "%s", "__TEST_TAG_WAIT_PARENT_SLOT__\n");
+                    if (slot.wait_slot_id < 0) {
+                        SLT_DBG(slot, "%s", "__TEST_TAG_WAIT_PARENT_SLOT__\n");
+                    }
                     return;
                 }
 
@@ -4406,7 +4524,24 @@ private:
                     slot.mem.seq_rm(slot.id, p0, -1);
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
-                    bool wait_shared = false;
+                    int32_t split_pos = slot.task->n_tokens();
+                    for (auto & peer : slots) {
+                        if (peer.wait_slot_id != slot.id) {
+                            continue;
+                        }
+                        if (slot.prompt.n_tokens() < peer.wait_n_tokens) {
+                            split_pos = std::min(split_pos, peer.wait_n_tokens);
+                            continue;
+                        }
+                        if (slot.prompt.n_tokens() == peer.wait_n_tokens) {
+                            SLT_DBG(slot, "copying %d shared tokens to peer %d\n", peer.wait_n_tokens, peer.id);
+                            slot.copy_prompt_to(peer, !params_base.kv_unified);
+                        }
+                        peer.wait_slot_id  = -1;
+                        peer.wait_n_tokens = 0;
+                        peer.state = SLOT_STATE_STARTED;
+                    }
+
                     if (slot.task->n_tokens_shared > 0) {
                         const bool is_shared_done = slot.prompt.n_tokens() == slot.task->n_tokens_shared;
                         for (auto & other : slots) {
@@ -4415,10 +4550,10 @@ private:
                             }
                             if (is_shared_done) {
                                 SLT_TRC(slot, " - copying shared prompt (%d tokens) to child %d\n", slot.prompt.n_tokens(), other.id);
-                                slot.copy_prompt_to(other);
+                                slot.copy_prompt_to(other, !params_base.kv_unified);
                                 other.state = SLOT_STATE_STARTED;
                             } else {
-                                wait_shared = true;
+                                split_pos = std::min(split_pos, slot.task->n_tokens_shared);
                             }
                         }
                     }
@@ -4437,7 +4572,8 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 &&
+                        slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec;
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -4506,6 +4642,9 @@ private:
 
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
+                    const bool is_recurrent_rm = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
+                    const int32_t tail_window = is_recurrent_rm ? n_ubatch : (n_swa > 0 ? n_swa / 2 : params_base.checkpoint_min_step);
+                    const bool split_tail = do_checkpoint && (is_recurrent_rm || last_user_pos < 0 || slot.task->n_tokens() - last_user_pos > tail_window);
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
@@ -4518,7 +4657,7 @@ private:
                         }
 
                         // stop at the end of the shared prefix, the children are started from this state
-                        if (wait_shared && slot.prompt.n_tokens() == slot.task->n_tokens_shared) {
+                        if (slot.prompt.n_tokens() == split_pos) {
                             break;
                         }
 
@@ -4556,25 +4695,8 @@ private:
                             }
                         }
 
-                        // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
-                        // create checkpoints that many tokens before the end of the prompt:
-                        //  - 4 + n_ubatch
-                        //  - 4
-                        // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
-
-                            bool should_break = false;
-                            for (int offset : checkpoint_offsets) {
-                                const int n_last = std::min(n_batch, offset);
-                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
-                                    should_break = true;
-                                    break;
-                                }
-                            }
-                            if (should_break) {
-                                break;
-                            }
+                        if (split_tail && slot.task->n_tokens() == slot.prompt.n_tokens() + std::min(n_batch, 4)) {
+                            break;
                         }
                     }
 
@@ -4623,13 +4745,14 @@ private:
                         do_checkpoint = false;
                     }
 
-                    // do not checkpoint after mtmd chunks
-                    do_checkpoint = do_checkpoint && !has_mtmd;
+                    // cross-stream seq_cp updates metadata immediately but copies the KV data at decode
+                    do_checkpoint = do_checkpoint && !has_mtmd && !slot.prompt_copy_pending;
 
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message ||
+                            (near_prompt_end && slot.task->n_tokens() - slot.prompt.checkpoints.back()->n_tokens > tail_window) ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 

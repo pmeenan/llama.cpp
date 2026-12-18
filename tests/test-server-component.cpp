@@ -280,6 +280,41 @@ static void test_server_prompt_reuse(testing & t) {
         return res;
     };
 
+    t.test("branch retention", [&](testing & t) {
+        auto shorter = make_prompt({});
+        shorter.tokens.keep_first(100);
+        const auto longer = make_prompt({});
+        const auto covered = make_prompt({{92, 99}});
+
+        server_prompt_cache causal(1, 0, 0, false);
+        causal.alloc(shorter, 1, 2, {3, 4}, 0);
+        t.assert_equal("includes speculative state", (size_t) 5, causal.size());
+        causal.alloc(longer, 1, 0, {}, 0);
+        t.assert_equal("causal state can be trimmed", (size_t) 1, causal.states.size());
+
+        server_prompt_cache swa(1, 0, 8, false);
+        swa.alloc(shorter, 1, 0, {}, 92);
+        swa.alloc(longer, 1, 0, {}, 102);
+        t.assert_equal("preserve SWA branch", (size_t) 2, swa.states.size());
+        auto branch = shorter.clone();
+        branch.tokens.push_back(999);
+        int lcp = 0;
+        const auto it = swa.find_better({}, branch.tokens, {}, lcp);
+        t.assert_true("select usable snapshot", it != swa.states.end() && it->prompt.n_tokens() == 100);
+
+        server_prompt_cache recurrent(1, 0, 0, true);
+        recurrent.alloc(longer, 1, 0, {}, 109);
+        recurrent.alloc(shorter, 1, 0, {}, 99);
+        t.assert_equal("save shorter recurrent branch", (size_t) 2, recurrent.states.size());
+
+        server_prompt_cache checkpoints(1, 0, 8, false);
+        checkpoints.alloc(shorter, 1, 0, {}, 92);
+        checkpoints.alloc(covered, 1, 0, {}, 102);
+        t.assert_equal("checkpoint covers branch", (size_t) 1, checkpoints.states.size());
+        t.assert_true("reject over-budget speculative state", !checkpoints.alloc(branch, 1, 0, std::vector<uint8_t>(1024*1024), 93));
+        t.assert_equal("rejection preserves cache", (size_t) 1, checkpoints.states.size());
+    });
+
     t.test("recurrent", [&](testing & t) {
         // a recurrent state holds one position: the live state is at 109, n_swa is 0
         const auto prompt = make_prompt({{95, 95}, {99, 99}, {105, 105}});
@@ -316,6 +351,7 @@ static void test_server_prompt_reuse(testing & t) {
         const auto prompt = make_prompt({{92, 99}});
         const llama_pos pos_min = 102;
 
+        t.assert_equal("short prefix before SWA eviction", 110, prompt.get_reuse(110, true, 128, 0).n_past);
         auto res = prompt.get_reuse(110, true, 8, pos_min);
         t.assert_true("new tokens after the prompt, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("new tokens after the prompt, n_past", 110, res.n_past);

@@ -970,6 +970,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             return;
         }
         if (data.size() != sizeof(llama_pos) + (size_t) n_embd_dec * sizeof(float)) {
+            pending_pos_last[seq_id] = -1;
             return;
         }
 
@@ -1498,6 +1499,36 @@ protected:
     }
 
 public:
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+        if (!has_markov_context || seq_id < 0 || (size_t) seq_id >= n_seq) {
+            return false;
+        }
+
+        const size_t start = seq_id * ctx_rows;
+        const size_t pos_bytes = ctx_rows * sizeof(llama_pos);
+        const size_t embd_bytes = ctx_rows * n_embd_dec * sizeof(float);
+        data.resize(pos_bytes + embd_bytes);
+        std::memcpy(data.data(),             ctx_pos.data() + start, pos_bytes);
+        std::memcpy(data.data() + pos_bytes, ctx_embd.data() + start * n_embd_dec, embd_bytes);
+        return true;
+    }
+
+    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+        if (!has_markov_context || seq_id < 0 || (size_t) seq_id >= n_seq) {
+            return;
+        }
+
+        const size_t start = seq_id * ctx_rows;
+        const size_t pos_bytes = ctx_rows * sizeof(llama_pos);
+        const size_t embd_bytes = ctx_rows * n_embd_dec * sizeof(float);
+        if (data.size() != pos_bytes + embd_bytes) {
+            std::fill_n(ctx_pos.data() + start, ctx_rows, -1);
+            return;
+        }
+        std::memcpy(ctx_pos.data() + start,               data.data(),             pos_bytes);
+        std::memcpy(ctx_embd.data() + start * n_embd_dec, data.data() + pos_bytes, embd_bytes);
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // the markov context draws: reseed per request rather than per round, or two identical requests differ
         if (has_markov_context && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
@@ -2480,6 +2511,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         if (data.size() != row_bytes) {
+            std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
             return;
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
