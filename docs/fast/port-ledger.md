@@ -82,7 +82,7 @@ The routed Q2_K down kernel adapts Entrpi/ds4 `1be6f1f26fc1027063862ec3ff37263a5
 
 ### DeepSeek V4 Sinkhorn and F16 cuBLAS output (Phase 1 big-win pass, Slice 10)
 
-Adapted the owner's llmp `3c1be7502` work under MIT (D-006) from `src/kernels/ggml/{sinkhorn_corridor.cu,mul_mat_cublas.cu}`, following the `policy551/go538`, `dsjoin538` and `go556_f16` trials. CUDA matches the four-stream HC post, projection, gates, Sinkhorn, HC pre and weighted RMS in the ordinary graph. Each block shares F16 projection weights across up to four tokens and tiles widths divisible by 16. The model schedules the attention gates together as it already does for the FFN. On NVIDIA devices with tensor cores, cuBLAS can write F32 directly for F16 weights and F16 inputs or activations converted to F16. The combined trial does not qualify this implementation for speed or quality.
+Adapted the owner's llmp `3c1be7502` work under MIT (D-006) from `src/kernels/ggml/{sinkhorn_corridor.cu,mul_mat_cublas.cu}`, following the `policy551/go538`, `dsjoin538` and `go556_f16` trials. CUDA matches the four-stream HC post, projection, gates, Sinkhorn, HC pre and weighted RMS in the ordinary graph. Each block shares F16 projection weights across up to four tokens and tiles widths divisible by 16. The model schedules the attention gates together as it already does for the FFN. On NVIDIA devices where FP32 accumulation is preferred (`prefer_fp32_acc`: GB10 and Ampere-or-newer workstation RTX/Quadro parts), cuBLAS can write F32 directly for F16 weights and F16 inputs or activations converted to F16. The combined trial does not qualify this implementation for speed or quality.
 
 ## 1. llmp's carried ggml patches
 
