@@ -458,9 +458,9 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
     auto * inp_attn_kv = !is_mla ? build_attn_inp_kv() : nullptr;
     auto * inp_attn_k  =  is_mla ? build_attn_inp_k()  : nullptr;
 
-    // Expand one complete prompt only. Keep the latent cache for decode.
+    // Expand one complete prompt of at least 256 tokens so wk_b materialization pays off. Keep the latent cache for decode.
     const bool expand_prompt = is_mla && cparams.flash_attn && cparams.offload_kqv && !cparams.training &&
-            !inp_attn_scale && !hdmd && loras->empty() && n_tokens > 1 &&
+            !inp_attn_scale && !hdmd && loras->empty() && n_tokens >= 256 &&
             n_embd_head_qk_rope > 0 && n_embd_head_qk_nope > 0 &&
             n_embd_head_k == n_embd_head_v && n_embd_head_k == 256 &&
             n_embd_head_qk_nope + n_embd_head_v < 2LL * kv_lora_rank &&
@@ -552,8 +552,12 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
             cb(kv_cmpr, "kv_cmpr", il);
 
             const auto & layer = model.layers[il];
-            const auto dev = expand_prompt ? ggml_backend_dev_type(model.dev_layer(il)) : GGML_BACKEND_DEVICE_TYPE_CPU;
-            ggml_tensor * cache = expand_prompt && can_expand(layer.wk_b) && can_expand(layer.wv_b) &&
+            // Keep early MXFP4 layers absorbed; expanding them flips early MoE routes on long runs.
+            const bool keep_absorbed = layer.wk_b && layer.wk_b->type == GGML_TYPE_MXFP4 &&
+                    uint64_t(il) <= uint64_t(hparams.n_layer_dense_lead) + 1;
+            ggml_backend_dev_t layer_dev = expand_prompt && !keep_absorbed ? model.dev_layer(il) : nullptr;
+            const auto dev = layer_dev ? ggml_backend_dev_type(layer_dev) : GGML_BACKEND_DEVICE_TYPE_CPU;
+            ggml_tensor * cache = expand_prompt && !keep_absorbed && can_expand(layer.wk_b) && can_expand(layer.wv_b) &&
                     (dev == GGML_BACKEND_DEVICE_TYPE_GPU || dev == GGML_BACKEND_DEVICE_TYPE_IGPU) ?
                     inp_attn_k->mctx->get_k(ctx0, il) : nullptr;
             if (cache && cache->type == GGML_TYPE_F16 && cache->ne[1] == 1 && cache->ne[3] == 1) {
@@ -569,21 +573,33 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
                         cache->nb[1], cache->nb[2], ggml_row_size(cache->type, kv_lora_rank));
 
                 // GET_ROWS decodes a full head at a time, so even a short MXFP4 row covers full super-blocks.
-                ggml_tensor * ids = nullptr;
-                const auto dense = [&](ggml_tensor * w) {
-                    if (w->type == GGML_TYPE_F16) {
-                        return w;
+                // Decode MXFP4 wk_b to lossless BF16 when the layer backend supports it; keep Q8_0 in F16.
+                ggml_tensor * wk = nullptr;
+                if (layer.wk_b->type == GGML_TYPE_F16) {
+                    wk = ggml_cont(ctx0, ggml_transpose(ctx0, layer.wk_b));
+                    wk = ggml_reshape_2d(ctx0, wk, kv_lora_rank, n_embd_head_qk_nope * n_head);
+                } else {
+                    ggml_tensor * ids = ggml_cast(ctx0, ggml_arange(ctx0, 0, (float) n_head, 1), GGML_TYPE_I32);
+                    ggml_tensor * heads = ggml_reshape_2d(ctx0, layer.wk_b, layer.wk_b->ne[0] * layer.wk_b->ne[1], n_head);
+                    ggml_tensor * rows = ggml_get_rows(ctx0, heads, ids);
+                    if (layer.wk_b->type == GGML_TYPE_MXFP4) {
+                        ggml_tensor * bf16 = ggml_cast(ctx0, rows, GGML_TYPE_BF16);
+                        ggml_tensor * bf16_t = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, bf16, layer.wk_b->ne[0], layer.wk_b->ne[1], n_head)));
+                        ggml_tensor * bf16_2d = ggml_reshape_2d(ctx0, bf16_t, kv_lora_rank, n_embd_head_qk_nope * n_head);
+                        ggml_tensor * bf16_mm = ggml_mul_mat(ctx0, bf16_2d, latent);
+                        if (ggml_backend_dev_supports_op(layer_dev, bf16) &&
+                                ggml_backend_dev_supports_op(layer_dev, bf16_t) &&
+                                ggml_backend_dev_supports_op(layer_dev, bf16_mm)) {
+                            wk = bf16_2d;
+                        }
                     }
-                    if (!ids) {
-                        ids = ggml_cast(ctx0, ggml_arange(ctx0, 0, (float) n_head, 1), GGML_TYPE_I32);
+                    if (!wk) {
+                        ggml_tensor * f16 = ggml_cast(ctx0, rows, GGML_TYPE_F16);
+                        wk = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, f16, layer.wk_b->ne[0], layer.wk_b->ne[1], n_head)));
+                        wk = ggml_reshape_2d(ctx0, wk, kv_lora_rank, n_embd_head_qk_nope * n_head);
                     }
-                    ggml_tensor * heads = ggml_reshape_2d(ctx0, w, w->ne[0] * w->ne[1], n_head);
-                    ggml_tensor * decoded = ggml_cast(ctx0, ggml_get_rows(ctx0, heads, ids), GGML_TYPE_F16);
-                    return ggml_reshape_3d(ctx0, decoded, w->ne[0], w->ne[1], n_head);
-                };
-                ggml_tensor * wk = ggml_cont(ctx0, ggml_transpose(ctx0, dense(layer.wk_b)));
-                wk = ggml_reshape_2d(ctx0, wk, kv_lora_rank, n_embd_head_qk_nope * n_head);
-                ggml_tensor * wv = ggml_reshape_2d(ctx0, dense(layer.wv_b), kv_lora_rank, n_embd_head_v * n_head);
+                }
+                ggml_tensor * wv = ggml_reshape_2d(ctx0, layer.wv_b, kv_lora_rank, n_embd_head_v * n_head);
 
                 ggml_tensor * k = ggml_cast(ctx0, build_lora_mm(wk, latent), GGML_TYPE_F16);
                 ggml_tensor * v = ggml_cast(ctx0, build_lora_mm(wv, latent), GGML_TYPE_F16);
