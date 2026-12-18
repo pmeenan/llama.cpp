@@ -371,4 +371,24 @@ Qualified on GB10 A (`spark`), RTX 3080 Ti, and non-CUDA CPU (`--device none`, D
 | RTX 3080 Ti Gemma 4 31B IQ2_XXS C1 (2 blocks) | 14,692.9 | 13,133.0 | 1.119x [1.094, 1.144] (8/8 exact) | - |
 | CPU (`--device none`) Gemma 4 E2B C2 | 110,642.5 | 76,930.1 | 1.438x (conc 33,261 -> 3,068 ms) | 1/2 -> 2/2 |
 
-Post-review B3 fix (`min_branch = n_ubatch` on warm-slot save) verified on RTX E2B C4 (2 mirrored blocks): Turn 2 improved from 171.6 ms (`before`) to 157.8 ms (`candidate`) while keeping C4 concurrent latency at 258.0 ms vs 1,238.8 ms (4/4 reuse). `test-server-component` passed (73 tests, 370 assertions, 0 failures).
+Post-review B3 fix (`min_branch = n_ubatch` on warm-slot save) verified on RTX E2B C4 (2 mirrored blocks): Turn 2 improved from 171.6 ms (`before`) to 157.8 ms (`candidate`) while keeping C4 concurrent latency at 258.0 ms vs 1,238.8 ms (4/4 reuse). GB10 B (`spark-b`) recurrent/hybrid verification (B2 fix) confirmed zero multi-turn regression and 1/4 -> 4/4 concurrent branch reuse: Qwen4 35B Q8_0 C1 8.53 -> 8.46 s, C4 15.84 -> 9.64 s (conc 7.32 -> 1.20 s, 6.10x); Qwen3.8 Flash Next IQ3_XXS C1 16.31 -> 16.17 s, C4 32.66 -> 17.80 s (conc 16.09 -> 1.62 s, 9.93x). Track A `--spec-type history` on GB10 B also beat llmp on both models: Qwen4 61.84 vs 59.23 tok/s (+4.4%) and Qwen3.8 Flash Next 35.11 vs 34.50 tok/s (+1.8%). `test-server-component` passed (73 tests, 370 assertions, 0 failures).
+
+### Phase 2 adaptive drafter width and concurrency speed policy (Slice 4, Items 1 and 5)
+
+Adapted the owner's `src/execution/acceptance_profile.h`, `src/execution/draft_schedule.{h,cc}`, `src/execution/speed_policy.h`, `src/execution/adaptive_wave_mode.h`, and `src/engine/adaptive_draft.{h,cc}` from llmp `85c074541000ec604b7f994df94511bbf396eab6` under MIT (D-006). Raises the default `draft.n_max` ceiling to 7 for parallel block drafters (`DFLASH`, `DFLASH2`, `DSPARK`, `LILICORR`) when `--spec-draft-n-max` is not explicitly set (keeping 3 for autoregressive drafters), honors per-wave `dp.n_max` across all learned drafters, and attaches `common_verify_width_selector` (and `common_adaptive_draft_controller` above depth 15) strictly to all-learned drafter configurations (leaving `history`, `ngram-*`, and mixed configs untouched for Slice 5).
+
+Qualified in 4-block mirrored ABBA on GB10 A (`spark`, vs `5beb82fbe`), RTX 3080 Ti, and non-CUDA CPU (`--device none`, D-004, vs `5d173fa71`):
+
+| Host and workload | Before tok/s | Candidate tok/s | Ratio [95% CI] |
+| --- | ---: | ---: | --- |
+| GB10 A Qwen3.8 27B DFlash2 C1 | 21.52 | 28.90 | 1.343x [1.286, 1.402] (16/16 exact) |
+| GB10 A Qwen3.8 27B DFlash2 C4 | 36.60 | 42.66 | 1.166x [1.034, 1.314] |
+| GB10 A Gemma 4 26B MTP C1 greedy | 74.44 | 80.36 | 1.080x [1.073, 1.086] |
+| GB10 A Gemma 4 26B MTP C1 sampled | 73.41 | 81.73 | 1.113x [1.042, 1.189] (+31.8% vs llmp 62.02) |
+| GB10 A Gemma 4 26B MTP C4 greedy | 121.28 | 131.36 | 1.083x [1.069, 1.097] |
+| RTX 3080 Ti Gemma 4 E2B MTP C1 greedy | 306.56 | 305.81 | 0.9975x [0.9818, 1.0135] (16/16 exact) |
+| RTX 3080 Ti Gemma 4 E2B MTP C1 sampled | 313.86 | 318.84 | 1.0156x [0.9859, 1.0463] |
+| RTX 3080 Ti Gemma 4 E2B MTP C4 greedy | 465.40 | 490.78 | 1.0523x [0.9354, 1.1838] |
+| CPU (`--device none`) Gemma 4 E2B MTP C1 (12 blocks) | 9.80 | 9.73 | 0.9929x [0.9817, 1.0042] (48/48 exact) |
+
+`test-speculative-schedule` and `test-history-draft` passed.

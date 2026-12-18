@@ -91,6 +91,10 @@ void common_speculative_publish_history(common_speculative * spec, int64_t conv_
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
 
+// Select one width for a decode batch. Zero skips drafting.
+int32_t common_speculative_begin_wave(common_speculative * spec, const llama_seq_id * seqs, const int32_t * n_ctx_seqs, int32_t n_seqs);
+void common_speculative_end_wave(common_speculative * spec, int32_t wave_width, int32_t chosen_w, double t_draft_ms, double t_verify_ms);
+
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
 
@@ -101,7 +105,7 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
-void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted, bool replay = false);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);

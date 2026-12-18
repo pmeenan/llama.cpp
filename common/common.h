@@ -350,6 +350,7 @@ struct common_params_model {
 
 // draft-model-based speculative decoding parameters
 struct common_params_speculative_draft {
+    bool n_max_set = false;
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
 
@@ -423,6 +424,17 @@ struct common_params_speculative {
 
     bool has_synth() const {
         return synth_len != -1.0 || !synth_rates.empty();
+    }
+
+    void set_draft_default() {
+        if (!draft.n_max_set && std::any_of(types.begin(), types.end(), [](auto t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+        })) {
+            draft.n_max = 7;
+        }
     }
 
     uint32_t need_n_rs_seq() const;

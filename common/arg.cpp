@@ -593,6 +593,8 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         }
     }
 
+    params.speculative.set_draft_default();
+
     // when a sidecar type is requested, the draft repo resolves to its sidecar instead of a full model
     const bool spec_sidecar_found = !plan_spec.mtp.local_path.empty() ||
                                     !plan_spec.dflash.local_path.empty() ||
@@ -923,6 +925,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     if (params.sampling.ignore_eos && !common_grammar_value(params.sampling.grammar).empty()) {
         throw std::invalid_argument("error: --ignore-eos is not supported with --grammar or --json-schema\n");
     }
+
+    params.speculative.set_draft_default();
 
     const bool skip_model_download =
         // server will call common_params_handle_models() later, so we skip it here
@@ -4240,12 +4244,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--spec-draft-n-max"}, "N",
-        string_format("number of tokens to draft for speculative decoding (default: %d, history: %d)", params.speculative.draft.n_max, params.speculative.history_n_max),
+        string_format("number of tokens to draft for speculative decoding (default: 7 for block drafters, %d otherwise, history: %d)", params.speculative.draft.n_max, params.speculative.history_n_max),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            params.speculative.draft.n_max_set = true;
             params.speculative.history_n_max = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));

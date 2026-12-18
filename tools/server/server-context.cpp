@@ -1285,6 +1285,7 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        params_base.speculative.set_draft_default();
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -3822,6 +3823,7 @@ private:
                     n_batch = llama_n_batch(ctx_tgt);
                 } else {
                     // try again with the updated n_batch
+                    spec_wave.count = 0;
                     continue;
                 }
             } catch (const std::exception & e) {
@@ -3931,7 +3933,16 @@ private:
         });
     }
 
+    struct {
+        int32_t count = 0;
+        int32_t width = -1;
+        int32_t rows = 0;
+        int64_t start_us = 0;
+        int64_t verify_us = 0;
+    } spec_wave;
+
     void pre_decode() {
+        spec_wave = {};
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
@@ -4035,14 +4046,47 @@ private:
             }
 
             generating.push_back(&slot);
+        });
 
+        // Prompt rows and checkpoint replays do not measure a normal decode wave.
+        if (spec && !generating.empty() && !params_base.speculative.has_synth()) {
+            const bool pending = params_base.cont_batching && std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+                return slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT;
+            });
+            if (!pending) {
+                std::vector<llama_seq_id> seqs;
+                std::vector<int32_t> lengths;
+                for (auto * slot : generating) {
+                    if (slot->spec_is_replay || !slot->spec_draft.empty() || slot->get_n_draft_max() <= 0) {
+                        break;
+                    }
+                    seqs.push_back(slot->id);
+                    lengths.push_back(slot->prompt.n_tokens());
+                }
+                if (seqs.size() == generating.size()) {
+                    spec_wave.count = (int32_t) seqs.size();
+                    spec_wave.width = common_speculative_begin_wave(spec.get(), seqs.data(), lengths.data(), spec_wave.count);
+                    spec_wave.start_us = ggml_time_us();
+                    SRV_DBG("speculative wave: slots = %d, width = %d\n", spec_wave.count, spec_wave.width);
+                }
+            }
+        }
+
+        iterate(generating, [&](server_slot & slot) {
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                int n_draft_max = slot.get_n_draft_max();
+                if (spec_wave.width == 0) {
+                    slot.spec_draft.clear();
+                    return;
+                }
+                if (spec_wave.width > 0) {
+                    n_draft_max = std::min(n_draft_max, spec_wave.width);
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -4103,6 +4147,10 @@ private:
             });
         }
 
+        if (spec_wave.count) {
+            spec_wave.verify_us = ggml_time_us();
+        }
+
         // make checkpoints if needed
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
@@ -4154,7 +4202,11 @@ private:
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
             slot.handle_last_sampled_token(batch);
+            if (spec_wave.count && (int) slot.spec_draft.size() != spec_wave.width) {
+                spec_wave.count = 0;
+            }
         });
+        spec_wave.rows = batch.size();
 
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
@@ -5150,6 +5202,7 @@ private:
                         }
 
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                        spec_wave.count = 0;
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
 
@@ -5176,7 +5229,7 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1, slot.spec_is_replay);
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -5239,6 +5292,11 @@ private:
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
+
+        if (spec_wave.count && off == 0 && n_batch_tokens == spec_wave.rows && batch.size() == spec_wave.rows) {
+            common_speculative_end_wave(spec.get(), spec_wave.count, spec_wave.width,
+                    (spec_wave.verify_us - spec_wave.start_us) / 1000.0, (ggml_time_us() - spec_wave.verify_us) / 1000.0);
+        }
     }
 
     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
