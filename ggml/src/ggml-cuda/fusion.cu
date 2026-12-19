@@ -156,6 +156,54 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
+static bool ggml_cuda_should_fuse_mmvq_glu_dense(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_CUDA_FORCE_CUBLAS)
+    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    const int cc = dev.cc;
+    if (dev.type == GGML_BACKEND_DEVICE_TYPE_IGPU || !GGML_CUDA_CC_IS_NVIDIA(cc) ||
+            cc < GGML_CUDA_CC_VOLTA || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_DP4A ||
+            dev.warp_size != WARP_SIZE || up->op != GGML_OP_MUL_MAT || gate->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    const ggml_tensor * x = up->src[0];
+    const ggml_tensor * y = up->src[1];
+    const ggml_tensor * g = gate->src[0];
+    const bool is_kq = x->type == GGML_TYPE_Q4_K || x->type == GGML_TYPE_Q5_K || x->type == GGML_TYPE_Q6_K;
+    if (!is_kq || !ggml_cuda_should_use_mmvq(x->type, cc, y->ne[1])) {
+        return false;
+    }
+    if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI &&
+            (ggml_get_op_params_f32(glu, 2) != 1.702f || ggml_get_op_params_f32(glu, 3) != 7.0f)) {
+        return false;
+    }
+    if (x->ne[0] <= 0 || x->ne[0] > INT32_MAX/8 || x->ne[0] % ggml_blck_size(x->type) != 0 || y->ne[0] != x->ne[0]) {
+        return false;
+    }
+    const int64_t s01 = x->nb[1] / ggml_type_size(x->type);
+    const int64_t s11 = GGML_PAD(y->ne[0], MATRIX_ROW_PADDING) / QK8_1;
+    const int64_t s1  = glu->nb[1] / sizeof(float);
+    return y->ne[1] >= 1 && y->ne[1] <= 3 &&
+           y->ne[2] == 1 && y->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1 &&
+           (y->type == GGML_TYPE_F32 || y->type == GGML_TYPE_BF16) &&
+           up->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32 &&
+           !ggml_get_src_scale(up, 0) && !ggml_get_src_scale(gate, 0) &&
+           !ggml_get_src_scale(up, 1) && !ggml_get_src_scale(gate, 1) &&
+           ggml_prec_get_src(up, 1) == GGML_PREC_UNDEFINED && ggml_prec_get_src(gate, 1) == GGML_PREC_UNDEFINED &&
+           ggml_get_op_params_i32(up, 1) == GGML_HINT_NONE && ggml_get_op_params_i32(gate, 1) == GGML_HINT_NONE &&
+           x->ne[1] > 0 && x->ne[1] <= INT32_MAX/8 && x->ne[1] % 2 == 0 &&
+           s01 > 0 && s01 <= INT32_MAX/4 && s11 > 0 && s11 <= INT32_MAX && s1 > 0 && s1 <= INT32_MAX &&
+           x->nb[0] == ggml_type_size(x->type) && y->nb[0] == ggml_type_size(y->type) && glu->nb[0] == sizeof(float) &&
+           ggml_is_matrix(x) && ggml_is_matrix(y) && ggml_is_matrix(glu) &&
+           ggml_is_contiguous(x) && ggml_is_contiguous(y) && ggml_is_contiguous(glu) &&
+           !(g->view_src && ggml_backend_buffer_get_usage(g->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) &&
+           !(x->view_src && ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) &&
+           !ggml_cuda_should_use_mmq_few(x, y, nullptr, up, cc);
+#else
+    GGML_UNUSED_VARS(up, gate, glu);
+    return false;
+#endif
+}
+
 static bool ggml_cuda_should_fuse_mmvq_k(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_CUDA_FORCE_CUBLAS)
     const ggml_tensor * x = up->src[0];
@@ -1205,7 +1253,8 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
         if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
             // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
-            const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
+            const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) &&
+                (ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up) || ggml_cuda_should_fuse_mmvq_glu_dense(ffn_up, ffn_gate, glu));
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr);
         }
@@ -4954,7 +5003,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up) || ggml_cuda_should_fuse_mmvq_k(up, gate, glu)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up) || ggml_cuda_should_fuse_mmvq_k(up, gate, glu) ||
+                    ggml_cuda_should_fuse_mmvq_glu_dense(up, gate, glu)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
@@ -5312,7 +5362,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             const bool lowbit = ok && up->op == GGML_OP_MUL_MAT_ID && gate->op == GGML_OP_MUL_MAT_ID &&
                     ggml_cuda_mmq_lowbit_pair(up->src[0]->type) && ggml_cuda_should_fuse_mul_mat(up, gate, glu);
             if (mmq || lowbit || (ok && up->op == GGML_OP_MUL_MAT && gate->op == GGML_OP_MUL_MAT &&
-                    (up->src[0]->type == GGML_TYPE_Q4_K || up->src[0]->type == GGML_TYPE_Q5_K) &&
+                    (up->src[0]->type == GGML_TYPE_Q4_K || up->src[0]->type == GGML_TYPE_Q5_K ||
+                     up->src[0]->type == GGML_TYPE_Q6_K) &&
                     up->src[1]->ne[1] <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_should_fuse_mul_mat(up, gate, glu))) {
                 const bool down = (mmq || lowbit) && i + 3 < cgraph->n_nodes &&
                         cgraph->nodes[i + 3]->op == (lowbit ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) &&
