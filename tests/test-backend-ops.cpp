@@ -16065,6 +16065,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 112, 512, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU, 128, 5120, 256,
             false, 1, 1, false, false, true, false, {1, 1}));
+    // Async K-quant MMQ: routed 2/3-stage pipeline with odd m, plus dense batched/broadcast.
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 8, 4, false, 259, 129, 2048));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 259, 129, 2048, {2, 3}, {2, 2}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 259, 129, 2048, {2, 3}, {2, 2}));
     for (ggml_type type : { GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S }) {
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 4, 2, true, 128, 251, 256));
         test_cases.emplace_back(new test_lowbit_experts(type, GGML_TYPE_F32, false, true));

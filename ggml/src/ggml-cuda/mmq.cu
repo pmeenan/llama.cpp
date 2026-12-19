@@ -198,6 +198,7 @@ static bool try_mmq_q6_K_async(const mmq_args & args, cudaStream_t stream) {
 }
 
 #include "mmq-lowbit-experts.cuh"
+#include "mmq-k-async.cuh"
 
 static constexpr int mmq_q4_K_tile = 128;
 
@@ -471,6 +472,11 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             break;
         case GGML_TYPE_Q4_K:
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (prec_src1 == GGML_PREC_Q8 &&
+                    (args.fusion.gate ? mmq_k_async::try_mmq_q4_K_routed_async<true>(args, stream)
+                                      : mmq_k_async::try_mmq_q4_K_routed_async<false>(args, stream))) {
+                return;
+            }
             if (args.fusion.gate ? try_mmq_q4_K_async<true>(args, stream) : try_mmq_q4_K_async<false>(args, stream)) {
                 return;
             }
@@ -478,12 +484,25 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             mul_mat_q_case<GGML_TYPE_Q4_K, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q5_K:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (prec_src1 == GGML_PREC_Q8 &&
+                    (args.fusion.gate ? mmq_k_async::try_mmq_q5_K_async<true>(args, stream)
+                                      : mmq_k_async::try_mmq_q5_K_async<false>(args, stream))) {
+                return;
+            }
+#endif
             mul_mat_q_case<GGML_TYPE_Q5_K, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q6_K:
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-            if (prec_src1 == GGML_PREC_Q8 && try_mmq_q6_K_async(args, stream)) {
-                return;
+            if (prec_src1 == GGML_PREC_Q8) {
+                if (args.fusion.gate ? mmq_k_async::try_mmq_q6_K_async<true>(args, stream)
+                                     : mmq_k_async::try_mmq_q6_K_async<false>(args, stream)) {
+                    return;
+                }
+                if (try_mmq_q6_K_async(args, stream)) {
+                    return;
+                }
             }
 #endif
             mul_mat_q_case<GGML_TYPE_Q6_K, GGML_PREC_Q8>(ctx, args, stream);
