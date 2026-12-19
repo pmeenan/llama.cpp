@@ -882,7 +882,7 @@ Single-HEAD two-block mirrored ABBA closing matrix comparing upstream `master` (
 
 ## Phase 2.5 closing summary (GB10 A, GB10 B, RTX 3080 Ti, RTX 4080 SUPER)
 
-Phase 2.5 closed at `3d5f542a0` (16 Pass 1 slices + 3 Pass 2 fixes). All 12/12 `llama-perplexity` NLL checks across GB10 A (`4/4` at `7f277490d`), GB10 B (`2/2` at `3d5f542a0`), and RTX 3080 Ti (`6/6` at `f1e21933a`) passed the D-019 gate (`<= +0.001` nats/tok).
+Phase 2.5 closed at `b2cb5b3ce` (16 Pass 1 slices + 4 Pass 2 fixes). All 12/12 `llama-perplexity` NLL checks across GB10 A (`4/4` at `7f277490d`), GB10 B (`2/2` at `3d5f542a0`), and RTX 3080 Ti (`6/6` at `f1e21933a`) passed the D-019 gate (`<= +0.001` nats/tok), and `GGML_SCHED_DEBUG_REALLOC=2` passed with 0 reallocs across GB10 A (`gemma-4-26B-MXFP4`), GB10 B (`Qwen3.8-Flash-Next`), and RTX 3080 Ti (`gemma-4-26B-UD-IQ2_M`, `gemma-4-E2B`, `Qwen3-8B`).
 
 ### GB10 A (`spark`, `sm_121a`, quiet `--gpu` 2-block ABBA vs Phase 2.5 base `516e169c5`)
 
@@ -890,7 +890,7 @@ Phase 2.5 closed at `3d5f542a0` (16 Pass 1 slices + 3 Pass 2 fixes). All 12/12 `
 | --- | --- | ---: | ---: | ---: | --- |
 | `gemma-4-12b-it-qat-q4_0` | `pp512 / pp2048 / pp4096` | `2474.0 / 2315.5 / 2160.4` | **`2700.0 / 2617.6 / 2597.7`** | **+9.1% / +13.0% / +20.2%** | `pp4096` at `3d5f542a0` (`tg128` flat `-0.05%`; NLL `-0.015259` on high-PPL raw wikitext-2 `774.9 -> 763.2`, improved on 20/20 chunks) |
 | `Qwen_Qwen3-8B-Q4_0` | `pp512 / pp2048 / pp4096` | `3890.3 / 3690.6 / 3376.7` | **`4351.4 / 4197.2 / 4046.5`** | **+11.9% / +13.7% / +19.8%** | `7f277490d` (`tg128` flat, NLL `-0.000201`) |
-| `gemma-4-26B-A4B-it-MXFP4_MOE` | `pp512 / pp2048 / tg128` | `3895.3 / 3812.9 / 62.41` | `3902.0 / 3773.1 / 62.85` | `+0.17% / -1.04% / +0.71%` | `3d5f542a0` (NLL `+0.000000`; `pp2048` 3rd-topology `prune_shared` follow-up noted) |
+| `gemma-4-26B-A4B-it-MXFP4_MOE` | `pp512 / pp2048 / tg128` | `3858.4 / 3806.1 / 61.66` | **`3850.1 / 3834.3 / 61.60`** | `-0.21% /` **`+0.74%`** `/ -0.10%` | `b2cb5b3ce` (NLL `+0.000000`, `GGML_SCHED_DEBUG_REALLOC=2` 0 reallocs; cleared `-1.04%` dip) |
 | `gemma-4-E2B-it-Q4_K_M` | NLL (20 chunks, `ub=512`) | `144.2282` PPL | `144.2282` PPL | `+0.000000` NLL | `7f277490d` (exact match, 4th GB10 A NLL check) |
 | `Kokoro` TTS | 4 prompts | baseline | **1.181x** | **+18.1% avg** | Up to **+25.7%** (`garden`), 4/4 byte-exact WAV hashes (`955a2472d`) |
 
