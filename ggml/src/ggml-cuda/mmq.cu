@@ -199,6 +199,7 @@ static bool try_mmq_q6_K_async(const mmq_args & args, cudaStream_t stream) {
 
 #include "mmq-lowbit-experts.cuh"
 #include "mmq-k-async.cuh"
+#include "mmq-q40-async.cuh"
 
 static constexpr int mmq_q4_K_tile = 128;
 
@@ -449,9 +450,19 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             mul_mat_q_case<GGML_TYPE_Q2_0, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q4_0:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (prec_src1 == GGML_PREC_Q8 && mmq_q40_async::try_launch<GGML_TYPE_Q4_0>(args, stream)) {
+                return;
+            }
+#endif
             mul_mat_q_case<GGML_TYPE_Q4_0, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q4_1:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (prec_src1 == GGML_PREC_Q8 && mmq_q40_async::try_launch<GGML_TYPE_Q4_1>(args, stream)) {
+                return;
+            }
+#endif
             mul_mat_q_case<GGML_TYPE_Q4_1, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q5_0:

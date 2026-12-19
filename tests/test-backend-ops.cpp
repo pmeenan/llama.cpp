@@ -16241,6 +16241,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 259, 129, 2048, {2, 3}, {2, 2}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 259, 129, 2048, {2, 3}, {2, 2}));
+    // Async Q4_0 / Q4_1 MMQ: partial tails, single-stage k=256, batched/broadcast, and nonzero-mean min term.
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1 }) {
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 259, 515, 256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1000, 520, 1024, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1000, 520, 1024, {3, 2}, {2, 1}));
+        test_cases.emplace_back(new test_mul_mat_pos(type, GGML_TYPE_F32, 1000, 520, 1024, {1, 1}, {1, 1}));
+    }
     for (ggml_type type : { GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S }) {
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 4, 2, true, 128, 251, 256));
         test_cases.emplace_back(new test_lowbit_experts(type, GGML_TYPE_F32, false, true));

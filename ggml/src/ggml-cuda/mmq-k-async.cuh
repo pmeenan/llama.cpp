@@ -1193,14 +1193,14 @@ void q6_K_int8_mma_kernel(const mmq_args args, int64_t total_x_bytes, int m_tile
 #endif
 }
 
-static inline bool common_async_ok(const mmq_args & args, bool allow_ids, bool allow_glu) {
+static inline bool common_async_ok(const mmq_args & args, bool allow_ids, bool allow_glu, int row_qk = QK_K) {
     if (args.type_dst != GGML_TYPE_F32 || args.y_scale || args.q8_layout >= 0 ||
             args.fusion.x_bias || args.fusion.gate_bias || args.fusion.x_scale || args.fusion.gate_scale ||
             args.fusion.shared_up || args.fusion.shared_gate || args.fusion.shared_dst ||
             args.ncols_x <= 0 || args.ncols_x > INT_MAX || args.ncols_x % QK_K != 0 ||
             args.nrows_x <= 0 || args.nrows_x > INT_MAX || args.nrows_dst != args.nrows_x ||
             args.ncols_dst <= 0 || args.ncols_dst > INT_MAX || args.ncols_y != args.ncols_dst ||
-            args.stride_row_x != args.ncols_x / QK_K ||
+            args.stride_row_x != args.ncols_x / row_qk ||
             args.nchannels_x <= 0 || args.nchannels_y <= 0 || args.nsamples_x <= 0 || args.nsamples_y <= 0 ||
             (uintptr_t(args.x) | uintptr_t(args.y) | uintptr_t(args.fusion.gate)) % sizeof(uint4) != 0 ||
             uintptr_t(args.dst) % alignof(float) != 0) {
