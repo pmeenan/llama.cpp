@@ -6,11 +6,11 @@ Check a box only when the item is done and verified; partially done items stay u
 
 **Status legend:** `pending`, `in progress`, `done`, `parked`
 
-**Naming.** P1-P3 are the owner's three phases (D-017). M0 is the planning milestone below. The milestones inside a phase are named in M0.
+**Naming.** P1-P3 are the owner's three phases (D-017), with P2.5 inserted between P2 and P3 for broad CUDA gap closure (D-028). M0 is the planning milestone below. The milestones inside a phase are named in M0.
 
 ## Order of work in every phase
 
-**Finish the phase 1 inventory and ranking first.** P1b, P1c and P1d form one queue. Their order below groups related work. Hold further polishing, qualification and landing until the phase-wide comparison is ready. Apply this order again in phases 2 and 3 (D-027).
+**Finish the phase 1 inventory and ranking first.** P1b, P1c and P1d form one queue. Their order below groups related work. Hold further polishing, qualification and landing until the phase-wide comparison is ready. Apply this order again in phases 2, 2.5 and 3 (D-027, D-028).
 
 1. Inventory all applicable llmp changes at the donor commit, including how GGUF weights are split or merged, custom kernels, planner choices, intermediate storage, scheduling and request handling outside the patch series. Map each to a workload and record exclusions, dependencies and alternatives in the [port ledger](port-ledger.md).
 2. [Compare the execution rules](execution-rules.md) before making multiple ports or profiling individual configurations. Follow the same inputs from graph construction through rewrite order, layout and precision, kernel choice, scheduling, sampling and state saves. Check the conditions that select each path, what can take precedence and where fallback starts. A compiled kernel or a matching kernel name does not establish equivalent work.
@@ -140,6 +140,12 @@ Reconcile each combined target with the rates the fork now delivers. Explain rem
 Start each phase with its own inventory, quick individual and combined measurements and impact ranking. Use the [priority workloads](#priority-workloads) on each supported backend before production work. Keep rates separate by backend and workload.
 
 - **P2 - Cache and prediction.** Measure each confirmed feature against llama.cpp's existing equivalent and on at least one non-CUDA backend (D-004).
+- **P2.5 - Broad CUDA coverage and gap closure (D-028).** Before moving to non-CUDA backends, archive full GGUFs (pinning Hugging Face revisions where not already archived) for the remaining llama.cpp-supported architectures, quant formats and speech/encoder workloads that llmp optimizes outside the initial Phase 1 priority set, then screen, rank and close the remaining CUDA gaps:
+  - [ ] Archive representative full GGUFs (pinning revisions and recording exact variants) for unclosed families and quants: Mamba-2 (`nemotron_h` / `nemotron_h_moe`), Kimi Delta Attention (`kimi-linear` / `glm5-next`), LFM2 / LFM2-MoE (`lfm2` / `lfm2moe`), Inkling 2 (`inkling2` / `inkling2_loop`), dense `Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q2_K`/`Q3_K`/`Q5_K`/`IQ4_NL`/`IQ4_XS` and `NVFP4` models, routed K-quant / low-bit MoE models, `Q1_0`/`Q2_0`/ternary prefill models, and speech/encoder fixtures (`kokoro`, `qwen3tts`, `gemma-embedding2`).
+  - [ ] Close the remaining quant and matmul gaps: evaluate and port or formally retire unlanded dense async MMA quants (`d40`, `d5`, `d2k`, `d3k`, `d5k`, `di4`), routed MoE quants (`r4k`, `rmerged`, non-MXFP4-paired `Q5_1`, `IQ1_*`/`IQ2_XS`), non-CUTLASS NVFP4 prefill/MoE (`nvdense`, `nvmoe`, `x-nvtile`), 1-bit/2-bit/ternary prefill (`v1`, `v1pipe`, `v8`, `x-tqmma`), and the RTX low-bit decode gap (`vrouted`, `vwarp`, non-MMA `v4k` `vecq.cu`, `vprep`, `vglupack` on near-capacity RTX 3080 Ti IQ checkpoints).
+  - [ ] Close the remaining fused-kernel and non-priority architecture gaps: Mamba-2 (`ssm`), Kimi Delta Attention (`kda`), LFM2 short-conv (`short`), Inkling 2 (`inkgate`, `inkbias`, `inkconv`, `biased-attn`), quantized KV vector-attention readers (`akv`: `fattn_vec_quant.cu` / `kv_fp8.cu`), fused RoPE + quantized KV store (`akvgroup` / donor `src/kernels/ggml/kv_quant_rope.cu`), held attention/epilogue items (`0031` Q-tiled Lightning Indexer, `0008` D192 if a native caller exists, `0029` `dadd`, `rrelu`, `rgroup`/`rroute`), and speech/encoder paths (`speech`, `encskip`, `casts`).
+  - [ ] Close the remaining CUDA scheduling and dispatch gaps: dual-stream shared + routed MoE overlap (`rbranches`), greedy decode relay (`relay`), generalized final-layer row cropping / non-output attention skipping (`finalrows`), and re-evaluating server request scheduling (`x-sched`) under D-025.
+  - [ ] Record a final disposition (landed with speed/quality gates or retired with measured evidence) in the [port ledger](port-ledger.md) and update the three-way matrix before opening Phase 3.
 - **P3 - Other backends.** Metal and WebGPU, then other selected backends on available hardware.
 
 Upstream merges and upstream pull requests remain separate owner-directed tracks (D-008).

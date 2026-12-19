@@ -15,6 +15,18 @@ Decision / Context / Consequences / Reopen if
 
 ---
 
+## D-028: Add Phase 2.5 to archive missing models and close broad CUDA coverage gaps  (2026-12-18, status: accepted, amends D-017)
+
+**Decision.** Insert Phase 2.5 between Phase 2 (cache and prediction) and Phase 3 (other backends) to archive representative full GGUFs for llama.cpp-supported architectures, quant types and speech/encoder workloads outside the initial Phase 1 priority set, and to screen, rank and close or formally retire the remaining unlanded llmp CUDA kernel, quant, fusion and scheduling optimizations.
+
+**Context.** Phase 1 focused on the 9 Phase 1 closing-matrix checkpoints and general-purpose CUDA foundations, leaving unlanded or parked optimizations across other quant formats (`Q4_0`/`Q4_1`/`Q5_*`/`Q2_K`/`Q3_K`/`Q5_K`/`IQ4_*`/`NVFP4`, RTX low-bit decode), non-priority architectures (`nemotron_h`, `kimi-linear`, `glm5-next`, `lfm2`, `inkling2`, `kokoro`, `qwen3tts`), attention/KV fusions (`akv`, `akvgroup` / `src/kernels/ggml/kv_quant_rope.cu`, `0031`), and scheduling (`rbranches`, `relay`, `finalrows`, `x-sched`). Closing these on CUDA before Phase 3 ensures broad GGUF model coverage and avoids porting an incomplete optimization set to other backends.
+
+**Consequences.** Phase 2.5 follows the same D-027 screen-and-rank order and D-003/D-014 speed and quality gates, stays strictly within GGUF formats and architectures llama.cpp already supports (preserving D-017's exclusions and D-012's no-CUTLASS rule), and closes when every remaining CUDA candidate has a measured disposition in [port-ledger.md](port-ledger.md).
+
+**Reopen if** the owner chooses to move directly to Phase 3 or narrows the target model set.
+
+---
+
 ## D-027: Measure and rank the whole phase before polishing ports  (2026-12-16, status: accepted)
 
 **Decision.** The owner wants quick imports and measurements across the whole phase first. Record an impact estimate for each applicable optimization, measure compatible changes together and rank the remaining opportunities across milestones. Only then spend time on production correctness work, tuning, full qualification and landing, highest impact first.
@@ -117,7 +129,7 @@ Decision / Context / Consequences / Reopen if
 
 **Reopen if.** A measured bottleneck needs several independently useful changes whose gains can only be resolved together.
 
-## D-017: Drop safetensors, new encodings, and new architectures; three-phase optimization scope  (2026-12-14, status: accepted; supersedes D-002 and D-011)
+## D-017: Drop safetensors, new encodings, and new architectures; three-phase optimization scope  (2026-12-14, status: accepted; supersedes D-002 and D-011; amended by D-028)
 
 **Decision.** Reverse D-011 and narrow D-002 to three phases focused strictly on optimizing what llama.cpp already supports:
 
