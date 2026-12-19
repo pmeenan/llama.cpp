@@ -36,9 +36,9 @@ static __device__ __forceinline__ void mma_s8_s8_s32(int32_t (&c)[4], uint32_t a
 
 template <ggml_type kType, int kBM, int kBN, int kNumThreads, int kWarpsM, int kWarpsN>
 static __global__ __launch_bounds__(kNumThreads, 1) void mul_mat_q4_legacy_async(
-        const char * GGML_CUDA_RESTRICT x,
-        const int * GGML_CUDA_RESTRICT y,
-        float * GGML_CUDA_RESTRICT dst,
+        const char * x,
+        const int * y,
+        float * dst,
         const int nrows_x,
         const int ncols_dst,
         const int x_stages_per_row,

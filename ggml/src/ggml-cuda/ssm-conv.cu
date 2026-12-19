@@ -194,8 +194,8 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
 // Tiled prefill variant for n_t > 32: reads state read-only so tiles run concurrently across SMs.
 template <size_t split_d_inner, size_t d_conv>
 static __global__ void __launch_bounds__(split_d_inner)
-ssm_conv_state_prefill_f32(const ggml_cuda_ssm_conv_state args, const float * GGML_CUDA_RESTRICT w_ptr, const int src1_nb1,
-                           float * GGML_CUDA_RESTRICT dst, const int dst_nb1, const int dst_nb2,
+ssm_conv_state_prefill_f32(const ggml_cuda_ssm_conv_state args, const float * w_ptr, const int src1_nb1,
+                           float * dst, const int dst_nb1, const int dst_nb2,
                            const int64_t n_t, const int64_t tile_t) {
     const int tid  = threadIdx.x;
     const int bidx = blockIdx.x;
@@ -304,8 +304,8 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
 // LFM2 gated short-conv (kernel size 3): y = c * conv1d([window | b*x], w) with exact F32 arithmetic.
 template <size_t split_d_inner>
 static __global__ void __launch_bounds__(split_d_inner)
-ssm_conv_gated_state_decode_f32(const ggml_cuda_ssm_conv_gated_state args, const float * GGML_CUDA_RESTRICT w_ptr, const int src1_nb1,
-                                float * GGML_CUDA_RESTRICT dst, const int dst_nb1, const int dst_nb2, const int64_t n_t) {
+ssm_conv_gated_state_decode_f32(const ggml_cuda_ssm_conv_gated_state args, const float * w_ptr, const int src1_nb1,
+                                float * dst, const int dst_nb1, const int dst_nb2, const int64_t n_t) {
     ggml_cuda_pdl_lc();
     const int tid  = threadIdx.x;
     const int bidx = blockIdx.x;
@@ -346,8 +346,8 @@ ssm_conv_gated_state_decode_f32(const ggml_cuda_ssm_conv_gated_state args, const
 
 template <size_t split_d_inner>
 static __global__ void __launch_bounds__(split_d_inner)
-ssm_conv_gated_state_prefill_f32(const ggml_cuda_ssm_conv_gated_state args, const float * GGML_CUDA_RESTRICT w_ptr, const int src1_nb1,
-                                 float * GGML_CUDA_RESTRICT dst, const int dst_nb1, const int dst_nb2,
+ssm_conv_gated_state_prefill_f32(const ggml_cuda_ssm_conv_gated_state args, const float * w_ptr, const int src1_nb1,
+                                 float * dst, const int dst_nb1, const int dst_nb2,
                                  const int64_t n_t, const int64_t tile_t) {
     const int tid  = threadIdx.x;
     const int bidx = blockIdx.x;
