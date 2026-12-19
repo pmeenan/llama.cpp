@@ -24,6 +24,7 @@ struct dummy_backend_context {
 
     bool custom_alloc_buffer_n_called   = false;
     bool custom_get_alloc_size_n_called = false;
+    bool fail_alloc                     = false;
 
     size_t allocated_total() const {
         size_t n = 0;
@@ -42,6 +43,9 @@ static const char * dummy_backend_buffer_type_get_name(ggml_backend_buffer_type_
 
 static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     dummy_backend_context * ctx    = (dummy_backend_context *) buft->context;
+    if (ctx->fail_alloc) {
+        return nullptr;
+    }
     ggml_backend_buffer_t & buffer = ctx->buffers.emplace_back();
     buffer                         = ggml_backend_buffer_init(buft, ctx->buffer_interface, ctx, size);
     return buffer;
@@ -1249,6 +1253,253 @@ static void test_sched_grow_graph_size() {
     GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), assigned) == backends[0]);
 }
 
+static ggml_cgraph * build_chain_graph(ggml_context * ctx, int n_ops, int n_elems) {
+    ggml_tensor * x = make_input_1d(ctx, n_elems);
+    for (int i = 0; i < n_ops; i++) {
+        x = ggml_scale(ctx, x, 2.0f);
+    }
+    ggml_set_output(x);
+    ggml_cgraph * g = ggml_new_graph(ctx);
+    ggml_build_forward_expand(g, x);
+    return g;
+}
+
+static ggml_cgraph * build_multi_plan_graph(ggml_context * ctx, int id) {
+    switch (id) {
+        case 0: return build_chain_graph(ctx, 2, 8);
+        case 1: return build_chain_graph(ctx, 3, 8);
+        case 2: {
+            ggml_cgraph * g = ggml_new_graph(ctx);
+            ggml_tensor * a = make_input_1d(ctx, 12); // 48 bytes -> chunk 0
+            ggml_tensor * b = make_input_1d(ctx, 12); // 48 bytes -> chunk 1
+            ggml_tensor * c = ggml_add(ctx, a, b);
+            ggml_tensor * d = ggml_scale(ctx, c, 2.0f);
+            ggml_set_output(d);
+            ggml_build_forward_expand(g, d);
+            return g;
+        }
+        case 3: return build_chain_graph(ctx, 5, 16);
+        case 4: return build_chain_graph(ctx, 6, 8);
+        case 5: return build_chain_graph(ctx, 7, 32); // big graph for OOM test
+        case 6: return build_chain_graph(ctx, 3, 12); // same topology as 1, larger
+        case 7: return build_chain_graph(ctx, 3, 16); // same topology as 1, largest fitting max_buffer_size = 64
+        default: GGML_ABORT("unexpected graph id %d", id);
+    }
+}
+
+template <typename F>
+static void with_fresh_graph(int id, F && fn) {
+    ggml_init_params params{};
+    params.mem_size = 64 * ggml_tensor_overhead() + 4 * ggml_graph_overhead();
+    params.no_alloc = true;
+    ggml_context_ptr ctx_ptr(ggml_init(params));
+    fn(build_multi_plan_graph(ctx_ptr.get(), id));
+}
+
+static void test_sched_multi_plan_lru() {
+    dummy_backend backend_0 = dummy_backend_init(64);
+    dummy_backend backend_1 = dummy_backend_init(64);
+    ggml_backend_t             backends[2] = { &backend_0.context->backend, &backend_1.context->backend };
+    ggml_backend_buffer_type_t bufts[2]    = { &backend_0.buffer_type,      &backend_1.buffer_type      };
+
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 64, false, false));
+
+    int realloc_count = 0;
+    ggml_backend_sched_set_realloc_callback(
+        sched.get(),
+        [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * ud) {
+            ++(*static_cast<int *>(ud));
+        },
+        &realloc_count);
+
+    // build each graph in a fresh no_alloc context so repeats allocate into live buffers
+    auto reserve_primary = [&](int id) {
+        with_fresh_graph(id, [&](ggml_cgraph * g) {
+            GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), g));
+        });
+    };
+    auto reserve_alt = [&](int id) -> bool {
+        bool ok = false;
+        with_fresh_graph(id, [&](ggml_cgraph * g) {
+            ok = ggml_backend_sched_reserve_alt(sched.get(), g);
+        });
+        return ok;
+    };
+    auto run_alloc = [&](int id) {
+        with_fresh_graph(id, [&](ggml_cgraph * g) {
+            ggml_backend_sched_reset(sched.get());
+            GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), g));
+            check_all_allocated(g);
+        });
+    };
+
+    reserve_primary(0);
+    GGML_ASSERT(reserve_alt(1));
+    GGML_ASSERT(reserve_alt(2));
+    // duplicate reserve_alt calls must be no-ops
+    GGML_ASSERT(reserve_alt(0));
+    GGML_ASSERT(reserve_alt(1));
+    GGML_ASSERT(reserve_alt(2));
+
+    // 3 pre-reserved topologies must hit with zero reallocs in any order
+    run_alloc(1);
+    run_alloc(2);
+    run_alloc(0);
+    run_alloc(2);
+    run_alloc(1);
+    GGML_ASSERT(realloc_count == 0);
+
+    // 4th topology fills the last alt slot (1 realloc) and all 4 remain cached
+    run_alloc(3);
+    GGML_ASSERT(realloc_count == 1);
+    run_alloc(1);
+    run_alloc(2);
+    run_alloc(0);
+    run_alloc(3);
+    GGML_ASSERT(realloc_count == 1);
+
+    // touch g2, g0, g3 so g1 is LRU; allocating g4 must evict g1 and keep g2, g0, g3, g4
+    run_alloc(2);
+    run_alloc(0);
+    run_alloc(3);
+    run_alloc(4);
+    GGML_ASSERT(realloc_count == 2);
+    run_alloc(2);
+    run_alloc(0);
+    run_alloc(3);
+    run_alloc(4);
+    GGML_ASSERT(realloc_count == 2);
+
+    // g1 must have been evicted
+    run_alloc(1);
+    GGML_ASSERT(realloc_count == 3);
+
+    // reserve_alt with matching topology but larger tensors must re-reserve active and alt slots
+    GGML_ASSERT(reserve_alt(6));
+    run_alloc(6);
+    GGML_ASSERT(realloc_count == 3);
+    run_alloc(0); // swaps g1_mid (6) into an alt slot
+    GGML_ASSERT(reserve_alt(7));
+    run_alloc(7);
+    GGML_ASSERT(realloc_count == 3);
+
+    // OOM during reserve_alt must clear all plans cleanly and recover on next reserve
+    backend_1.context->fail_alloc = true;
+    GGML_ASSERT(!reserve_alt(5));
+    backend_1.context->fail_alloc = false;
+    reserve_primary(0);
+    GGML_ASSERT(reserve_alt(1));
+    const int before_recovery = realloc_count;
+    run_alloc(0);
+    run_alloc(1);
+    GGML_ASSERT(realloc_count == before_recovery);
+}
+
+static void test_sched_single_backend_auto_reserve() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backends[1] = { &backend.context->backend };
+    ggml_backend_buffer_type_t bufts[1]    = { &backend.buffer_type };
+
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 1, 64, false, false));
+
+    int realloc_count = 0;
+    ggml_backend_sched_set_realloc_callback(
+        sched.get(),
+        [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * ud) {
+            ++(*static_cast<int *>(ud));
+        },
+        &realloc_count);
+
+    auto with_chain = [](int n_ops, int n_elems, auto && fn) {
+        ggml_init_params params{};
+        params.mem_size = 64 * ggml_tensor_overhead() + 4 * ggml_graph_overhead();
+        params.no_alloc = true;
+        ggml_context_ptr ctx_ptr(ggml_init(params));
+        fn(build_chain_graph(ctx_ptr.get(), n_ops, n_elems));
+    };
+
+    with_chain(2, 8, [&](ggml_cgraph * g) { GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), g)); });
+    with_chain(3, 8, [&](ggml_cgraph * g) { GGML_ASSERT(ggml_backend_sched_reserve_alt(sched.get(), g)); });
+    with_chain(4, 8, [&](ggml_cgraph * g) { GGML_ASSERT(ggml_backend_sched_reserve_alt(sched.get(), g)); });
+
+    // hitting alt[0] with larger tensors triggers single-buffer auto-reserve and clears alt plans
+    with_chain(3, 32, [&](ggml_cgraph * g) {
+        ggml_backend_sched_reset(sched.get());
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), g));
+        check_all_allocated(g);
+    });
+    GGML_ASSERT(realloc_count == 0);
+
+    // previously reserved alt plan (4 ops) must be invalidated and force a sched realloc
+    with_chain(4, 8, [&](ggml_cgraph * g) {
+        ggml_backend_sched_reset(sched.get());
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), g));
+        check_all_allocated(g);
+    });
+    GGML_ASSERT(realloc_count == 1);
+}
+
+static void test_sched_reserve_alt_n_copies_noop() {
+    dummy_backend backend_0 = dummy_backend_init(64);
+    dummy_backend backend_1 = dummy_backend_init(64);
+    ggml_backend_t             backends[2] = { &backend_0.context->backend, &backend_1.context->backend };
+    ggml_backend_buffer_type_t bufts[2]    = { &backend_0.buffer_type,      &backend_1.buffer_type      };
+
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 64, /*parallel=*/true, false));
+    GGML_ASSERT(ggml_backend_sched_get_n_copies(sched.get()) > 1);
+
+    int realloc_count = 0;
+    ggml_backend_sched_set_realloc_callback(
+        sched.get(),
+        [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * ud) {
+            ++(*static_cast<int *>(ud));
+        },
+        &realloc_count);
+
+    with_fresh_graph(0, [&](ggml_cgraph * g) { GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), g)); });
+    // reserve_alt must be a no-op when n_copies > 1
+    with_fresh_graph(1, [&](ggml_cgraph * g) { GGML_ASSERT(ggml_backend_sched_reserve_alt(sched.get(), g)); });
+
+    with_fresh_graph(1, [&](ggml_cgraph * g) {
+        ggml_backend_sched_reset(sched.get());
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), g));
+        check_all_allocated(g);
+    });
+    GGML_ASSERT(realloc_count == 1);
+
+    with_fresh_graph(0, [&](ggml_cgraph * g) {
+        ggml_backend_sched_reset(sched.get());
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), g));
+        check_all_allocated(g);
+    });
+    GGML_ASSERT(realloc_count == 2);
+}
+
+static void test_gallocr_single_buffer_clears_alt() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+
+    ggml_init_params params{};
+    params.mem_size = 64 * ggml_tensor_overhead() + 4 * ggml_graph_overhead();
+    params.no_alloc = true;
+    ggml_context_ptr ctx_ptr(ggml_init(params));
+    ggml_context * ctx = ctx_ptr.get();
+
+    ggml_cgraph * g0 = build_chain_graph(ctx, 2, 8);
+    ggml_cgraph * g1 = build_chain_graph(ctx, 3, 8);
+    ggml_cgraph * g_grow = build_chain_graph(ctx, 2, 32);
+
+    GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), g0));
+    ggml_gallocr_swap_plan(galloc.get(), 0);
+    GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), g1));
+    ggml_gallocr_swap_plan(galloc.get(), 0);
+    GGML_ASSERT(ggml_gallocr_has_alt_plan(galloc.get(), 0));
+
+    // growing tensor on single buffer auto-reserves and must invalidate alt plans
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g_grow));
+    GGML_ASSERT(!ggml_gallocr_has_alt_plan(galloc.get(), 0));
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1273,6 +1524,10 @@ int main() {
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);
+    run("test_sched_multi_plan_lru", test_sched_multi_plan_lru);
+    run("test_sched_single_backend_auto_reserve", test_sched_single_backend_auto_reserve);
+    run("test_sched_reserve_alt_n_copies_noop", test_sched_reserve_alt_n_copies_noop);
+    run("test_gallocr_single_buffer_clears_alt", test_gallocr_single_buffer_clears_alt);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);

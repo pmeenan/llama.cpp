@@ -947,7 +947,7 @@ void llama_context::sched_reserve() {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
 
-        // reserve zero-output final_state_only graph sharing the same compute buffers
+        // reserve zero-output (final_state_only) and single-output (n_outputs = 1) graphs sharing the same compute buffers
         const bool has_final_state_only =
                 model.arch == LLM_ARCH_DEEPSEEK2 ||
                 model.arch == LLM_ARCH_DEEPSEEK4 ||
@@ -961,6 +961,9 @@ void llama_context::sched_reserve() {
                 !cparams.embeddings && !cparams.embeddings_nextn && !cparams.training) {
             if (!graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, /*alt=*/true)) {
                 throw std::runtime_error("failed to reserve state-only pp buffers");
+            }
+            if (n_outputs_pp > 1 && !graph_reserve(n_tokens, n_seqs, 1, mctx.get(), false, nullptr, /*alt=*/true)) {
+                throw std::runtime_error("failed to reserve single-output pp buffers");
             }
         }
     }

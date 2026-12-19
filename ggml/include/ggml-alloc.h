@@ -67,9 +67,13 @@ GGML_API bool ggml_gallocr_reserve_n(
     const int * node_buffer_ids,
     const int * leaf_buffer_ids);
 
-// swap between primary and secondary allocation plans sharing the same buffers
-GGML_API void ggml_gallocr_swap_plan(ggml_gallocr_t galloc);
-GGML_API void ggml_gallocr_clear_alt_plan(ggml_gallocr_t galloc);
+#define GGML_GALLOC_MAX_ALT_PLANS 3
+
+// manage secondary allocation plans sharing the same buffers (active plan is separate)
+GGML_API void ggml_gallocr_swap_plan(ggml_gallocr_t galloc, int alt_slot);
+GGML_API void ggml_gallocr_clear_alt_plans(ggml_gallocr_t galloc);
+GGML_API bool ggml_gallocr_has_alt_plan(ggml_gallocr_t galloc, int alt_slot);
+GGML_API bool ggml_gallocr_fits_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
 
 // automatic reallocation if the topology changes when using a single buffer
 // returns false if using multiple buffers and a re-allocation is needed (call ggml_gallocr_reserve_n first to set the node buffers)

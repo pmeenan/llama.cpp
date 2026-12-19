@@ -503,7 +503,7 @@ struct ggml_gallocr {
     int n_leafs;
     int n_leafs_cap;
 
-    struct ggml_gallocr_plan alt;
+    struct ggml_gallocr_plan alt[GGML_GALLOC_MAX_ALT_PLANS];
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -587,19 +587,22 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc->buf_tallocs);
     free(galloc->node_allocs);
     free(galloc->leaf_allocs);
-    free(galloc->alt.node_allocs);
-    free(galloc->alt.leaf_allocs);
+    for (int i = 0; i < GGML_GALLOC_MAX_ALT_PLANS; i++) {
+        free(galloc->alt[i].node_allocs);
+        free(galloc->alt[i].leaf_allocs);
+    }
     free(galloc);
 }
 
-void ggml_gallocr_swap_plan(ggml_gallocr_t galloc) {
-    struct ggml_gallocr_plan tmp = galloc->alt;
-    galloc->alt.node_allocs = galloc->node_allocs;
-    galloc->alt.n_nodes     = galloc->n_nodes;
-    galloc->alt.n_nodes_cap = galloc->n_nodes_cap;
-    galloc->alt.leaf_allocs = galloc->leaf_allocs;
-    galloc->alt.n_leafs     = galloc->n_leafs;
-    galloc->alt.n_leafs_cap = galloc->n_leafs_cap;
+void ggml_gallocr_swap_plan(ggml_gallocr_t galloc, int alt_slot) {
+    GGML_ASSERT(alt_slot >= 0 && alt_slot < GGML_GALLOC_MAX_ALT_PLANS);
+    struct ggml_gallocr_plan tmp = galloc->alt[alt_slot];
+    galloc->alt[alt_slot].node_allocs = galloc->node_allocs;
+    galloc->alt[alt_slot].n_nodes     = galloc->n_nodes;
+    galloc->alt[alt_slot].n_nodes_cap = galloc->n_nodes_cap;
+    galloc->alt[alt_slot].leaf_allocs = galloc->leaf_allocs;
+    galloc->alt[alt_slot].n_leafs     = galloc->n_leafs;
+    galloc->alt[alt_slot].n_leafs_cap = galloc->n_leafs_cap;
     galloc->node_allocs = tmp.node_allocs;
     galloc->n_nodes     = tmp.n_nodes;
     galloc->n_nodes_cap = tmp.n_nodes_cap;
@@ -608,9 +611,16 @@ void ggml_gallocr_swap_plan(ggml_gallocr_t galloc) {
     galloc->n_leafs_cap = tmp.n_leafs_cap;
 }
 
-void ggml_gallocr_clear_alt_plan(ggml_gallocr_t galloc) {
-    galloc->alt.n_nodes = 0;
-    galloc->alt.n_leafs = 0;
+void ggml_gallocr_clear_alt_plans(ggml_gallocr_t galloc) {
+    for (int i = 0; i < GGML_GALLOC_MAX_ALT_PLANS; i++) {
+        galloc->alt[i].n_nodes = 0;
+        galloc->alt[i].n_leafs = 0;
+    }
+}
+
+bool ggml_gallocr_has_alt_plan(ggml_gallocr_t galloc, int alt_slot) {
+    GGML_ASSERT(alt_slot >= 0 && alt_slot < GGML_GALLOC_MAX_ALT_PLANS);
+    return galloc->alt[alt_slot].n_nodes > 0 || galloc->alt[alt_slot].n_leafs > 0;
 }
 
 typedef struct ggml_gallocr * ggml_gallocr_t;
@@ -946,7 +956,13 @@ static bool ggml_gallocr_reserve_n_impl(
         }
 
         // even if there are no tensors allocated in this buffer, we still need to allocate it to initialize views
-        const bool keep_alt = galloc->alt.n_nodes > 0 || galloc->alt.n_leafs > 0;
+        bool keep_alt = false;
+        for (int a = 0; a < GGML_GALLOC_MAX_ALT_PLANS; a++) {
+            if (galloc->alt[a].n_nodes > 0 || galloc->alt[a].n_leafs > 0) {
+                keep_alt = true;
+                break;
+            }
+        }
         bool realloc = galloc->buffers[i] == NULL;
         size_t chunk_sizes[GGML_VBUFFER_MAX_CHUNKS] = {0};
         int n_chunks = 0;
@@ -975,7 +991,16 @@ static bool ggml_gallocr_reserve_n_impl(
                 }
             }
 #endif
-            ggml_vbuffer_free(galloc->buffers[i]);
+            struct vbuffer * old_buf = galloc->buffers[i];
+            if (old_buf != NULL) {
+                // clear aliases before freeing so OOM cannot double-free in ggml_gallocr_free
+                for (int k = i + 1; k < galloc->n_buffers; k++) {
+                    if (galloc->buffers[k] == old_buf) {
+                        galloc->buffers[k] = NULL;
+                    }
+                }
+            }
+            ggml_vbuffer_free(old_buf);
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
             } else {
@@ -984,11 +1009,16 @@ static bool ggml_gallocr_reserve_n_impl(
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     galloc->n_nodes = 0;
                     galloc->n_leafs = 0;
-                    ggml_gallocr_clear_alt_plan(galloc);
+                    ggml_gallocr_clear_alt_plans(galloc);
                     return false;
                 }
             }
         }
+    }
+
+    if (no_alloc) {
+        galloc->n_nodes = 0;
+        galloc->n_leafs = 0;
     }
 
     return true;
@@ -1095,13 +1125,17 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
     return false;
 }
 
+bool ggml_gallocr_fits_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    return !ggml_gallocr_needs_realloc(galloc, graph);
+}
+
 bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     if (ggml_gallocr_needs_realloc(galloc, graph)) {
         if (galloc->n_buffers == 1) {
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: reallocating buffers automatically\n", __func__);
 #endif
-            ggml_gallocr_clear_alt_plan(galloc);
+            ggml_gallocr_clear_alt_plans(galloc);
             if (!ggml_gallocr_reserve(galloc, graph)) {
                 return false;
             }
