@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
@@ -168,7 +169,10 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     auto * inp = build_inp_mem_hybrid();
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const bool need_final_inp = (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
+    const bool final_state_only = n_outputs == 0 && !cparams.embeddings && !cparams.embeddings_nextn &&
+            !need_final_inp && !cparams.training && n_layer > 0 && !hparams.is_recr(n_layer - 1);
+    ggml_tensor * inp_out_ids = final_state_only ? nullptr : build_inp_out_ids();
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     for (int il = 0; il < n_layer; ++il) {
@@ -181,13 +185,18 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
         ggml_build_forward_expand(gf, cur);
 
+        const bool state_only = final_state_only && il == n_layer - 1;
+
         // Determine layer type and build appropriate attention mechanism
         if (hparams.is_recr(il)) {
             // Linear attention layer (gated delta net)
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
         } else {
             // Full attention layer
-            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
+            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il, state_only);
+            if (state_only) {
+                break;
+            }
         }
 
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
@@ -219,6 +228,9 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
         // Input for next layer
         inpL = cur;
+    }
+    if (final_state_only) {
+        return;
     }
     cur = inpL;
 
@@ -298,9 +310,64 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
-        int                       il) {
+        int                       il,
+        bool                      state_only) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+
+    if (state_only) {
+        ggml_tensor * Kcur;
+        ggml_tensor * Vcur;
+        if (model.layers[il].wqkv) {
+            auto qkv = build_qkv(model.layers[il], cur,
+                    n_embd_head * 2, n_head,
+                    n_embd_head,     n_head_kv,
+                    n_embd_head,     n_head_kv,
+                    il, false);
+            Kcur = qkv.k;
+            Vcur = qkv.v;
+        } else {
+            Kcur = build_lora_mm(model.layers[il].wk, cur);
+            if (model.layers[il].wk_b) {
+                Kcur = ggml_add(ctx0, Kcur, model.layers[il].wk_b);
+            }
+            Vcur = build_lora_mm(model.layers[il].wv, cur);
+            if (model.layers[il].wv_b) {
+                Vcur = ggml_add(ctx0, Vcur, model.layers[il].wv_b);
+            }
+        }
+        cb(Kcur, "Kcur", il);
+        cb(Vcur, "Vcur", il);
+
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+        Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+        cb(Kcur, "Kcur_normed", il);
+
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+
+        Kcur = build_rope(Kcur, inp_pos, il);
+        cb(Kcur, "Kcur", il);
+        cb(Vcur, "Vcur", il);
+
+        if (inp->self_k_rot[il]) {
+            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp->self_k_rot[il]);
+        }
+        if (inp->self_v_rot[il]) {
+            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp->self_v_rot[il]);
+        }
+        const auto * mctx_cur = inp->mctx;
+        if (ggml_tensor * scale = mctx_cur->get_k_scale(il)) {
+            Kcur = ggml_div(ctx0, Kcur, scale);
+        }
+        if (ggml_tensor * scale = mctx_cur->get_v_scale(il)) {
+            Vcur = ggml_div(ctx0, Vcur, scale);
+        }
+        ggml_build_forward_expand(gf, Vcur);
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
+        return nullptr;
+    }
 
     // Order: joint QG projection, QG split, Q norm, KV projection, K norm, RoPE, attention
 

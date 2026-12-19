@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-kv-cache-iswa.h"
 
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
@@ -221,8 +222,36 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
     const bool needs_unmasked_nextn =
         cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
 
+    int last_kv_layer = -1;
+    for (int il = n_layer - 1; il >= 0; --il) {
+        if (hparams.has_kv(il)) {
+            last_kv_layer = il;
+            break;
+        }
+    }
+    bool seen_base_before = false;
+    bool seen_swa_before  = false;
+    for (int il = 0; il < last_kv_layer; ++il) {
+        if (hparams.is_swa(il)) {
+            seen_swa_before = true;
+        } else {
+            seen_base_before = true;
+        }
+    }
+    bool need_final_inp = false;
+    for (int il = last_kv_layer + 1; il <= n_layer; ++il) {
+        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            need_final_inp = true;
+            break;
+        }
+    }
+    // Skip trailing KV-shared layers and post-KV work on zero-output chunks when both attention masks are used earlier.
+    const bool final_state_only = n_outputs == 0 && !cparams.embeddings && !cparams.embeddings_nextn &&
+            !need_final_inp && !cparams.training && last_kv_layer >= 0 && seen_base_before && seen_swa_before;
+
     // KV-shared layers do not write to the KV cache, so prune non-output token rows before the first KV-shared layer
-    bool prune_shared = !needs_unmasked_nextn &&
+    bool prune_shared = !final_state_only &&
+                        !needs_unmasked_nextn &&
                         hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
                         !cparams.embeddings;
     for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
@@ -233,7 +262,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * inp_prune_ids = nullptr;
     ggml_tensor * inp_prune_keep = nullptr;
-    ggml_tensor * inp_out_ids = prune_shared ? nullptr : build_inp_out_ids();
+    ggml_tensor * inp_out_ids = (final_state_only || prune_shared) ? nullptr : build_inp_out_ids();
 
     for (int il = 0; il < n_layer; ++il) {
         if (prune_shared && il == (int) hparams.n_layer_kv_from_start) {
@@ -283,19 +312,23 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
+        const bool state_only = final_state_only && il == last_kv_layer;
+
         // Q projection (shared for both non-KV and KV layers)
         // this is to mirror Gemma4Attention in pytorch code
         ggml_tensor * qkv_fused = nullptr;
-        ggml_tensor * Qcur;
+        ggml_tensor * Qcur = nullptr;
         if (model.layers[il].wqkv) {
             qkv_fused = build_lora_mm(model.layers[il].wqkv, cur);
             cb(qkv_fused, "wqkv", il);
-            const int64_t q_dim = n_embd_head * n_head;
-            Qcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, q_dim, n_rows, qkv_fused->nb[1], 0));
-        } else {
+            if (!state_only) {
+                const int64_t q_dim = n_embd_head * n_head;
+                Qcur = ggml_cont(ctx0, ggml_view_2d(ctx0, qkv_fused, q_dim, n_rows, qkv_fused->nb[1], 0));
+            }
+        } else if (!state_only) {
             Qcur = build_lora_mm(model.layers[il].wq, cur);
         }
-        {
+        if (!state_only) {
             cb(Qcur, "Qcur", il);
 
             Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_rows);
@@ -339,6 +372,32 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             Kcur = build_rope(Kcur, inp_pos, il);
 
             cb(Kcur, "Kcur_pos", il);
+
+            if (state_only) {
+                const bool is_swa = hparams.is_swa(il);
+                auto * k_rot = is_swa ? inp_attn->self_k_rot_swa[il] : inp_attn->self_k_rot[il];
+                auto * v_rot = is_swa ? inp_attn->self_v_rot_swa[il] : inp_attn->self_v_rot[il];
+                if (k_rot) {
+                    Kcur = llama_mul_mat_hadamard(ctx0, Kcur, k_rot);
+                }
+                if (v_rot) {
+                    Vcur = llama_mul_mat_hadamard(ctx0, Vcur, v_rot);
+                }
+                const auto * mctx_cur = is_swa ? inp_attn->mctx->get_swa() : inp_attn->mctx->get_base();
+                if (ggml_tensor * scale = mctx_cur->get_k_scale(il)) {
+                    Kcur = ggml_div(ctx0, Kcur, scale);
+                }
+                if (ggml_tensor * scale = mctx_cur->get_v_scale(il)) {
+                    Vcur = ggml_div(ctx0, Vcur, scale);
+                }
+                ggml_build_forward_expand(gf, Kcur);
+                ggml_build_forward_expand(gf, Vcur);
+                const auto & k_idxs = is_swa ? inp_attn->get_k_idxs_swa() : inp_attn->get_k_idxs();
+                const auto & v_idxs = is_swa ? inp_attn->get_v_idxs_swa() : inp_attn->get_v_idxs();
+                ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, k_idxs, il));
+                ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, v_idxs, il));
+                break;
+            }
 
             cur = build_attn(inp_attn, model.layers[il].wo,
                     nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
@@ -473,6 +532,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
         // input for next layer
         inpL = cur;
+    }
+    if (final_state_only) {
+        return;
     }
     cur = inpL;
     if (prune_shared) {

@@ -3001,7 +3001,8 @@ struct llama_model_qwen35 : public llama_model_base {
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                           bool   state_only = false);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
@@ -3200,7 +3201,8 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                           bool   state_only = false);
 
         // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
         ggml_tensor * build_attn_qsa(
@@ -3229,7 +3231,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                     ggml_tensor ** sel_rows,
-                            int   il);
+                            int   il,
+                           bool   state_only = false);
 
         ggml_tensor * build_qsa_sel_no_mem(
           llm_graph_input_kpool * inp_kpool,
@@ -3326,7 +3329,8 @@ struct llama_model_qwen35moe : public llama_model_base {
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                           bool   state_only = false);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,

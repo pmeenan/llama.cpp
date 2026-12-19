@@ -476,7 +476,10 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
                 !prec_policy.prec_acc.count(w) && !prec_policy.prec_src1.count(w);
     };
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const bool need_final_inp = (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
+    const bool final_state_only = n_outputs == 0 && !cparams.embeddings && !cparams.embeddings_nextn &&
+            !need_final_inp && !cparams.training && n_layer >= 2 && !inp_attn_scale;
+    ggml_tensor * inp_out_ids = final_state_only ? nullptr : build_inp_out_ids();
 
     for (int il = 0; il < n_layer; ++il) {
         ggml_tensor * inpSA = inpL;
@@ -485,10 +488,64 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
+        const bool state_only = final_state_only && il == n_layer - 1;
+
         // self_attention
         if (is_ocr) {
             const int n_embed_head = hparams.n_embd / hparams.n_head();
             GGML_ASSERT(n_embed_head == n_embd_head_k && n_embed_head == n_embd_head_v);
+
+            if (state_only) {
+                ggml_tensor * Kcur;
+                ggml_tensor * Vcur;
+                if (model.layers[il].wqkv) {
+                    auto qkv = build_qkv(model.layers[il], cur, n_embed_head, n_head, n_head, il);
+                    Kcur = qkv.k;
+                    Vcur = qkv.v;
+                } else {
+                    Kcur = build_lora_mm(model.layers[il].wk, cur);
+                    if (model.layers[il].wk_b) {
+                        Kcur = ggml_add(ctx0, Kcur, model.layers[il].wk_b);
+                    }
+                    if (hparams.f_clamp_kqv > 0.0f) {
+                        Kcur = ggml_clamp(ctx0, Kcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
+                    }
+                    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embed_head, n_head, n_tokens);
+                    Vcur = build_lora_mm(model.layers[il].wv, cur);
+                    if (model.layers[il].wv_b) {
+                        Vcur = ggml_add(ctx0, Vcur, model.layers[il].wv_b);
+                    }
+                    if (hparams.f_clamp_kqv > 0.0f) {
+                        Vcur = ggml_clamp(ctx0, Vcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
+                    }
+                    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embed_head, n_head, n_tokens);
+                }
+                cb(Kcur, "k", il);
+                cb(Vcur, "v", il);
+
+                GGML_ASSERT(fabs(freq_base - 10000.0) < 1e-4);
+                Kcur = build_rope(Kcur, inp_pos, il);
+                cb(Kcur, "k_pe", il);
+
+                if (inp_attn_kv->self_k_rot[il]) {
+                    Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn_kv->self_k_rot[il]);
+                }
+                if (inp_attn_kv->self_v_rot[il]) {
+                    Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn_kv->self_v_rot[il]);
+                }
+                const auto * mctx_cur = inp_attn_kv->mctx;
+                if (ggml_tensor * scale = mctx_cur->get_k_scale(il)) {
+                    Kcur = ggml_div(ctx0, Kcur, scale);
+                }
+                if (ggml_tensor * scale = mctx_cur->get_v_scale(il)) {
+                    Vcur = ggml_div(ctx0, Vcur, scale);
+                }
+                ggml_build_forward_expand(gf, Vcur);
+                ggml_build_forward_expand(gf, Kcur);
+                ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp_attn_kv->get_k_idxs(), il));
+                ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp_attn_kv->get_v_idxs(), il));
+                break;
+            }
 
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embed_head, n_head, n_head, il);
@@ -512,22 +569,24 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
 
             const bool is_lite = model.layers[il].wq;
 
-            if (!is_lite) {
-                q = build_lora_mm(model.layers[il].wq_a, cur);
-                cb(q, "q", il);
+            if (!state_only) {
+                if (!is_lite) {
+                    q = build_lora_mm(model.layers[il].wq_a, cur);
+                    cb(q, "q", il);
 
-                q = build_norm(q, model.layers[il].attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
-                cb(q, "q", il);
+                    q = build_norm(q, model.layers[il].attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+                    cb(q, "q", il);
 
-                q = build_lora_mm(model.layers[il].wq_b, q);
-                cb(q, "q", il);
-            } else {
-                q = build_lora_mm(model.layers[il].wq, cur);
+                    q = build_lora_mm(model.layers[il].wq_b, q);
+                    cb(q, "q", il);
+                } else {
+                    q = build_lora_mm(model.layers[il].wq, cur);
+                    cb(q, "q", il);
+                }
+                // {n_embd_head_k, n_head, n_tokens}
+                q = ggml_reshape_3d(ctx0, q, n_embd_head_k, n_head, n_tokens);
                 cb(q, "q", il);
             }
-            // {n_embd_head_k, n_head, n_tokens}
-            q = ggml_reshape_3d(ctx0, q, n_embd_head_k, n_head, n_tokens);
-            cb(q, "q", il);
 
             ggml_tensor * kv_cmpr_pe = build_lora_mm(model.layers[il].wkv_a_mqa, cur);
             cb(kv_cmpr_pe, "kv_cmpr_pe", il);
@@ -550,6 +609,53 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
 
             kv_cmpr = build_norm(kv_cmpr, model.layers[il].attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
             cb(kv_cmpr, "kv_cmpr", il);
+
+            if (state_only) {
+                if (is_mla) {
+                    kv_cmpr = ggml_reshape_3d(ctx0, kv_cmpr, kv_lora_rank, 1, n_tokens);
+                    cb(kv_cmpr, "kv_cmpr_reshape", il);
+                    ggml_tensor * Kcur = ggml_concat(ctx0, kv_cmpr, k_pe, 0);
+                    cb(Kcur, "Kcur", il);
+                    ggml_build_forward_expand(gf, Kcur);
+                    ggml_build_forward_expand(gf, inp_attn_k->mctx->cpy_k(ctx0, Kcur, inp_attn_k->get_k_idxs(), il));
+                } else {
+                    ggml_tensor * kv = build_lora_mm(model.layers[il].wkv_b, kv_cmpr);
+                    cb(kv, "kv", il);
+
+                    ggml_tensor * k_nope =
+                        ggml_view_3d(ctx0, kv, n_embd_head_qk_nope, n_head, n_tokens,
+                                     ggml_row_size(kv->type, n_embd_head_qk_nope + n_embd_head_v),
+                                     ggml_row_size(kv->type, n_embd_head_qk_nope + n_embd_head_v) * n_head, 0);
+                    ggml_tensor * Vcur = ggml_view_3d(ctx0, kv, n_embd_head_v, n_head, n_tokens,
+                                                      ggml_row_size(kv->type, n_embd_head_qk_nope + n_embd_head_v),
+                                                      ggml_row_size(kv->type, n_embd_head_qk_nope + n_embd_head_v) * n_head,
+                                                      ggml_row_size(kv->type, n_embd_head_qk_nope));
+                    Vcur = ggml_cont(ctx0, Vcur);
+                    ggml_tensor * Kcur = ggml_concat(ctx0, k_nope,
+                            ggml_repeat_4d(ctx0, k_pe, n_embd_head_qk_rope, n_head, n_tokens, 1), 0);
+                    cb(Kcur, "Kcur", il);
+                    cb(Vcur, "Vcur_cont", il);
+
+                    if (inp_attn_kv->self_k_rot[il]) {
+                        Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn_kv->self_k_rot[il]);
+                    }
+                    if (inp_attn_kv->self_v_rot[il]) {
+                        Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn_kv->self_v_rot[il]);
+                    }
+                    const auto * mctx_cur = inp_attn_kv->mctx;
+                    if (ggml_tensor * scale = mctx_cur->get_k_scale(il)) {
+                        Kcur = ggml_div(ctx0, Kcur, scale);
+                    }
+                    if (ggml_tensor * scale = mctx_cur->get_v_scale(il)) {
+                        Vcur = ggml_div(ctx0, Vcur, scale);
+                    }
+                    ggml_build_forward_expand(gf, Vcur);
+                    ggml_build_forward_expand(gf, Kcur);
+                    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp_attn_kv->get_k_idxs(), il));
+                    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp_attn_kv->get_v_idxs(), il));
+                }
+                break;
+            }
 
             const auto & layer = model.layers[il];
             // Keep early MXFP4 layers absorbed; expanding them flips early MoE routes on long runs.
@@ -760,6 +866,9 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
 
         // input for next layer
         inpL = cur;
+    }
+    if (final_state_only) {
+        return;
     }
     cur = inpL;
 
