@@ -493,10 +493,10 @@ bool ggml_cuda_try_lowbit_pair(ggml_backend_cuda_context & ctx, const ggml_tenso
     GGML_ASSERT(!compact_down || down);
     ggml_tensor * out = down ? down : glu;
     const ggml_type out_type = compact_down ? GGML_TYPE_BF16 : out->type;
-    auto map = [&](int J, bool inverse) {
+    auto map = [&](int J, bool inverse, bool write_maps = true) {
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, src.get(), dst.get(), tiles.get(),
             experts, tokens, slots, inverse ? 1 : slots, J, ids->nb[1]/sizeof(int32_t), inverse ? 1 : slots, inverse,
-            out->data, out->ne[0], out->ne[0], out->ne[0]*slots, out_type, stream);
+            out->data, out->ne[0], out->ne[0], out->ne[0]*slots, out_type, stream, write_maps);
         CUDA_CHECK(cudaGetLastError());
     };
     map(mmq_pair_j, true);
@@ -518,8 +518,8 @@ bool ggml_cuda_try_lowbit_pair(ggml_backend_cuda_context & ctx, const ggml_tenso
     launch_mmq_pair_type<true>(args, smem, stream);
     CUDA_CHECK(cudaGetLastError());
 
-    // Changing tile width preserves the compact order of the expert columns.
-    map(128, false);
+    // Re-tile without rewriting maps so compact column order matches map(mmq_pair_j, true).
+    map(128, false, false);
     const ggml_tensor * wd = down->src[0];
     const int64_t rows = down->ne[0];
     const mmq_args d = {

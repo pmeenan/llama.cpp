@@ -9,11 +9,13 @@ struct ggml_cuda_mm_id_tile_spec {
 };
 static_assert(sizeof(ggml_cuda_mm_id_tile_spec) == 16, "bad ggml_cuda_mm_id_tile_spec size");
 
-// dst has the type type_dst, the dst strides are in units of its values
+// dst has the type type_dst, the dst strides are in units of its values.
+// When write_maps is true, within-expert scatter order may be non-deterministic across runs and skipped slots are placed at the end.
+// When write_maps is false, only tile_spec is written; callers reusing prior ids_dst/ids_src1 must ensure skipped slots are already zeroed.
 void ggml_cuda_launch_mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse,
         void * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, const ggml_type type_dst,
-        cudaStream_t stream);
+        cudaStream_t stream, bool write_maps = true);

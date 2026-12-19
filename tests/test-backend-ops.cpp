@@ -8329,33 +8329,41 @@ struct test_lowbit_experts : public test_case {
     const ggml_type type_dst;
     const bool down;
     const bool skip;
+    const int n_experts;
+    const int n_tokens;
 
-    test_lowbit_experts(ggml_type type, ggml_type type_dst, bool down, bool skip)
-        : type(type), type_dst(type_dst), down(down), skip(skip) {}
+    test_lowbit_experts(ggml_type type, ggml_type type_dst, bool down, bool skip, int n_experts = 4, int n_tokens = 257)
+        : type(type), type_dst(type_dst), down(down), skip(skip), n_experts(n_experts), n_tokens(n_tokens) {}
 
     std::string op_desc(ggml_tensor *) override { return "LOWBIT_EXPERTS"; }
-    std::string vars() override { return VARS_TO_STR4(type, type_dst, down, skip); }
+    std::string vars() override {
+        std::string s = VARS_TO_STR4(type, type_dst, down, skip);
+        if (n_experts != 4 || n_tokens != 257) {
+            s += "," + VARS_TO_STR2(n_experts, n_tokens);
+        }
+        return s;
+    }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-3; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 257);
-        ids = ggml_view_2d(ctx, ids, 2, 257, ids->nb[1], 0);
-        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 1, 257);
-        ggml_tensor * gate = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, 512, 256, 4), input, ids);
-        ggml_tensor * up   = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, 512, 256, 4), input, ids);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_tokens);
+        ids = ggml_view_2d(ctx, ids, 2, n_tokens, ids->nb[1], 0);
+        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 1, n_tokens);
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, 512, 256, n_experts), input, ids);
+        ggml_tensor * up   = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type, 512, 256, n_experts), input, ids);
         ggml_tensor * glu  = ggml_swiglu_split(ctx, gate, up);
         if (!down) {
             return glu;
         }
-        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_IQ4_NL, 256, 135, 4);
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_IQ4_NL, 256, 135, n_experts);
         ggml_tensor * out = ggml_mul_mat_id(ctx, w, glu, ids);
         ggml_set_type(out, type_dst);
         return out;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        init_mul_mat_id_tensors(ctx, 4, skip);
+        init_mul_mat_id_tensors(ctx, n_experts, skip);
     }
 };
 
@@ -16254,12 +16262,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_lowbit_experts(type, GGML_TYPE_F32, true, false));
     }
     test_cases.emplace_back(new test_lowbit_experts(GGML_TYPE_IQ3_S, GGML_TYPE_BF16, true, true));
+    // Histogram route builder (n_experts * n_tokens >= 32768) double-map path with skipped slots.
+    test_cases.emplace_back(new test_lowbit_experts(GGML_TYPE_IQ3_XXS, GGML_TYPE_F32, true, true, 128, 256));
+    test_cases.emplace_back(new test_lowbit_experts(GGML_TYPE_IQ3_XXS, GGML_TYPE_BF16, true, true, 128, 256));
     // Per-slot inputs take the generic fused MMQ path instead of the broadcast pair.
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_XXS, GGML_GLU_OP_SWIGLU, 256, 128, 512,
             true, 20, 2, false, false, true, false, {1, 1}, true));
     for (ggml_type dst : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
         test_cases.emplace_back(new test_mul_mat_id_compute_type(dst, GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 4, 2, false, 135, 251, 256));
     }
+    // Histogram route builder (n_experts * n_tokens >= 32768) with skipped slots, per-slot src1, and BF16 dst.
+    for (bool b : { false, true }) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128, 4, b, 96, 256, 256, 0, false, true));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_compute_type(GGML_TYPE_BF16, GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 4, false, 135, 256, 256, 0, GGML_TYPE_COUNT, true));
 
     test_cases.emplace_back(new test_moe_combine(false, false));
     test_cases.emplace_back(new test_moe_combine(true, false));
