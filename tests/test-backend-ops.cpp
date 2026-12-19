@@ -1725,6 +1725,11 @@ struct test_case {
             n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_size / op_size(out)) + 1;
         }
 
+        // repeating only the tail op skips the fused controller or factored attention on subsequent runs
+        if (current_op_name == "LOOP_CTRL" || current_op_name == "LOOP_CTRL_UP" || current_op_name == "REL_ATTN") {
+            n_runs = 1;
+        }
+
         // duplicate the op
         for (int i = 1; i < n_runs; i++) {
             ggml_graph_add_node(gf, out);
@@ -5488,6 +5493,65 @@ struct test_loop_ctrl : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             init_tensor_uniform(t, -0.5f, 0.5f);
+        }
+    }
+};
+
+struct test_loop_ctrl_up : public test_case {
+    const int64_t n, r, T;
+    const std::string layout;
+
+    test_loop_ctrl_up(int64_t n, int64_t r, int64_t T, std::string layout = "packed") :
+        n(n), r(r), T(T), layout(layout) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "LOOP_CTRL_UP";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n, r, T, layout);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto matrix = [&](int64_t d, int64_t rows, bool offset = false, bool pad = false) {
+            if (!offset && !pad) {
+                return ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, rows);
+            }
+            const size_t stride = d + (pad ? 4 : 0);
+            ggml_tensor * storage = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, stride*rows + 1);
+            return ggml_view_2d(ctx, storage, d, rows, stride*sizeof(float), offset ? sizeof(float) : 0);
+        };
+
+        ggml_tensor * cur  = matrix(n, T, layout == "cur_offset");
+        ggml_tensor * msg  = matrix(n, T);
+        ggml_tensor * gate = matrix(r, T, layout == "gate_offset", layout == "padded");
+        ggml_tensor * wf   = matrix(r, n, layout == "weight_offset");
+        ggml_tensor * wg   = matrix(r, n);
+        ggml_tensor * f    = ggml_mul_mat(ctx, wf, gate);
+        ggml_tensor * g    = ggml_mul_mat(ctx, wg, layout == "distinct" ? matrix(r, T) : gate);
+        ggml_tensor * fc   = ggml_mul(ctx, ggml_tanh(ctx, f), cur);
+        ggml_tensor * gm   = ggml_mul(ctx, layout == "sigmoid" ? ggml_sigmoid(ctx, g) : ggml_tanh(ctx, g), msg);
+        ggml_tensor * out  = layout == "inplace"
+            ? ggml_add_inplace(ctx, ggml_sub_inplace(ctx, cur, fc), gm)
+            : ggml_add(ctx, ggml_sub(ctx, cur, fc), gm);
+        return layout == "live" ? ggml_add(ctx, out, f) : out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(7001U);
+        std::uniform_int_distribution<int> draw(-32, 32);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src || t->type != GGML_TYPE_F32) {
+                continue;
+            }
+            std::vector<float> values(ggml_nelements(t));
+            for (float & x : values) {
+                x = draw(rng)/128.0f;
+            }
+            ggml_backend_tensor_set(t, values.data(), 0, ggml_nbytes(t));
         }
     }
 };
@@ -12759,6 +12823,102 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
     }
 };
 
+struct test_rel_attn : public test_flash_attn_ext_bias_indexed {
+    const std::string layout;
+    ggml_tensor * row = nullptr;
+    std::vector<ggml_tensor *> verify;
+
+    test_rel_attn(int64_t nb, int64_t kv, int64_t nh, int64_t n_stream, int64_t n_bins, std::string layout = "causal") :
+        test_flash_attn_ext_bias_indexed(128, nh, 3, kv, nb, n_stream, n_bins, false, true, GGML_TYPE_F16, 0.0f,
+                                         layout == "empty", layout != "random"),
+        layout(layout) {}
+
+    std::string vars() override {
+        return VARS_TO_STR6(nb, kv, nh, n_stream, n_bins, layout);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "REL_ATTN";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        row = nullptr;
+        const int64_t heads = nh*gqa;
+        const int64_t tokens = nb*n_stream;
+        const int64_t rank = layout == "rank" ? 8 : 16;
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, n_bins - 1);
+        ggml_tensor * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, rank, heads, tokens);
+        ggml_tensor * s = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, heads, tokens);
+        ggml_tensor * pad = layout == "left" ? ggml_pad_ext(ctx, w, 0, 0, 1, 0, 0, 0, 0, 0) : ggml_pad(ctx, w, 0, 1, 0, 0);
+        ggml_tensor * bias = ggml_sub(ctx, ggml_mul_mat(ctx, pad, r), s);
+        if (layout == "split") {
+            return ggml_scale(ctx, bias, 0.25f);
+        }
+        if (layout == "output") {
+            ggml_set_output(bias);
+            verify.push_back(bias);
+        }
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, heads, nb, n_stream);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, kv, nh, n_stream);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, kv, nh, n_stream);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
+        ggml_tensor * idx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, tokens);
+        ggml_tensor * sink = layout == "no_sinks" ? nullptr : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, heads);
+        ggml_set_name(m, "m");
+        ggml_set_name(idx, "bias_idxs");
+
+        if (gf) {
+            ggml_build_forward_expand(gf, bias);
+            if (layout == "overwrite") {
+                ggml_build_forward_expand(gf, ggml_scale_inplace(ctx, r, 0.0f));
+            }
+            if (layout == "stores") {
+                row = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+                for (ggml_tensor * cache : { k, v }) {
+                    ggml_tensor * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, 1, nh, n_stream);
+                    ggml_tensor * st = ggml_set_rows(ctx, cache, x, row);
+                    ggml_build_forward_expand(gf, st);
+                    verify.push_back(st);
+                }
+            }
+        }
+
+        q = ggml_permute(ctx, q, 0, 2, 1, 3);
+        if (gf && layout == "intervening") {
+            ggml_tensor * extra = ggml_tanh(ctx, q);
+            ggml_build_forward_expand(gf, extra);
+            verify.push_back(extra);
+        }
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        if (sink) {
+            ggml_flash_attn_ext_set_sinks(out, sink);
+        }
+        ggml_flash_attn_ext_set_bias(out, bias, idx);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        verify.push_back(out);
+        if (gf && layout == "live") {
+            ggml_build_forward_expand(gf, out);
+            out = ggml_sum_rows(ctx, bias);
+            verify.push_back(out);
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_bias_indexed::initialize_tensors(ctx);
+        if (row) {
+            const int32_t zero = 0;
+            ggml_backend_tensor_set(row, &zero, 0, sizeof(zero));
+        }
+    }
+};
+
 // GGML_OP_CROSS_ENTROPY_LOSS
 struct test_cross_entropy_loss : public test_case {
     const ggml_type type;
@@ -14426,6 +14586,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t T : { 1, 4, 8 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
     }
+    for (int T : { 4, 5, 8, 9, 63, 64, 65, 127, 128, 129 }) {
+        test_cases.emplace_back(new test_loop_ctrl_up(257, 40, T));
+    }
+    for (int rank : { 8, 12, 16, 64, 72, 512, 520 }) {
+        test_cases.emplace_back(new test_loop_ctrl_up(64, rank, 65));
+    }
+    for (const char * layout : { "cur_offset", "gate_offset", "weight_offset", "padded", "distinct", "sigmoid", "live", "inplace" }) {
+        test_cases.emplace_back(new test_loop_ctrl_up(128, 64, 65, layout));
+    }
+    test_cases.emplace_back(new test_loop_ctrl_up(2304, 64, 508));
     test_cases.emplace_back(new test_loop_ctrl(256, 40, 3));
     // n = 257: the last pass of the down kernel and the last block of the up kernel are partial
     test_cases.emplace_back(new test_loop_ctrl(257, 40, 3));
@@ -17996,6 +18166,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // flash attention with an indexed bias (Inkling 2 relative-position bias)
+    for (int nb : { 1, 31, 32, 33, 63, 64, 65 }) {
+        test_cases.emplace_back(new test_rel_attn(nb, 256, 2, 1, 33));
+    }
+    for (const char * layout : { "causal", "random", "empty", "stores", "output", "live", "overwrite", "left", "rank", "split", "no_sinks", "intervening" }) {
+        test_cases.emplace_back(new test_rel_attn(65, 257, 2, 2, 17, layout));
+    }
+    test_cases.emplace_back(new test_rel_attn(65, 512, 8, 1, 1025, "stores"));
+    test_cases.emplace_back(new test_rel_attn(65, 2048, 8, 1, 1025));
+    test_cases.emplace_back(new test_rel_attn(65, 2049, 8, 1, 1025));
     for (bool kv_rows : {false, true}) {
         for (int64_t nb : {1, 7, 65}) {
             for (int64_t n_stream : {1, 2}) {

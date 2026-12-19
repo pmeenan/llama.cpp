@@ -3645,7 +3645,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active &&
+                        !ggml_cuda_internal_async_open(*cuda_ctx) && carry.factored_attn < 0) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
@@ -3699,9 +3700,24 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                if (i == carry.factored_attn) {
+                    ggml_cuda_flash_attn_ext_factored(*cuda_ctx, node);
+                    carry.factored_attn = -1;
+                    continue;
+                }
+                if (node->op == GGML_OP_PAD && !ggml_cuda_fusion_disabled() && carry.factored_attn < 0) {
+                    carry.factored_attn = ggml_cuda_find_factored_attn(cuda_ctx, cgraph, i, nullptr);
+                    if (carry.factored_attn >= 0) {
+                        i += 2;
+                        continue;
+                    }
+                }
+#endif
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i, carry);
                 GGML_ASSERT(carry.expert_node < 0 || carry.expert_node > i + nodes_to_skip);
                 GGML_ASSERT(carry.hc_residual_node < 0 || carry.hc_residual_node > i + nodes_to_skip);
+                GGML_ASSERT(carry.factored_attn < 0 || carry.factored_attn > i + nodes_to_skip);
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -3746,7 +3762,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
 
-            GGML_ASSERT(carry.expert_node < 0 && carry.hc_residual_node < 0);
+            GGML_ASSERT(carry.expert_node < 0 && carry.hc_residual_node < 0 && carry.factored_attn < 0);
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
 

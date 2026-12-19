@@ -27,6 +27,13 @@ struct fattn_bias_indexed {
     int64_t n_keys;
     int64_t query_stride;
 
+    static fattn_bias_indexed make(const ggml_tensor * bias, const ggml_tensor * idx) {
+        if (!bias) {
+            return {};
+        }
+        return {(const float *) bias->data, (const int32_t *) idx->data, bias->ne[0], idx->ne[0], bias->ne[0]*bias->ne[1]};
+    }
+
     __device__ fattn_bias_indexed for_head(int64_t first_query, int head) const {
         return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride};
     }
@@ -42,7 +49,8 @@ static __device__ __forceinline__ float fattn_normalize(float value, float rowsu
     return value == 0.0f && rowsum == 0.0f ? 0.0f : value/rowsum;
 }
 
-using fattn_kernel_t = void (*)(
+template <typename T_bias>
+using fattn_kernel_bias_t = void (*)(
         const float2 * __restrict__ Q,
         const char   * __restrict__ K,
         const char   * __restrict__ V,
@@ -65,7 +73,9 @@ using fattn_kernel_t = void (*)(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_bias_indexed bias);
+        const T_bias bias);
+
+using fattn_kernel_t = fattn_kernel_bias_t<fattn_bias_indexed>;
 
 typedef float (*vec_dot_KQ_t)(
     const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8 , const void * GGML_CUDA_RESTRICT Q_ds);
@@ -1412,9 +1422,9 @@ static __global__ void flash_attn_combine_results(
 
 using fattn_range_t = void (*)(ggml_backend_cuda_context &, ggml_tensor *, dim3, size_t, int, float2 *, bool);
 
-template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
+template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride, typename T_bias>
 void launch_fattn(
-    ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
+    ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_bias_t<T_bias> fattn_kernel,
     const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
     const int warp_size = WARP_SIZE, const bool async_kv_preload = false,
@@ -1785,11 +1795,7 @@ void launch_fattn(
             mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
             mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
             mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
-            fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
-                               bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
-                               bias_indexed ? bias->ne[0] : 0,
-                               bias_indexed ? bias_idxs->ne[0] : 0,
-                               bias_indexed ? bias->ne[0]*bias->ne[1] : 0}
+            T_bias::make(bias, bias_idxs)
         );
     }
     CUDA_CHECK(cudaGetLastError());

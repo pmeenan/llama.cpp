@@ -481,6 +481,142 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// 64x64 tiled fusion of w_forget . gate, w_gain . gate and the tanh residual mix to avoid materializing the two [width, rows] projections
+static __global__ void __launch_bounds__(256) loop_ctrl_up_tiled_f32(
+        const float * x, const float * m, const float * down, const float * forget_w, const float * gain_w,
+        float * out, int width, int rows, int k) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    // transposed [BK=16][64 + 4] tiles allow bank-conflict-free LDS.128 loads in the inner loop
+    constexpr int tile_stride = 64 + 4;
+    __shared__ __align__(16) float s_down[16][tile_stride];
+    __shared__ __align__(16) float s_fw[16][tile_stride];
+    __shared__ __align__(16) float s_gw[16][tile_stride];
+
+    const int tid    = (int) threadIdx.x;
+    const int w_base = (int) blockIdx.x * 64;
+    const int r_base = (int) blockIdx.y * 64;
+    const int ty     = tid >> 4;
+    const int tx     = tid & 15;
+
+    const int  load_row  = tid >> 2;
+    const int  load_c    = (tid & 3) << 2;
+    const bool down_vec4 = ((uintptr_t) down & 15U) == 0;
+
+    float f_acc[4][4];
+    float g_acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            f_acc[i][j] = 0.0f;
+            g_acc[i][j] = 0.0f;
+        }
+    }
+
+    for (int k0 = 0; k0 < k; k0 += 16) {
+        const int  c_abs = k0 + load_c;
+        const bool c_in  = c_abs < k; // k % 8 == 0 guarantees c_abs + 3 < k
+
+        const int r  = r_base + load_row;
+        float4    dv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (r < rows && c_in) {
+            const float * dp = down + (int64_t) r * k + c_abs;
+            dv = down_vec4 ? *(const float4 *) dp : make_float4(dp[0], dp[1], dp[2], dp[3]);
+        }
+        s_down[load_c + 0][load_row] = dv.x;
+        s_down[load_c + 1][load_row] = dv.y;
+        s_down[load_c + 2][load_row] = dv.z;
+        s_down[load_c + 3][load_row] = dv.w;
+
+        const int w  = w_base + load_row;
+        float4    fv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4    gv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (w < width && c_in) {
+            const int64_t w_off = (int64_t) w * k + c_abs;
+            fv = *(const float4 *) (forget_w + w_off);
+            gv = *(const float4 *) (gain_w + w_off);
+        }
+        s_fw[load_c + 0][load_row] = fv.x;
+        s_fw[load_c + 1][load_row] = fv.y;
+        s_fw[load_c + 2][load_row] = fv.z;
+        s_fw[load_c + 3][load_row] = fv.w;
+        s_gw[load_c + 0][load_row] = gv.x;
+        s_gw[load_c + 1][load_row] = gv.y;
+        s_gw[load_c + 2][load_row] = gv.z;
+        s_gw[load_c + 3][load_row] = gv.w;
+
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float4 dr       = *(const float4 *) &s_down[kk][ty << 2];
+            const float4 fr       = *(const float4 *) &s_fw[kk][tx << 2];
+            const float4 gr       = *(const float4 *) &s_gw[kk][tx << 2];
+            const float  d_arr[4] = { dr.x, dr.y, dr.z, dr.w };
+            const float  f_arr[4] = { fr.x, fr.y, fr.z, fr.w };
+            const float  g_arr[4] = { gr.x, gr.y, gr.z, gr.w };
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    f_acc[i][j] = fmaf(d_arr[i], f_arr[j], f_acc[i][j]);
+                    g_acc[i][j] = fmaf(d_arr[i], g_arr[j], g_acc[i][j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int  w0      = w_base + (tx << 2);
+    const bool vec4_ok = ((width & 3) == 0) && ((w0 + 3) < width) &&
+        ((((uintptr_t) x | (uintptr_t) m | (uintptr_t) out) & 15U) == 0);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = r_base + (ty << 2) + i;
+        if (r >= rows) {
+            continue;
+        }
+        const int64_t row_off = (int64_t) r * width;
+        if (vec4_ok) {
+            const int64_t idx = row_off + w0;
+            const float4  xv  = *(const float4 *) (x + idx);
+            const float4  mv  = *(const float4 *) (m + idx);
+            *(float4 *) (out + idx) = make_float4(
+                    (xv.x - tanhf(f_acc[i][0]) * xv.x) + tanhf(g_acc[i][0]) * mv.x,
+                    (xv.y - tanhf(f_acc[i][1]) * xv.y) + tanhf(g_acc[i][1]) * mv.y,
+                    (xv.z - tanhf(f_acc[i][2]) * xv.z) + tanhf(g_acc[i][2]) * mv.z,
+                    (xv.w - tanhf(f_acc[i][3]) * xv.w) + tanhf(g_acc[i][3]) * mv.w);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int w = w0 + j;
+                if (w < width) {
+                    const int64_t idx = row_off + w;
+                    const float   xv  = x[idx];
+                    const float   mv  = m[idx];
+                    out[idx] = (xv - tanhf(f_acc[i][j]) * xv) + tanhf(g_acc[i][j]) * mv;
+                }
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_loop_ctrl_up(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg,
+        const ggml_tensor * gate, const ggml_tensor * w_forget, const ggml_tensor * w_gain, ggml_tensor * dst) {
+    const int width = (int) dst->ne[0];
+    const int rows  = (int) dst->ne[1];
+    const int rank  = (int) gate->ne[0];
+    const dim3 grid((width - 1)/64 + 1, (rows - 1)/64 + 1);
+    const ggml_cuda_kernel_launch_params params(grid, dim3(256), 0, ctx.stream());
+    ggml_cuda_kernel_launch(loop_ctrl_up_tiled_f32, params, (const float *) cur->data, (const float *) msg->data,
+            (const float *) gate->data, (const float *) w_forget->data, (const float *) w_gain->data,
+            (float *) dst->data, width, rows, rank);
+}
+#endif
+
 // one thread per bias row j, keeping its K <= GGML_CUDA_REL_BIAS_MAX_K weights in registers; a block takes the columns in tiles of REL_BIAS_COLS
 // the dot product is full FP32 in k order, while the unfused MUL_MAT may use TF32 in cuBLAS, so the result is not bit-identical
 static constexpr int REL_BIAS_COLS = 8;

@@ -8,11 +8,19 @@
 #define GGML_CUDA_SHORT_CONV_MAX_K   8
 #define GGML_CUDA_DEPTH_MIX_MAX_ROWS 16
 
-// the most tokens the fused loop controller handles, larger batches use the matrix multiplications
+// the most tokens handled by the full loop controller fusion
 #define GGML_CUDA_LOOP_CTRL_MAX_TOKENS 8
+
+// thresholds for the tiled loop controller up-projection fusion
+#define GGML_CUDA_LOOP_CTRL_UP_MIN_ROWS 5
+#define GGML_CUDA_LOOP_CTRL_UP_MAX_RANK 512
 
 // the longest relative-position vector the fused bias kernel handles, Inkling 2's n_relative
 #define GGML_CUDA_REL_BIAS_MAX_K 16
+
+// query/key limits for the factored relative-position attention path
+#define GGML_CUDA_REL_ATTN_MIN_Q 32
+#define GGML_CUDA_REL_ATTN_MAX_K 2048
 
 // situ(g, u) = (s1*tanh(s0*g + b0) + b1)*sigmoid(g)*(s3*tanh(s2*u + b2) + b3), with s and b of the four SCALE nodes
 void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
@@ -56,6 +64,12 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
 // loop controller: gate = w_down . [rms_norm(cur); rms_norm(msg)], dst = cur - tanh(w_forget . gate)*cur + tanh(w_gain . gate)*msg
 void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
         const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// tiled loop controller up-projection and tanh mix: dst = cur - tanh(w_forget . gate)*cur + tanh(w_gain . gate)*msg
+void ggml_cuda_op_loop_ctrl_up(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg,
+        const ggml_tensor * gate, const ggml_tensor * w_forget, const ggml_tensor * w_gain, ggml_tensor * dst);
+#endif
 
 // relative-position bias: dst[j, c] = w[:, j] . r[:, c] - s[c] for the rows j of w, -s[c] for the zero rows padded after them
 void ggml_cuda_op_rel_bias(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r, const ggml_tensor * s,

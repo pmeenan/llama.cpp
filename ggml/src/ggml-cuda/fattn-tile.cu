@@ -1,5 +1,60 @@
 #include "common.cuh"
+#include "fattn.cuh"
 #include "fattn-tile.cuh"
+
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+struct fattn_bias_factored {
+    const float4  * w;
+    const float4  * r;
+    const float   * s;
+    const int32_t * idx;
+    int64_t extent;
+    int64_t n_heads;
+    int64_t n_keys;
+
+    static fattn_bias_factored make(const ggml_tensor * bias, const ggml_tensor * idx) {
+        const ggml_tensor * mm = bias->src[0];
+        return { (const float4 *) mm->src[0]->src[0]->data, (const float4 *) mm->src[1]->data,
+                 (const float *) bias->src[1]->data, (const int32_t *) idx->data,
+                 bias->ne[0] - 1, bias->ne[1], idx->ne[0] };
+    }
+
+    __device__ fattn_bias_factored for_head(int64_t first_query, int head) const {
+        const int64_t col = first_query*n_heads + head;
+        return { w, r + 4*col, s + col, idx + first_query*n_keys, extent, n_heads, n_keys };
+    }
+
+    __device__ float add(float mask, int query, int key) const {
+        const int64_t bin = idx[query*n_keys + key];
+        if (bin < 0 || bin > extent) {
+            return mask;
+        }
+        const int64_t col = query*n_heads;
+        float acc = 0.0f;
+        // the last bin is the zero row of PAD; it still subtracts the query sink
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float4 wk = bin < extent ? w[4*bin + k] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float4 rk = r[4*col + k];
+            acc += wk.x*rk.x;
+            acc += wk.y*rk.y;
+            acc += wk.z*rk.z;
+            acc += wk.w*rk.w;
+        }
+        return mask + __fsub_rn(acc, s[col]);
+    }
+};
+
+void ggml_cuda_flash_attn_ext_factored(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const auto & info = ggml_cuda_info().devices[ctx.device];
+    constexpr int cols = 32;
+    constexpr ggml_type f16 = GGML_TYPE_F16;
+    const int nwarps = ggml_cuda_fattn_tile_get_nthreads(f16, f16, 128, 128, cols, info.cc) / info.warp_size;
+    const int nbatch = ggml_cuda_fattn_tile_get_nbatch_fa(f16, f16, 128, 128, cols, info.cc);
+    fattn_kernel_bias_t<fattn_bias_factored> kernel = flash_attn_tile<128, 128, cols, 1, false, true, f16, f16, false, false, fattn_bias_factored>;
+    launch_fattn<128, cols, 1, half2, half2>(ctx, dst, kernel, nwarps, 0, nbatch, true, true, false, false, info.warp_size);
+}
+#endif
 
 template <ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
