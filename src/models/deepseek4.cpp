@@ -847,8 +847,9 @@ ggml_tensor * llama_model_deepseek4::graph::build_attention(
         llm_graph_input_dsv4 * inp_dsv4,
         ggml_tensor * cur,
         ggml_tensor * inp_pos,
-        int il) const {
-    return build_attention_impl(inp_dsv4, nullptr, cur, inp_pos, il);
+        int il,
+        bool state_only) const {
+    return build_attention_impl(inp_dsv4, nullptr, cur, inp_pos, il, state_only);
 }
 
 ggml_tensor * llama_model_deepseek4::graph::build_attention(
@@ -856,7 +857,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_attention(
         ggml_tensor * cur,
         ggml_tensor * inp_pos,
         int il) const {
-    return build_attention_impl(nullptr, inp_mtp, cur, inp_pos, il);
+    return build_attention_impl(nullptr, inp_mtp, cur, inp_pos, il, false);
 }
 
 ggml_tensor * llama_model_deepseek4::graph::build_attention_impl(
@@ -864,8 +865,10 @@ ggml_tensor * llama_model_deepseek4::graph::build_attention_impl(
         llm_graph_input_attn_k_iswa * inp_mtp,
         ggml_tensor * cur,
         ggml_tensor * inp_pos,
-        int il) const {
+        int il,
+        bool state_only) const {
     GGML_ASSERT((inp_dsv4 == nullptr) != (inp_mtp == nullptr));
+    GGML_ASSERT(!state_only || inp_dsv4 != nullptr);
 
     const auto & layer = model.layers[il];
     llm_graph_input_dsv4_raw * inp_attn = inp_dsv4 ? inp_dsv4->get_raw() : nullptr;
@@ -891,37 +894,41 @@ ggml_tensor * llama_model_deepseek4::graph::build_attention_impl(
     const float beta_slow_l      = use_compress_rope ? beta_slow : 0.0f;
     const int32_t n_ctx_orig_l   = use_compress_rope ? n_ctx_orig : 0;
 
-    ggml_tensor * qr = build_lora_mm(layer.wq_a, cur);
-    cb(qr, "qr", il);
+    ggml_tensor * qr = nullptr;
+    ggml_tensor * q  = nullptr;
+    if (!state_only) {
+        qr = build_lora_mm(layer.wq_a, cur);
+        cb(qr, "qr", il);
 
-    qr = build_norm(qr, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
-    cb(qr, "qr_norm", il);
+        qr = build_norm(qr, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+        cb(qr, "qr_norm", il);
 
-    ggml_tensor * q = build_lora_mm(layer.wq_b, qr);
-    q = ggml_reshape_3d(ctx0, q, n_embd_head, n_head, nt);
-    q = ggml_rms_norm(ctx0, q, norm_rms_eps);
-    cb(q, "q_norm", il);
+        q = build_lora_mm(layer.wq_b, qr);
+        q = ggml_reshape_3d(ctx0, q, n_embd_head, n_head, nt);
+        q = ggml_rms_norm(ctx0, q, norm_rms_eps);
+        cb(q, "q_norm", il);
 
-    q = ggml_rope_ext(ctx0, q, inp_pos, nullptr, n_embd_head_rope, rope_type, n_ctx_orig_l,
-            freq_base_l, freq_scale_l, ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);
-    q = ggml_rope_set_offset(q, n_embd_head_nope);
-    if (inp_attn && !inp_attn->self_k_rot[il] && cparams.flash_attn && cparams.offload_kqv && nt >= 64 && n_embd_head == 512) {
-        // Check the layer device before changing the query precision. The raw cache also supplies the uncompressed part of CSA and HCA.
-        ggml_backend_dev_t dev = model.dev_layer(il);
-        const auto type = ggml_backend_dev_type(dev);
-        ggml_tensor * k = (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) ?
-                inp_attn->mctx->get_k(ctx0, il) : nullptr;
-        if (k && k->type == GGML_TYPE_F16 && k->ne[3] == 1) {
-            ggml_tensor * q16 = ggml_cast(ctx0, q, GGML_TYPE_F16);
-            ggml_tensor * qp = ggml_permute(ctx0, q16, 0, 2, 1, 3);
-            ggml_tensor * kp = ggml_permute(ctx0, k, 0, 2, 1, 3);
-            ggml_tensor * fa = ggml_flash_attn_ext(ctx0, qp, kp, kp, inp_attn->self_attn_mask.raw, 1.0f/sqrtf(float(n_embd_head)), 0.0f, 0.0f);
-            if (ggml_backend_dev_supports_op(dev, fa)) {
-                q = q16;
+        q = ggml_rope_ext(ctx0, q, inp_pos, nullptr, n_embd_head_rope, rope_type, n_ctx_orig_l,
+                freq_base_l, freq_scale_l, ext_factor_l, attn_factor_l, beta_fast_l, beta_slow_l);
+        q = ggml_rope_set_offset(q, n_embd_head_nope);
+        if (inp_attn && !inp_attn->self_k_rot[il] && cparams.flash_attn && cparams.offload_kqv && nt >= 64 && n_embd_head == 512) {
+            // Check the layer device before changing the query precision. The raw cache also supplies the uncompressed part of CSA and HCA.
+            ggml_backend_dev_t dev = model.dev_layer(il);
+            const auto type = ggml_backend_dev_type(dev);
+            ggml_tensor * k = (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) ?
+                    inp_attn->mctx->get_k(ctx0, il) : nullptr;
+            if (k && k->type == GGML_TYPE_F16 && k->ne[3] == 1) {
+                ggml_tensor * q16 = ggml_cast(ctx0, q, GGML_TYPE_F16);
+                ggml_tensor * qp = ggml_permute(ctx0, q16, 0, 2, 1, 3);
+                ggml_tensor * kp = ggml_permute(ctx0, k, 0, 2, 1, 3);
+                ggml_tensor * fa = ggml_flash_attn_ext(ctx0, qp, kp, kp, inp_attn->self_attn_mask.raw, 1.0f/sqrtf(float(n_embd_head)), 0.0f, 0.0f);
+                if (ggml_backend_dev_supports_op(dev, fa)) {
+                    q = q16;
+                }
             }
         }
+        cb(q, "q", il);
     }
-    cb(q, "q", il);
 
     ggml_tensor * kv = build_lora_mm(layer.wkv, cur);
     kv = build_norm(kv, layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
@@ -1176,6 +1183,16 @@ ggml_tensor * llama_model_deepseek4::graph::build_attention_impl(
         ggml_build_forward_expand(gf, hca_state_score);
     }
 
+    if (state_only) {
+        ggml_tensor * k_rot = inp_attn->self_k_rot[il];
+        if (k_rot) {
+            kv = llama_mul_mat_hadamard(ctx0, kv, k_rot);
+        }
+        ggml_build_forward_expand(gf, kv);
+        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il));
+        return nullptr;
+    }
+
     ggml_tensor * out = nullptr;
     if (inp_mtp) {
         out = build_attn(inp_mtp,
@@ -1224,7 +1241,9 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * inp = build_inp_embd(model.tok_embd);
     ggml_tensor * inp_pos = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const bool need_final_inp = (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
+    const bool final_state_only = n_outputs == 0 && !cparams.embeddings_nextn && !cparams.embeddings && !need_final_inp;
+    ggml_tensor * inp_out_ids = final_state_only ? nullptr : build_inp_out_ids();
     llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
     llm_graph_input_dsv4_raw * inp_attn = inp_dsv4->get_raw();
     ggml_build_forward_expand(gf, inp_attn->self_attn_mask.raw);
@@ -1250,8 +1269,10 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
         cur = attn_hc.cur;
         cb(cur, "hc_attn_pre", il);
 
+        const bool state_only = final_state_only && il == n_layer - 1;
+
         // Keep both HC gates and the combination matrix together for prefill fusion.
-        if (inpL->op == GGML_OP_DSV4_HC_POST && inpL->ne[2] > 1) {
+        if (!state_only && inpL->op == GGML_OP_DSV4_HC_POST && inpL->ne[2] > 1) {
             ggml_build_forward_expand(gf, attn_hc.post);
             ggml_build_forward_expand(gf, attn_hc.comb);
         }
@@ -1259,7 +1280,10 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
         cur = build_norm(cur, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
-        cur = build_attention(inp_dsv4, cur, inp_pos, il);
+        cur = build_attention(inp_dsv4, cur, inp_pos, il, state_only);
+        if (state_only) {
+            break;
+        }
 
         inpL = build_hc_post(cur, residual, attn_hc.post, attn_hc.comb, il);
         cb(inpL, "hc_attn_post", il);
@@ -1332,6 +1356,10 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
         inpL = build_hc_post(cur, residual, ffn_hc.post, ffn_hc.comb, il);
         inpL = build_cvec(inpL, il);
         cb(inpL, "l_last", il);
+    }
+
+    if (final_state_only) {
+        return;
     }
 
     if ((size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer]) {
