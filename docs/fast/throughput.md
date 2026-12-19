@@ -830,3 +830,52 @@ For example, the Qwen3.8 comparison on B used `bash gap521/run.sh time nnnext he
 The archive lacks nine earlier GB10 B comparisons under their original names. They cover Qwen4 attention selection at two widths, DeepSeek down products at two widths, Qwen3.8 expert pairing, joined reduction and residual storage, and the Qwen4 and Qwen3.8 host masks. The replay identifies these in `report430/newdata.log`. Some choices have since been measured under different controls. Missing observations receive no speed credit.
 
 These screens prioritize the next comparison. They cannot establish a speed or quality verdict. Verify that a candidate really ran, isolate shared work, and check the [production gates](workflow.md#the-loop) on the chosen change. Keep all losing cells. Compare llmp on the same model and cache policy before treating a missing improvement as work for a later phase.
+
+## Phase 2 closing matrix (GB10 A, GB10 B, RTX 3080 Ti, CPU)
+
+Single-HEAD two-block mirrored ABBA closing matrix comparing upstream `master` (`a10292098`), `fast` (`b0878493e`, all 5 Phase 2 slices landed: `5bc39dd32`, `5d173fa71`, `290af4715`, `f219a1533`, `b0878493e`), and `llmp` (`85c074541`, Phase 2 enabled). Raw logs are archived outside git under `spark:~/fast-p2/closing-a/`, `spark-b:~/fast-p2/closing-b/`, and `/home/pmeenan/fast-p2/closing-rtx/`.
+
+### GB10 A (`spark`, 14 panels, 176 visits)
+
+| Model | Panel | `master` tok/s | `fast` tok/s | `llmp` tok/s | `fast` vs `master` | `fast` vs `llmp` | Notes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Gemma 4 26B MXFP4 | History (`A1`, no-thinking) | 39.3 | **108.8** | 101.6 | 2.768x | 1.071x | 20/20 exact (`master` ngram 70.7) |
+| Gemma 4 26B MXFP4 | MTP C1 (`B1`) | 66.3 | **75.4** | 70.3 | 1.137x | 1.073x | |
+| Gemma 4 26B MXFP4 | MTP C1 sampled (`B1s`) | 64.3 | **75.4** | 60.3 | 1.172x | 1.250x | temp 0.7, top_p 0.95 |
+| Gemma 4 26B MXFP4 | MTP C4 (`B4`) | 111.2 | **127.2** | 109.5 | 1.144x | 1.161x | |
+| Gemma 4 26B MXFP4 | Hybrid (`A1hy`, no-thinking) | 62.9 | **112.1** | 108.6 | 1.783x | 1.032x | 20/20 exact |
+| Gemma 4 26B MXFP4 | Prefix C1 / C4 | 20.0 / 15.5 | **24.3 / 30.8** | 14.2 / 13.5 | 1.218x / 1.987x | 1.669x / 2.210x | C4 conc 7.60x vs `master` (16/16) |
+| Gemma 4 26B MXFP4 | Tools + JSON (`D1`) | 51.8 | **54.2** | 53.9 | 1.071x | +0.6% tok/s | 12/12 functional PASS |
+| Qwen3.8 27B Q4_K_M | DFlash2 C1 / C4 | 23.8 / 42.3 | 27.0 / 40.2 | **30.9 / 49.5** | 1.134x / 0.951x | 0.872x / 0.812x | `llmp` has higher DFlash2 acceptance (52-53% vs 39%) |
+| Qwen3.8 27B Q4_K_M | Hybrid (`A1hy`, no-thinking) | 24.0 | 43.7 | **44.9** | 1.818x | 0.973x | 20/20 exact |
+| Gemma 4 31B Q4_K_XL | History (`A1`, no-thinking) | 8.1 | **33.7** | 29.7 | 4.176x | 1.136x | 20/20 exact (`master` ngram 21.5) |
+| Gemma 4 31B Q4_K_XL | Prefix C1 / C4 | 4.8 / 3.9 | **5.7 / 7.4** | 3.1 / 3.0 | 1.197x / 1.877x | 1.746x / 2.338x | C4 conc 7.16x vs `master` (16/16) |
+
+### GB10 B (`spark-b`, 12 panels)
+
+| Model | Panel | `master` tok/s | `fast` tok/s | `llmp` tok/s | `fast` vs `master` | `fast` vs `llmp` | Notes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Qwen4 35B Q8_0 | History (`A1`, no-thinking) | 36.36 | **93.59** | 79.18 | 2.574x | 1.182x | 20/20 exact (`master` ngram 50.38) |
+| Qwen4 35B Q8_0 | MTP3 C1 / C4 | 55.29 / 93.00 | 58.36 / **101.88** | **60.77** / 79.17 | 1.056x / 1.095x | 0.960x / 1.287x | |
+| Qwen4 35B Q8_0 | Prefix C1 / C4 | 18.19 / 13.63 | **24.13 / 30.90** | 14.08 / 13.05 | 1.327x / 2.267x | 1.714x / 2.368x | C4 conc 8.95x vs `master` |
+| Qwen4 35B Q8_0 | Tools + JSON (`D1`) | 45.52 | **48.11** | 45.53 | 1.057x | 1.057x | 2048-tok functional PASS |
+| Qwen3.8 Flash Next IQ3_XXS | History (`A1`, no-thinking) | 22.23 | 48.29 | **48.81** | 2.173x | 0.989x | 20/20 exact (`master` ngram 31.84) |
+| Qwen3.8 Flash Next IQ3_XXS | Prefix C1 / C4 | 10.31 / 7.38 | **12.97 / 17.06** | 6.52 / 6.07 | 1.258x / 2.312x | 1.989x / 2.811x | |
+| DeepSeek V4 Flash IQ2_XXS | History (`A1`, no-thinking) | 12.83 | **29.98** | Failed (4/4) | 2.337x | - | 20/20 exact; `llmp` `compressed_kv` error |
+| DeepSeek V4 Flash IQ2_XXS | DSpark C1 / C4 | 22.85 / 33.24 | **25.43 / 37.43** | 25.25 / 32.68 | 1.113x / 1.126x | 1.007x / 1.145x | |
+
+### Workstation (RTX 3080 Ti and CPU `--device none`, 200 visits)
+
+| Device and model | Panel | `master` ms | `fast` ms | `llmp` ms | `fast` vs `master` | `fast` vs `llmp` | Notes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| RTX Gemma 4 E2B Q4_K_M | History (`A1`, no-thinking) | 3,244.2 | **1,154.0** | 1,183.8 | 2.811x | 1.026x | 20/20 exact (554.6 tok/s) |
+| RTX Gemma 4 E2B Q4_K_M | MTP C1 (`mtp` / `hybrid`) | 864.7 | **705.8 / 717.0** | 792.2 / 767.8 | 1.225x / 1.206x | 1.122x / 1.071x | |
+| RTX Gemma 4 E2B Q4_K_M | MTP C4 (`mtp` / `hybrid`) | 978.1 | **901.9 / 894.0** | 981.4 / 1,065.9 | 1.084x / 1.094x | 1.088x / 1.192x | |
+| RTX Gemma 4 E2B Q4_K_M | Prefix C1 / C4 | 1,724.3 / 2,814.2 | **1,633.1 / 1,886.1** | 2,465.7 / 3,655.7 | 1.056x / 1.492x | 1.510x / 1.938x | C4 conc 4.32x vs `master` (16/16) |
+| RTX Gemma 4 E2B Q4_K_M | Tools/JSON/mixed C2 (`D2`) | 1,639.5 | **1,492.1** | 2,064.3 | 1.099x | 1.383x | D1 functional PASS |
+| RTX Gemma 4 26B IQ2_M | History (`A1`, no-thinking) | 7,173.3 | **3,759.0** | 5,028.1 | 1.908x | 1.338x | 20/20 exact (170.3 tok/s) |
+| RTX Gemma 4 26B IQ2_M | MTP C1 | 1,807.5 | **1,590.8** | Budget fail | 1.136x | - | `llmp` HTTP 500 |
+| RTX Gemma 4 31B IQ2_XXS | History (`A1`, no-thinking) | 24,648.0 | **11,293.6** | 16,753.2 | 2.182x | 1.483x | 20/20 exact (56.7 tok/s) |
+| RTX Gemma 4 31B IQ2_XXS | Prefix C1 | 16,395.8 | **13,132.4** | 37,828.7 | 1.249x | 2.880x | 28/32 exact |
+| CPU (`--device none`) E2B | History (`A1`, no-thinking) | 30,208.7 | **22,444.4** | - | 1.345x | - | 20/20 exact |
+| CPU (`--device none`) E2B | Prefix C2 (`shared_branches_conc`) | 22,130.5 | **2,537.8** | - | 8.734x | - | 8/8 exact, 2/2 branch reuse |
