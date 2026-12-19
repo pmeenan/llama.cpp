@@ -1059,12 +1059,24 @@ static __global__ void mul_mat_vec_q(
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+template <ggml_type type>
+static constexpr bool mmvq_moe_grouped_c1 =
+    type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_Q2_K  || type == GGML_TYPE_IQ2_S ||
+    type == GGML_TYPE_Q8_0    || type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q5_1;
+
+static constexpr __device__ bool mmvq_moe_is_low_bit(ggml_type type) {
+    return type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS  ||
+           type == GGML_TYPE_IQ2_S   || type == GGML_TYPE_IQ3_XXS ||
+           type == GGML_TYPE_IQ3_S   || type == GGML_TYPE_IQ1_S   ||
+           type == GGML_TYPE_Q2_K    || type == GGML_TYPE_Q3_K;
+}
+
 template <ggml_type type, int rows, bool has_gate>
 static __device__ __forceinline__ void mmvq_moe_prefetch(
         const char * up, const char * gate, uint32_t stride, int kbx, int kqs, int count) {
     if constexpr (type != GGML_TYPE_Q5_1) {
         if (kbx < count) {
-            constexpr bool low_bit = type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_S;
+            constexpr bool low_bit = mmvq_moe_is_low_bit(type);
 #pragma unroll
             for (int i = 0; i < rows; ++i) {
                 const size_t off = (size_t(i)*stride + kbx)*ggml_cuda_type_traits<type>::bs + (low_bit ? kqs*4 : 0);
@@ -1073,6 +1085,516 @@ static __device__ __forceinline__ void mmvq_moe_prefetch(
                     ggml_cuda_prefetch_l2(gate + off);
                 }
             }
+        }
+    }
+}
+
+// Unpack each quantized weight block once and dot against all `pass` activations.
+// Matches get_vec_dot_q_cuda dp4a and float order; Q3_K folds -4 via __vsub4.
+template <ggml_type type, int rows, int pass>
+static __device__ __forceinline__ void mmvq_moe_dot_multi(
+        const char * vx, const block_q8_1 * const (&inputs)[pass], const int kby,
+        const uint32_t kbx, const int kqs, float (&acc)[pass][rows], const int i) {
+    if constexpr (pass == 1) {
+        constexpr vec_dot_q_cuda_t dot = get_vec_dot_q_cuda(type);
+        acc[0][i] += dot(vx, inputs[0] + kby, kbx, kqs);
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        const block_q8_0 * bq8_0 = (const block_q8_0 *) vx + kbx;
+        int v[VDR_Q8_0_Q8_1_MMVQ];
+#pragma unroll
+        for (int l = 0; l < VDR_Q8_0_Q8_1_MMVQ; ++l) {
+            v[l] = get_int_b2(bq8_0->qs, kqs + l);
+        }
+        const float d8_0 = float(bq8_0->d);
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            const block_q8_1 * b8 = inputs[j] + kby;
+            int sumi = 0;
+#pragma unroll
+            for (int l = 0; l < VDR_Q8_0_Q8_1_MMVQ; ++l) {
+                sumi = ggml_cuda_dp4a(v[l], get_int_b4(b8->qs, kqs + l), sumi);
+            }
+            const float d8_1 = __low2half(b8->ds);
+            acc[j][i] += d8_0 * d8_1 * float(sumi);
+        }
+    } else if constexpr (type == GGML_TYPE_MXFP4) {
+        const block_mxfp4 * bq4 = (const block_mxfp4 *) vx + kbx;
+        int2 v[VDR_MXFP4_Q8_1_MMVQ];
+#pragma unroll
+        for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
+            v[l] = get_int_from_table_16(get_int_b1(bq4->qs, kqs + l), kvalues_mxfp4);
+        }
+        const float e = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f;
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            const block_q8_1 * b8 = inputs[j] + kby;
+            const int * q8 = (const int *) b8->qs + kqs;
+            int sumi = 0;
+#pragma unroll
+            for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
+                sumi = ggml_cuda_dp4a(v[l].x, q8[l + 0], sumi);
+                sumi = ggml_cuda_dp4a(v[l].y, q8[l + 4], sumi);
+            }
+            acc[j][i] += e * __low2float(b8->ds) * float(sumi);
+        }
+    } else if constexpr (type == GGML_TYPE_Q2_0) {
+        const block_q2_0 * bq2_0 = (const block_q2_0 *) vx + kbx;
+        const float d2 = bq2_0->d;
+        const int16_t * qs = (const int16_t *) bq2_0->qs + kqs * 4;
+        int qx[4];
+        int qy[4];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int q = qs[l];
+            const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
+            const int qo = __byte_perm(0x020100FF, 0x020100FF, q >> 2);
+            qx[l] = __byte_perm(qe, qo, 0x5140);
+            qy[l] = __byte_perm(qe, qo, 0x7362);
+        }
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            const block_q8_1 * b8 = inputs[j] + kby + kqs;
+            int sumi = 0;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                sumi = ggml_cuda_dp4a(get_int_b4(b8->qs, l*2 + 0), qx[l], sumi);
+                sumi = ggml_cuda_dp4a(get_int_b4(b8->qs, l*2 + 1), qy[l], sumi);
+            }
+            acc[j][i] += d2 * __low2float(b8->ds) * sumi;
+        }
+    } else if constexpr (type == GGML_TYPE_IQ4_NL) {
+        const block_iq4_nl * bq4 = (const block_iq4_nl *) vx + kbx;
+        int2 v[VDR_Q4_0_Q8_1_MMVQ];
+#pragma unroll
+        for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
+            v[l] = get_int_from_table_16(get_int_b2(bq4->qs, kqs + l), kvalues_iq4nl);
+        }
+        const float dw = __half2float(bq4->d);
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            const block_q8_1 * b8 = inputs[j] + kby;
+            const int * q8 = (const int *) b8->qs + kqs;
+            int sumi = 0;
+#pragma unroll
+            for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
+                sumi = ggml_cuda_dp4a(v[l].x, q8[l + 0], sumi);
+                sumi = ggml_cuda_dp4a(v[l].y, q8[l + 4], sumi);
+            }
+            acc[j][i] += (dw * __low2float(b8->ds)) * sumi;
+        }
+    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+        const block_iq4_xs * bq4 = (const block_iq4_xs *) vx + kbx;
+        int2 v[4];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            v[l] = get_int_from_table_16(get_int_b4(bq4->qs, kqs + l), kvalues_iq4nl);
+        }
+        const int ls = (((bq4->scales_l[kqs/8] >> (kqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (kqs/2)) & 0x03) << 4)) - 32;
+        const float dw = __half2float(bq4->d);
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            const block_q8_1 * b8 = inputs[j] + kby + kqs/4;
+            int sumi = 0;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                sumi = ggml_cuda_dp4a(v[l].x, get_int_b4(b8->qs, l + 0), sumi);
+                sumi = ggml_cuda_dp4a(v[l].y, get_int_b4(b8->qs, l + 4), sumi);
+            }
+            sumi *= ls;
+            acc[j][i] += (dw * __low2float(b8->ds)) * sumi;
+        }
+    } else if constexpr (type == GGML_TYPE_Q2_K) {
+        const block_q2_K * bq2_K = (const block_q2_K *) vx + kbx;
+        const int bq8_offset = QR2_K * (kqs / QI8_1);
+        const int iqs8 = kqs % QI8_1;
+        int v[VDR_Q2_K_Q8_1_MMVQ];
+#pragma unroll
+        for (int l = 0; l < VDR_Q2_K_Q8_1_MMVQ; ++l) {
+            v[l] = get_int_b4(bq2_K->qs, kqs + l);
+        }
+        const int sc_shift = 8 * (iqs8 / (QI8_1 / 2));
+        int scales[2];
+        scales[0] = get_int_b4(bq2_K->scales, 2 * (kqs / QI8_1) + 0) >> sc_shift;
+        scales[1] = get_int_b4(bq2_K->scales, 2 * (kqs / QI8_1) + 1) >> sc_shift;
+        const float2 dm2f = __half22float2(bq2_K->dm);
+        int vi[QR2_K][VDR_Q2_K_Q8_1_MMVQ];
+        int sc_d[QR2_K];
+        int sc_m[QR2_K];
+#pragma unroll
+        for (int ii = 0; ii < QR2_K; ++ii) {
+            const int sc = scales[ii / 2] >> (16 * (ii % 2));
+            sc_d[ii] = sc & 0xF;
+            sc_m[ii] = (sc >> 4) & 0xF;
+#pragma unroll
+            for (int l = 0; l < VDR_Q2_K_Q8_1_MMVQ; ++l) {
+                vi[ii][l] = (v[l] >> (2 * ii)) & 0x03030303;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            float sumf_d = 0.0f;
+            float sumf_m = 0.0f;
+#pragma unroll
+            for (int ii = 0; ii < QR2_K; ++ii) {
+                const block_q8_1 * b8 = inputs[j] + kby + bq8_offset + ii;
+                int sumi_d = 0;
+                int sumi_m = 0;
+#pragma unroll
+                for (int l = 0; l < VDR_Q2_K_Q8_1_MMVQ; ++l) {
+                    const int u = get_int_b4(b8->qs, iqs8 + l);
+                    sumi_d = ggml_cuda_dp4a(vi[ii][l], u, sumi_d);
+                    sumi_m = ggml_cuda_dp4a(0x01010101, u, sumi_m);
+                }
+                const float d8 = __low2float(b8->ds);
+                sumf_d += d8 * (sumi_d * sc_d[ii]);
+                sumf_m += d8 * (sumi_m * sc_m[ii]);
+            }
+            acc[j][i] += (dm2f.x * sumf_d) - (dm2f.y * sumf_m);
+        }
+    } else if constexpr (type == GGML_TYPE_Q3_K) {
+        const block_q3_K * bq3_K = (const block_q3_K *) vx + kbx;
+        const int bq8_offset = QR3_K * (kqs / (QI3_K / 2));
+        const int iqs8 = kqs % QI8_1;
+        int vl[VDR_Q3_K_Q8_1_MMVQ];
+        int vh[VDR_Q3_K_Q8_1_MMVQ];
+#pragma unroll
+        for (int l = 0; l < VDR_Q3_K_Q8_1_MMVQ; ++l) {
+            vl[l] = get_int_b2(bq3_K->qs, kqs + l);
+            vh[l] = get_int_b2(bq3_K->hmask, iqs8 + l) >> bq8_offset;
+        }
+        const int sc_shift = (8 * (iqs8 / (QI8_1 / 2))) + (4 * (kqs / (QI3_K / 2)));
+        int scales[3];
+#pragma unroll
+        for (int l = 0; l < 3; ++l) {
+            scales[l] = get_int_b2(bq3_K->scales, l) >> sc_shift;
+        }
+        const float d3 = __half2float(bq3_K->d);
+        int q3[QR3_K][VDR_Q3_K_Q8_1_MMVQ];
+        int sc[QR3_K];
+#pragma unroll
+        for (int ii = 0; ii < QR3_K; ++ii) {
+            const int sc_low = (scales[ii / 2] >> (16 * (ii % 2))) & 0x0F;
+            const int sc_high = (scales[2] >> ((16 * (ii % 2)) + (2 * (ii / 2)))) & 0x03;
+            sc[ii] = (sc_low | (sc_high << 4)) - 32;
+#pragma unroll
+            for (int l = 0; l < VDR_Q3_K_Q8_1_MMVQ; ++l) {
+                const int vil = (vl[l] >> (2 * ii)) & 0x03030303;
+                const int vih = ((vh[l] >> ii) << 2) & 0x04040404;
+                q3[ii][l] = __vsub4(vil | vih, 0x04040404);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            float sumf = 0.0f;
+#pragma unroll
+            for (int ii = 0; ii < QR3_K; ++ii) {
+                const block_q8_1 * b8 = inputs[j] + kby + bq8_offset + ii;
+                int sumi = 0;
+#pragma unroll
+                for (int l = 0; l < VDR_Q3_K_Q8_1_MMVQ; ++l) {
+                    sumi = ggml_cuda_dp4a(q3[ii][l], get_int_b4(b8->qs, iqs8 + l), sumi);
+                }
+                sumf += __low2float(b8->ds) * float(sumi * sc[ii]);
+            }
+            acc[j][i] += d3 * sumf;
+        }
+    } else if constexpr (type == GGML_TYPE_Q4_K) {
+        const block_q4_K * bq4_K = (const block_q4_K *) vx + kbx;
+        const int bq8_offset = QR4_K * ((kqs / 2) / (QI8_1 / 2));
+        const int * q4 = (const int *) (bq4_K->qs + 16 * bq8_offset + 4 * ((kqs / 2) % 4));
+        int v[2] = { q4[0], q4[4] };
+        const uint16_t * scales = (const uint16_t *) bq4_K->scales;
+        const int j_idx = bq8_offset / 2;
+        const int jm = j_idx & 1;
+        const uint32_t s0 = scales[jm + 0];
+        const uint32_t s2 = scales[jm + 2];
+        const uint32_t s4 = scales[jm + 4];
+        const uint32_t hi = uint32_t(-int32_t(j_idx >= 2));
+        uint16_t aux[2];
+        aux[0] = uint16_t(((s0 & 0x3f3fU) & ~hi) | ((((s4 >> 0U) & 0x0f0fU) | ((s0 & 0xc0c0U) >> 2U)) & hi));
+        aux[1] = uint16_t(((s2 & 0x3f3fU) & ~hi) | ((((s4 >> 4U) & 0x0f0fU) | ((s2 & 0xc0c0U) >> 2U)) & hi));
+        const uint8_t * sc = (const uint8_t *) aux;
+        const uint8_t * mins = sc + 2;
+        const half2 dm = bq4_K->dm;
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            int u[2 * QR4_K];
+            float d8[QR4_K];
+#pragma unroll
+            for (int ii = 0; ii < QR4_K; ++ii) {
+                const block_q8_1 * bq8i = inputs[j] + kby + bq8_offset + ii;
+                d8[ii] = __low2float(bq8i->ds);
+                const int * q8 = (const int *) bq8i->qs + ((kqs / 2) % 4);
+                u[2*ii + 0] = q8[0];
+                u[2*ii + 1] = q8[4];
+            }
+            acc[j][i] += vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, mins, dm, d8);
+        }
+    } else if constexpr (type == GGML_TYPE_Q5_K) {
+        const block_q5_K * bq5_K = (const block_q5_K *) vx + kbx;
+        const int bq8_offset = QR5_K * ((kqs / 2) / (QI8_1 / 2));
+        const int * ql = (const int *) (bq5_K->qs + 16 * bq8_offset + 4 * ((kqs / 2) % 4));
+        const int * qh = (const int *) (bq5_K->qh + 4 * ((kqs / 2) % 4));
+        int vl[2] = { ql[0], ql[4] };
+        int vh[2] = { qh[0] >> bq8_offset, qh[4] >> bq8_offset };
+        const uint16_t * scales = (const uint16_t *) bq5_K->scales;
+        const int j_idx = bq8_offset / 2;
+        const int jm = j_idx & 1;
+        const uint32_t s0 = scales[jm + 0];
+        const uint32_t s2 = scales[jm + 2];
+        const uint32_t s4 = scales[jm + 4];
+        const uint32_t hi = uint32_t(-int32_t(j_idx >= 2));
+        uint16_t aux[2];
+        aux[0] = uint16_t(((s0 & 0x3f3fU) & ~hi) | ((((s4 >> 0U) & 0x0f0fU) | ((s0 & 0xc0c0U) >> 2U)) & hi));
+        aux[1] = uint16_t(((s2 & 0x3f3fU) & ~hi) | ((((s4 >> 4U) & 0x0f0fU) | ((s2 & 0xc0c0U) >> 2U)) & hi));
+        const uint8_t * sc = (const uint8_t *) aux;
+        const uint8_t * mins = sc + 2;
+        const half2 dm = bq5_K->dm;
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            int u[2 * QR5_K];
+            float d8[QR5_K];
+#pragma unroll
+            for (int ii = 0; ii < QR5_K; ++ii) {
+                const block_q8_1 * bq8i = inputs[j] + kby + bq8_offset + ii;
+                d8[ii] = __low2float(bq8i->ds);
+                const int * q8 = (const int *) bq8i->qs + ((kqs / 2) % 4);
+                u[2*ii + 0] = q8[0];
+                u[2*ii + 1] = q8[4];
+            }
+            acc[j][i] += vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, mins, dm, d8);
+        }
+    } else if constexpr (type == GGML_TYPE_Q6_K) {
+        const block_q6_K * bq6_K = (const block_q6_K *) vx + kbx;
+        const int bq8_offset = 2 * QR6_K * (kqs / (QI6_K / 2)) + ((kqs % (QI6_K / 2)) / (QI6_K / 4));
+        const int scale_offset = (QI6_K / 4) * (kqs / (QI6_K / 2)) + ((kqs % (QI6_K / 2)) / (QI6_K / 8));
+        const int vh_shift = 2 * ((kqs % (QI6_K / 2)) / (QI6_K / 4));
+        int vl[VDR_Q6_K_Q8_1_MMVQ];
+        int vh[VDR_Q6_K_Q8_1_MMVQ];
+#pragma unroll
+        for (int l = 0; l < VDR_Q6_K_Q8_1_MMVQ; ++l) {
+            const int qh_idx = (QI6_K / 4) * (kqs / (QI6_K / 2)) + (kqs % (QI6_K / 4)) + l;
+            vl[l] = get_int_b2(bq6_K->ql, kqs + l);
+            vh[l] = get_int_b2(bq6_K->qh, qh_idx) >> vh_shift;
+        }
+        const int8_t * scales = bq6_K->scales + scale_offset;
+        const float d6 = __half2float(bq6_K->d);
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            int u[VDR_Q6_K_Q8_1_MMVQ * QR6_K];
+            float d8[QR6_K];
+#pragma unroll
+            for (int ii = 0; ii < QR6_K; ++ii) {
+#pragma unroll
+                for (int l = 0; l < VDR_Q6_K_Q8_1_MMVQ; ++l) {
+                    u[VDR_Q6_K_Q8_1_MMVQ*ii + l] = get_int_b4((inputs[j] + kby)[bq8_offset + 2*ii].qs, (kqs % QI8_1) + l);
+                }
+                d8[ii] = __low2float((inputs[j] + kby)[bq8_offset + 2*ii].ds);
+            }
+            acc[j][i] += vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, d6, d8);
+        }
+    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+        const block_iq2_xxs * bq2 = (const block_iq2_xxs *) vx + kbx;
+        const uint32_t q2 = uint32_t(get_int_b2(bq2->qs, kqs));
+        const uint32_t aux32 = uint32_t(get_int_b2(bq2->qs, kqs + 1));
+        const int ls = int(aux32 >> 27) | 1;
+        const float dw = __half2float(bq2->d);
+        int gl[4];
+        int gh[4];
+#pragma unroll
+        for (int k0 = 0; k0 < 8; k0 += 2) {
+            const uint2 grid_pos = __ldg((const uint2 *) iq2xxs_grid + ((q2 >> (4*k0)) & 0xFFu));
+            const uint32_t signs = unpack_ksigns(aux32 >> (7*k0/2));
+            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+            gl[k0/2] = __vsub4(grid_pos.x ^ signs0, signs0);
+            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+            gh[k0/2] = __vsub4(grid_pos.y ^ signs1, signs1);
+        }
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            const block_q8_1 * b8 = inputs[j] + kby + kqs/2;
+            int sumi = 0;
+#pragma unroll
+            for (int k0 = 0; k0 < 8; k0 += 2) {
+                sumi = ggml_cuda_dp4a(gl[k0/2], get_int_b4(b8->qs, k0 + 0), sumi);
+                sumi = ggml_cuda_dp4a(gh[k0/2], get_int_b4(b8->qs, k0 + 1), sumi);
+            }
+            sumi = sumi * ls / 8;
+            acc[j][i] += (dw * __low2float(b8->ds)) * float(sumi);
+        }
+    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+        const block_iq2_xs * bq2 = (const block_iq2_xs *) vx + kbx;
+        const int2 q2_packed = make_int2(get_int_b2(bq2->qs, kqs + 0), get_int_b2(bq2->qs, kqs + 1));
+        const uint16_t * q2 = (const uint16_t *) &q2_packed;
+        const int ls0 = bq2->scales[kqs/2] & 0x0F;
+        const int ls1 = bq2->scales[kqs/2] >> 4;
+        const float dw = __half2float(bq2->d);
+        int gl[4];
+        int gh[4];
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint2 grid_pos = __ldg((const uint2 *) iq2xs_grid + (q2[l0/2] & 0x1FF));
+            const uint32_t signs = unpack_ksigns(q2[l0/2] >> 9);
+            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+            gl[l0/2] = __vsub4(grid_pos.x ^ signs0, signs0);
+            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+            gh[l0/2] = __vsub4(grid_pos.y ^ signs1, signs1);
+        }
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            const block_q8_1 * b8 = inputs[j] + kby + kqs/2;
+            int sumi0 = 0;
+            int sumi1 = 0;
+#pragma unroll
+            for (int l0 = 0; l0 < 8; l0 += 2) {
+                const int u0 = get_int_b4(b8->qs, l0 + 0);
+                const int u1 = get_int_b4(b8->qs, l0 + 1);
+                if (l0 < 4) {
+                    sumi0 = ggml_cuda_dp4a(gl[l0/2], u0, sumi0);
+                    sumi0 = ggml_cuda_dp4a(gh[l0/2], u1, sumi0);
+                } else {
+                    sumi1 = ggml_cuda_dp4a(gl[l0/2], u0, sumi1);
+                    sumi1 = ggml_cuda_dp4a(gh[l0/2], u1, sumi1);
+                }
+            }
+            const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
+            acc[j][i] += (dw * __low2float(b8->ds)) * float(sumi);
+        }
+    } else if constexpr (type == GGML_TYPE_IQ2_S) {
+        const block_iq2_s * bq2 = (const block_iq2_s *) vx + kbx;
+        const int qs_packed = get_int_b2(bq2->qs, kqs/2);
+        const uint8_t * qs = (const uint8_t *) &qs_packed;
+        const int qh = bq2->qh[kqs/2];
+        const int signs_packed_32 = get_int_b2(bq2->qs, QK_K/32 + kqs/2);
+        const uint8_t * signs_packed_8 = (const uint8_t *) &signs_packed_32;
+        const int ls0 = bq2->scales[kqs/2] & 0x0F;
+        const int ls1 = bq2->scales[kqs/2] >> 4;
+        const float dw = __half2float(bq2->d);
+        int gl[4];
+        int gh[4];
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint2 grid_pos = __ldg((const uint2 *) iq2s_grid + (qs[l0/2] | ((qh << (8 - l0)) & 0x300)));
+            const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
+            const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
+            gl[l0/2] = __vsub4(grid_pos.x ^ signs0, signs0);
+            gh[l0/2] = __vsub4(grid_pos.y ^ signs1, signs1);
+        }
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            const block_q8_1 * b8 = inputs[j] + kby + kqs/2;
+            int sumi0 = 0;
+            int sumi1 = 0;
+#pragma unroll
+            for (int l0 = 0; l0 < 8; l0 += 2) {
+                const int u0 = get_int_b4(b8->qs, l0 + 0);
+                const int u1 = get_int_b4(b8->qs, l0 + 1);
+                if (l0 < 4) {
+                    sumi0 = ggml_cuda_dp4a(gl[l0/2], u0, sumi0);
+                    sumi0 = ggml_cuda_dp4a(gh[l0/2], u1, sumi0);
+                } else {
+                    sumi1 = ggml_cuda_dp4a(gl[l0/2], u0, sumi1);
+                    sumi1 = ggml_cuda_dp4a(gh[l0/2], u1, sumi1);
+                }
+            }
+            const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
+            acc[j][i] += (dw * __low2float(b8->ds)) * float(sumi);
+        }
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        const block_iq3_xxs * bq3 = (const block_iq3_xxs *) vx + kbx;
+        const int2 q3_packed = make_int2(get_int_b2(bq3->qs, kqs), get_int_b2(bq3->qs, kqs + 1));
+        const uint8_t * q3 = (const uint8_t *) &q3_packed;
+        const uint32_t aux32 = get_int_b2(bq3->qs, QK_K/16 + kqs/2);
+        const int ls = int(aux32 >> 28);
+        const float dw = __half2float(bq3->d);
+        int gl[4];
+        int gh[4];
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const int2 grid_pos = make_int2(__ldg(iq3xxs_grid + q3[l0 + 0]), __ldg(iq3xxs_grid + q3[l0 + 1]));
+            const uint32_t signs = unpack_ksigns(aux32 >> (7*l0/2));
+            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+            gl[l0/2] = __vsub4(grid_pos.x ^ signs0, signs0);
+            gh[l0/2] = __vsub4(grid_pos.y ^ signs1, signs1);
+        }
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            const block_q8_1 * b8 = inputs[j] + kby + kqs/2;
+            int sumi = 0;
+#pragma unroll
+            for (int l0 = 0; l0 < 8; l0 += 2) {
+                sumi = ggml_cuda_dp4a(gl[l0/2], get_int_b4(b8->qs, l0 + 0), sumi);
+                sumi = ggml_cuda_dp4a(gh[l0/2], get_int_b4(b8->qs, l0 + 1), sumi);
+            }
+            sumi = (ls*sumi + sumi/2)/2;
+            acc[j][i] += (dw * __low2float(b8->ds)) * float(sumi);
+        }
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+        const block_iq3_s * bq3 = (const block_iq3_s *) vx + kbx;
+        const int2 qs_packed = make_int2(get_int_b2(bq3->qs, kqs + 0), get_int_b2(bq3->qs, kqs + 1));
+        const uint8_t * qs = (const uint8_t *) &qs_packed;
+        const int qh = bq3->qh[kqs/2];
+        const int signs_packed_32 = get_int_b2(bq3->signs, kqs/2);
+        const uint8_t * signs_packed_8 = (const uint8_t *) &signs_packed_32;
+        const int ls = 1 + 2*((bq3->scales[kqs/4] >> ((kqs << 1) & 0x04)) & 0x0F);
+        const float dw = __half2float(bq3->d);
+        int gl[4];
+        int gh[4];
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const int2 grid_pos = make_int2(
+                __ldg(iq3s_grid + (qs[l0 + 0] | ((qh << (8 - l0)) & 0x100))),
+                __ldg(iq3s_grid + (qs[l0 + 1] | ((qh << (7 - l0)) & 0x100))));
+            const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
+            const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
+            gl[l0/2] = __vsub4(grid_pos.x ^ signs0, signs0);
+            gh[l0/2] = __vsub4(grid_pos.y ^ signs1, signs1);
+        }
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            const block_q8_1 * b8 = inputs[j] + kby + kqs/2;
+            int sumi = 0;
+#pragma unroll
+            for (int l0 = 0; l0 < 8; l0 += 2) {
+                sumi = ggml_cuda_dp4a(gl[l0/2], get_int_b4(b8->qs, l0 + 0), sumi);
+                sumi = ggml_cuda_dp4a(gh[l0/2], get_int_b4(b8->qs, l0 + 1), sumi);
+            }
+            sumi *= ls;
+            acc[j][i] += (dw * __low2float(b8->ds)) * float(sumi);
+        }
+    } else if constexpr (type == GGML_TYPE_IQ1_S) {
+        const block_iq1_s * bq1 = (const block_iq1_s *) vx + kbx;
+        const int qs_packed = get_int_b2(bq1->qs, kqs);
+        const uint8_t * qs = (const uint8_t *) &qs_packed;
+        const int qh = bq1->qh[kqs];
+        int grid0[4];
+        int grid1[4];
+#pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const int grid = __ldg(iq1s_grid_gpu + (qs[l0/2] | (((qh >> 3*(l0/2)) & 0x07) << 8)));
+            grid0[l0/2] = (grid >> 0) & 0x0F0F0F0F;
+            grid1[l0/2] = (grid >> 4) & 0x0F0F0F0F;
+        }
+        const float d1q = __half2float(bq1->d) * (((qh >> 11) & 0x0E) + 1);
+        const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f*IQ1S_DELTA/0x8000);
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            const block_q8_1 * b8 = inputs[j] + kby + kqs;
+            int sumi = 0;
+#pragma unroll
+            for (int l0 = 0; l0 < 8; l0 += 2) {
+                sumi = ggml_cuda_dp4a(grid0[l0/2], get_int_b4(b8->qs, l0 + 0), sumi);
+                sumi = ggml_cuda_dp4a(grid1[l0/2], get_int_b4(b8->qs, l0 + 1), sumi);
+            }
+            const float2 ds = __half22float2(b8->ds);
+            acc[j][i] += d1q * (ds.x*sumi + ds.y*delta);
+        }
+    } else {
+        constexpr vec_dot_q_cuda_t dot = get_vec_dot_q_cuda(type);
+#pragma unroll
+        for (int j = 0; j < pass; ++j) {
+            acc[j][i] += dot(vx, inputs[j] + kby, kbx, kqs);
         }
     }
 }
@@ -1087,7 +1609,6 @@ static __device__ __forceinline__ void mmvq_moe_pass(
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int step = vdr * warp_size / qi;
-    constexpr vec_dot_q_cuda_t dot = get_vec_dot_q_cuda(type);
 
     const int n = min(pass, __popc(matches));
     const block_q8_1 * inputs[pass];
@@ -1106,17 +1627,14 @@ static __device__ __forceinline__ void mmvq_moe_pass(
     float tmp_gate[pass][rows] = {};
     const int kqs = vdr * (threadIdx.x % (qi/vdr));
     for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row; kbx += step) {
-        constexpr bool low_bit = type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_S;
+        constexpr bool low_bit = mmvq_moe_is_low_bit(type);
         mmvq_moe_prefetch<type, rows, has_gate>(up, gate, stride_row_x, kbx + (low_bit ? 1 : 2)*step, kqs, blocks_per_row);
         const int kby = kbx * (qk/QK8_1);
 #pragma unroll
         for (int i = 0; i < rows; ++i) {
-#pragma unroll
-            for (int j = 0; j < pass; ++j) {
-                tmp[j][i] += dot(up, inputs[j] + kby, i*stride_row_x + kbx, kqs);
-                if constexpr (has_gate) {
-                    tmp_gate[j][i] += dot(gate, inputs[j] + kby, i*stride_row_x + kbx, kqs);
-                }
+            mmvq_moe_dot_multi<type, rows, pass>(up, inputs, kby, i*stride_row_x + kbx, kqs, tmp, i);
+            if constexpr (has_gate) {
+                mmvq_moe_dot_multi<type, rows, pass>(gate, inputs, kby, i*stride_row_x + kbx, kqs, tmp_gate, i);
             }
         }
     }
@@ -1138,7 +1656,7 @@ static __device__ __forceinline__ void mmvq_moe_pass(
 }
 
 template <ggml_type type, int rows, int pass, bool has_gate>
-__launch_bounds__(4*ggml_cuda_get_physical_warp_size(), has_gate ? 1 : (pass == 2 ? 6 : (pass == 4 ? 5 : 1)))
+__launch_bounds__(4*ggml_cuda_get_physical_warp_size(), has_gate ? 1 : (pass == 2 ? 6 : (pass == 4 ? (mmvq_moe_grouped_c1<type> ? 5 : 4) : 1)))
 static __global__ void mul_mat_vec_q_moe_grouped(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion,
         float * dst, const int blocks_per_row, const uint32_t nrows, const uint3 used, const int npairs, const int nexperts,
@@ -1573,11 +2091,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
     };
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if constexpr (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_S ||
-                  type == GGML_TYPE_Q8_0 || type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q5_1) {
+    if constexpr (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS  || type == GGML_TYPE_IQ2_S   ||
+                  type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S   || type == GGML_TYPE_IQ1_S   ||
+                  type == GGML_TYPE_IQ4_XS  || type == GGML_TYPE_Q2_0    ||
+                  type == GGML_TYPE_Q2_K    || type == GGML_TYPE_Q3_K    || type == GGML_TYPE_Q4_K    ||
+                  type == GGML_TYPE_Q5_K    || type == GGML_TYPE_Q6_K    || type == GGML_TYPE_Q5_1    ||
+                  type == GGML_TYPE_Q8_0    || type == GGML_TYPE_MXFP4) {
+        constexpr bool grouped_c1 = mmvq_moe_grouped_c1<type>;
         if (has_ids && type_dst == GGML_TYPE_F32 && !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale &&
                 nsamples_dst == 1 && nsamples_x == 1 && (nchannels_y == 1 || nchannels_y == nchannels_dst) &&
-                ncols_dst >= 1 && ncols_dst <= 4 && nchannels_dst > 0 && nchannels_dst <= warp_size/ncols_dst &&
+                ncols_dst >= (grouped_c1 ? 1 : 2) && ncols_dst <= 4 && nchannels_dst > 0 && nchannels_dst <= warp_size/ncols_dst &&
                 nrows_x > 0 && nrows_x % 2 == 0 && stride_row_x > 0 && stride_row_x <= INT32_MAX - blocks_per_row_x &&
                 GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A) {
             const int npairs = ncols_dst*nchannels_dst;
@@ -1596,9 +2119,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
                         nrows_x, used, npairs, nchannels_x, stride_row_x, stride_col_y, stride_col_dst,
                         stride_channel_x, nchannels_y == 1 ? 0 : stride_channel_y, stride_channel_dst, ids_stride);
             };
-            if (ncols_dst == 1) {
-                launch(std::integral_constant<int, 1>{});
-            } else if (npairs*4 <= nchannels_x) {
+            if constexpr (grouped_c1) {
+                if (ncols_dst == 1) {
+                    launch(std::integral_constant<int, 1>{});
+                    return;
+                }
+            }
+            if (npairs*4 <= nchannels_x) {
                 launch(std::integral_constant<int, 2>{});
             } else {
                 launch(std::integral_constant<int, 4>{});

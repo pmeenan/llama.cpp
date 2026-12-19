@@ -17008,6 +17008,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_mul_mat_id_shared(type_a, 1, true, GGML_TYPE_F32, 9));
     }
+    // grouped MoE MMVQ hoisted dot_multi (n = 2..4): pass = 2 and pass = 4, partial last row block, multi-iter prefetch, dup and skipped (-1) ids
+    for (ggml_type type_a : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S,
+                             GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0, GGML_TYPE_Q3_K,
+                             GGML_TYPE_Q4_K,   GGML_TYPE_Q5_K,   GGML_TYPE_Q6_K}) {
+        for (int n_mats : {8, 128}) {
+            for (int n_used : {4, 8}) {
+                for (int n : {2, 3, 4}) {
+                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, n_used, false, 64, n, 512, 0, false, true));
+                }
+            }
+            // k = 3072 ensures in-bounds prefetch-ahead across multiple iterations even for step = 4, 2*step offset
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, n_mats, 4, false, 66, 3, 3072, 0, false, true));
+            test_cases.emplace_back(new test_mul_mat_id_dup(type_a, GGML_TYPE_F32, n_mats, 4, false, 66, 4, 3072));
+        }
+    }
 
     for (int bs : {1, 4, 512}) {
         for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {
