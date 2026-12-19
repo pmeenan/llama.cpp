@@ -28,9 +28,10 @@ Changing one means making the case in [docs/fast/decisions.md](docs/fast/decisio
 | --- | --- |
 | this block | Rulebook and doc map |
 | `CLAUDE.md` | One line that imports this file |
-| `README.md` (title and banner only) | Pointer to the fork's summary |
-| `docs/fast/` | Vision, plan, architecture, decisions, features, rough edges, workflow |
-| `scripts/fast/` | Fork-only harness and measurement scripts (added in M0) |
+| `README.md` (title and banner only) | Pointer to the fork's summary and install commands |
+| `docs/fast/` | Vision, plan, architecture, decisions, features, rough edges, workflow, releases |
+| `scripts/fast/` | Fork-only harness, measurement, and install scripts |
+| `.github/workflows/fast-release.yml` | Tag-triggered (`fast-*`) binary release workflow |
 
 Everything else is llama.cpp's own layout. Update this table if a slice adds a fork-only path.
 

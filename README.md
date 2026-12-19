@@ -1,6 +1,22 @@
 # (fast)llama.cpp
 
-> **This is the `fast` branch of a fork.** It carries the performance work of the llmp project into llama.cpp while individual patches are upstreamed separately. See [docs/fast/optimizations.md](docs/fast/optimizations.md) for the summary of optimizations and benchmark gains, or [docs/fast/README.md](docs/fast/README.md) for project docs. Everything below is upstream's README.
+> **This is the `fast` branch of a fork.** It carries the performance work of the llmp project into llama.cpp while individual patches are upstreamed separately. See [docs/fast/optimizations.md](docs/fast/optimizations.md) for the summary of optimizations and benchmark gains, [docs/fast/releases.md](docs/fast/releases.md) for release packaging, or [docs/fast/README.md](docs/fast/README.md) for project docs. Everything below the install section is upstream's README.
+
+### Install `(fast)llama.cpp`
+
+Pre-built binaries are published on the [fork releases page](https://github.com/pmeenan/llama.cpp/releases) for tagged `fast-*` releases (Linux CUDA 12.8/13.5, Vulkan, CPU; macOS Apple Silicon; Windows CUDA 12.4/13.5, CPU):
+
+```bash
+# Linux / macOS (auto-detects CUDA, Vulkan, Metal, or CPU)
+curl -LsSf https://raw.githubusercontent.com/pmeenan/llama.cpp/fast/scripts/fast/install.sh | sh
+
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/pmeenan/llama.cpp/fast/scripts/fast/install.ps1 | iex
+```
+
+Pass `--version <tag>`, `--backend <cuda|vulkan|cpu|metal>`, or `--cuda-version <13.5|12.8>` via `sh -s -- ...` (or `LLAMA_VERSION` / `LLAMA_BACKEND` / `LLAMA_CUDA_VERSION` env vars) to override auto-detection.
+
+---
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
