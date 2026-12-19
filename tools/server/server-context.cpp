@@ -4079,16 +4079,20 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                int n_draft_max = slot.get_n_draft_max();
+                const int n_max_total = slot.get_n_draft_max();
+                int n_draft_max = n_max_total;
+                const bool hybrid_history = common_speculative_has_history(spec.get()) && n_max_total > 0;
                 if (spec_wave.width == 0) {
                     slot.spec_draft.clear();
-                    return;
-                }
-                if (spec_wave.width > 0) {
+                    if (!hybrid_history) {
+                        return;
+                    }
+                    n_draft_max = 0;
+                } else if (spec_wave.width > 0) {
                     n_draft_max = std::min(n_draft_max, spec_wave.width);
                 }
 
-                if (n_draft_max > 0) {
+                if (n_draft_max > 0 || hybrid_history) {
                     GGML_ASSERT(slot.can_speculate());
 
                     // stale candidates: a replay never reads them, a new draft refills them
@@ -4132,6 +4136,7 @@ private:
                             /* .prompt_size = */ tokens.size(),
                             /* .conv_id     = */ slot.conv_id,
                             /* .n_active_slots = */ n_active_slots,
+                            /* .n_max_total    = */ n_max_total,
                         };
 
                         drafting.push_back(&slot);

@@ -2969,6 +2969,9 @@ struct common_speculative_impl_history : public common_speculative_impl {
             if (!dp.drafting) {
                 continue;
             }
+            if (dp.result_q) {
+                dp.result_q->clear();
+            }
             const auto * data = dp.prompt_data ? dp.prompt_data : dp.prompt->data();
             const size_t size = dp.prompt_data ? dp.prompt_size : dp.prompt->size();
             const size_t limit = dp.n_max >= 0 ? std::min<size_t>(n_max, dp.n_max) : size_t(n_max);
@@ -2994,10 +2997,19 @@ struct common_speculative {
     std::vector<double> synth_probs;
 
     std::vector<common_acceptance_profile> profiles;
-    std::vector<int> proposed;
+    struct proposal {
+        int neural = 0;
+        int history = 0;
+    };
+    std::vector<proposal> proposed;
     std::vector<common_adaptive_draft_controller> controllers;
     std::unique_ptr<common_verify_width_selector> selector;
     int max_ctx = 0;
+    common_speculative_impl_history * history = nullptr;
+    int learned_max = 0;
+    bool block = false;
+    bool catch_up = false;
+    bool learned_ran = false;
 };
 
 bool common_speculative_needs_text_prompt(const common_speculative * spec) {
@@ -3361,6 +3373,12 @@ common_params common_base_params_to_speculative(const common_params & params) {
             result.n_outputs_max_per_seq = per_seq;
         }
     }
+    const auto & types = params.speculative.types;
+    if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_HISTORY) != types.end()) {
+        const auto limits = common_speculative_get_output_limits(INT32_MAX, params.n_parallel, common_speculative_n_max(&params.speculative));
+        result.n_batch = std::max(result.n_batch, limits.total);
+        result.n_ubatch = std::max(result.n_ubatch, limits.total);
+    }
 
     return result;
 }
@@ -3656,7 +3674,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
         /* .profiles    = */ std::vector<common_acceptance_profile>(n_seq),
-        /* .proposed    = */ std::vector<int>(n_seq),
+        /* .proposed    = */ std::vector<common_speculative::proposal>(n_seq),
         /* .controllers = */ {},
         /* .selector    = */ nullptr,
     });
@@ -3666,19 +3684,32 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
 
     if (rates.empty() && n_max_effective > 0 && !result->impls.empty()) {
-        const bool all_learned = std::all_of(result->impls.begin(), result->impls.end(), [](const auto & impl) {
+        const bool has_history = result->impls.front()->type == COMMON_SPECULATIVE_TYPE_HISTORY;
+        const auto end = result->impls.end();
+        const auto first = std::find_if(result->impls.begin(), end, [](const auto & impl) {
             return common_speculative_is_learned(impl->type);
         });
-        if (all_learned) {
-            if (n_max_effective <= common_acceptance_profile::max_depth) {
-                const bool ar = std::any_of(result->impls.begin(), result->impls.end(), [](const auto & impl) {
-                    return impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE ||
-                           impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 ||
-                           impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
-                });
-                result->selector = std::make_unique<common_verify_width_selector>(n_max_effective, ar);
-            } else {
-                result->controllers.assign(n_seq, common_adaptive_draft_controller(n_max_effective));
+        // Learned implementations form the last group in the priority list.
+        if (first != end && first == result->impls.begin() + int(has_history)) {
+            for (auto it = first; it != end; ++it) {
+                result->learned_max = std::max(result->learned_max, (*it)->n_max);
+            }
+            result->block = std::none_of(first, end, [](const auto & impl) {
+                return impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE ||
+                       impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 ||
+                       impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            });
+            if (has_history) {
+                result->history = static_cast<common_speculative_impl_history *>(result->impls.front().get());
+                const auto type = (*first)->type;
+                result->catch_up = (type == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 || type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) &&
+                        llama_get_ctx_other(params.draft.ctx_dft) != params.draft.ctx_tgt;
+                std::rotate(result->impls.begin(), first, end);
+            }
+            if (result->learned_max > 0 && result->learned_max <= common_acceptance_profile::max_depth) {
+                result->selector = std::make_unique<common_verify_width_selector>(result->learned_max, !result->block);
+            } else if (result->learned_max > 0) {
+                result->controllers.assign(n_seq, common_adaptive_draft_controller(result->learned_max));
             }
         }
     }
@@ -3715,6 +3746,10 @@ void common_speculative_free(common_speculative * spec) {
     delete spec;
 }
 
+bool common_speculative_has_history(const common_speculative * spec) {
+    return spec != nullptr && spec->history != nullptr;
+}
+
 common_speculative_draft_params & common_speculative_get_draft_params(
         common_speculative * spec,
         llama_seq_id seq_id) {
@@ -3728,6 +3763,7 @@ int32_t common_speculative_begin_wave(common_speculative * spec, const llama_seq
     if (!spec || n_seqs <= 0) {
         return 0;
     }
+    spec->learned_ran = false;
     if (!spec->selector) {
         if (spec->controllers.empty()) {
             return common_speculative_n_max(spec);
@@ -3749,7 +3785,12 @@ int32_t common_speculative_begin_wave(common_speculative * spec, const llama_seq
 }
 
 void common_speculative_end_wave(common_speculative * spec, int32_t wave_width, int32_t chosen_w, double t_draft_ms, double t_verify_ms) {
-    if (spec && spec->selector) {
+    if (!spec || !spec->selector) {
+        return;
+    }
+    if (chosen_w == 0) {
+        spec->selector->observe_plain(wave_width, spec->max_ctx, t_draft_ms + t_verify_ms);
+    } else if (spec->learned_ran) {
         spec->selector->observe_cost(wave_width, spec->max_ctx, chosen_w, t_draft_ms + t_verify_ms);
     }
 }
@@ -3760,9 +3801,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
 
     spec->profiles.at(seq_id) = {};
-    spec->proposed.at(seq_id) = 0;
+    spec->proposed.at(seq_id) = {};
     if (!spec->controllers.empty()) {
-        spec->controllers.at(seq_id) = common_adaptive_draft_controller(common_speculative_n_max(spec));
+        spec->controllers.at(seq_id) = common_adaptive_draft_controller(spec->learned_max);
     }
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
@@ -3792,24 +3833,63 @@ void common_speculative_draft(common_speculative * spec) {
 
     auto & dparams = spec->dparams;
 
-    {
-        int n_drafting = 0;
-
-        for (auto & dp : dparams) {
-            GGML_ASSERT(!dp.drafting || dp.result->empty());
-
-            if (dp.drafting) {
-                n_drafting++;
+    int active = 0;
+    int max_ctx = 0;
+    bool paused = false;
+    for (size_t i = 0; i < dparams.size(); ++i) {
+        auto & dp = dparams[i];
+        if (dp.drafting) {
+            GGML_ASSERT(dp.result->empty());
+            spec->impl_last[i] = nullptr;
+            spec->proposed[i] = {};
+            if (spec->history) {
+                if (dp.n_max_total == 0 || (dp.n_max == 0 && dp.n_max_total < 0)) {
+                    dp.drafting = false;
+                    continue;
+                }
+                if (dp.n_max_total < 0) {
+                    dp.n_max_total = dp.n_max;
+                }
+                dp.n_max = dp.n_max < 0 ? spec->learned_max : std::min(dp.n_max, spec->learned_max);
+                paused |= dp.n_max == 0;
+                max_ctx = std::max(max_ctx, dp.pos0);
             }
-        }
-
-        if (n_drafting == 0) {
-            return;
+            ++active;
         }
     }
+    if (!active) {
+        return;
+    }
 
+    auto * history = spec->history;
+    const auto cost = history && spec->selector ? spec->selector->cost_model(active, max_ctx) : common_draft_cost{};
+    const bool preempt = history && cost.preempt(dparams, spec->profiles, history->indices, history->pool,
+            history->n_max, spec->block, spec->catch_up);
+    if (!preempt && paused) {
+        // When the selector calibrated plain decode and rejected preemption, stay on plain decode.
+        if (spec->selector && cost.plain_ms > 0 && cost.c0 > 0) {
+            for (auto & dp : dparams) {
+                dp.drafting = false;
+            }
+            return;
+        }
+        // Uncalibrated or controller-paused waves fall back to history up to n_max_total.
+        for (auto & dp : dparams) {
+            if (dp.drafting && dp.n_max == 0) {
+                dp.n_max = dp.n_max_total;
+            }
+        }
+    }
     for (auto & impl : spec->impls) {
-        {
+        if (preempt) {
+            if (impl.get() != history) {
+                continue;
+            }
+            SPC_DBG("history preempted %d slots\n", active);
+        } else if (paused && common_speculative_is_learned(impl->type)) {
+            continue;
+        } else {
+            spec->learned_ran |= common_speculative_is_learned(impl->type);
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
             impl->n_call_draft++;
@@ -3830,7 +3910,7 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting && !result.empty()) {
                 dp.drafting = false;
 
-                if (dp.n_max > 0) {
+                if (!preempt && dp.n_max > 0) {
                     if (!result.empty() && (int) result.size() > dp.n_max) {
                         SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
                         result.resize(dp.n_max);
@@ -3849,7 +3929,19 @@ void common_speculative_draft(common_speculative * spec) {
 
                     // remember which implementation was used
                     spec->impl_last[seq_id] = impl.get();
-                    spec->proposed[seq_id] = (int) result.size();
+                    auto & proposal = spec->proposed[seq_id];
+                    if (common_speculative_is_learned(impl->type)) {
+                        proposal.neural = (int) result.size();
+                        if (history && history->n_max > 0 && (spec->block || active == 1)) {
+                            const int chain_limit = std::min(common_speculative_n_max(spec), proposal.neural + history->n_max);
+                            proposal.history = cost.chain(dp, spec->profiles[seq_id], history->indices[seq_id], chain_limit);
+                            if (proposal.history) {
+                                SPC_DBG("seq %d chained %d history tokens after %d learned tokens\n", seq_id, proposal.history, proposal.neural);
+                            }
+                        }
+                    } else {
+                        proposal.history = (int) result.size();
+                    }
 
                     impl->n_gen_drafts++;
                     impl->n_gen_tokens += result.size();
@@ -3886,12 +3978,10 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 
     // The last replay token came from the target after rejection.
     const int accepted = std::max(0, int(n_accepted) - int(replay));
-    const int proposed = spec->proposed[seq_id];
-    const auto src = common_speculative_is_learned(impl->type) ?
-            common_proposal_source::LEARNED_DRAFTER : common_proposal_source::HISTORY_COPY;
-    spec->profiles[seq_id].observe(src, proposed, accepted);
+    const auto proposal = spec->proposed[seq_id];
+    spec->profiles[seq_id].observe_draft(proposal.neural, proposal.history, accepted);
     if (!spec->controllers.empty()) {
-        spec->controllers[seq_id].observe(proposed, accepted);
+        spec->controllers[seq_id].observe(proposal.neural, std::min(accepted, proposal.neural));
     }
 
     {

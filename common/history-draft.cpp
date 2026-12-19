@@ -124,14 +124,15 @@ void common_history_index::sync(const llama_token * data, size_t count) {
 }
 
 common_history_match common_history_index::propose_match(const llama_token * data, size_t count,
-        size_t max_proposals, size_t min_n, llama_token last) const {
-    if (!data || count < size) {
+        size_t max_proposals, size_t min_n, llama_token last, const llama_token * suffix, size_t n_suffix) const {
+    if (!data || count < size || (n_suffix && !suffix) || n_suffix > SIZE_MAX - size - 1) {
         return {};
     }
     // The sampled token has not been added to the prompt yet.
     const auto get = [&](size_t i) { return i == size ? last : data[i]; };
     const size_t stop = size + (last >= 0);
-    return lookup(tables, get, 0, stop, get, stop, [](size_t) { return false; }, true, max_proposals, min_n, 65536);
+    const auto query = [&](size_t i) { return i < stop ? get(i) : suffix[i - stop]; };
+    return lookup(tables, get, 0, stop, query, stop + n_suffix, [](size_t) { return false; }, true, max_proposals, min_n, 65536);
 }
 
 common_cross_history_ring::common_cross_history_ring(size_t capacity) {

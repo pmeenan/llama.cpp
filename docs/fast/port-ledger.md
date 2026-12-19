@@ -409,3 +409,25 @@ Qualified in 4-block mirrored ABBA on RTX 3080 Ti (vs `290af4715`), GB10 A scree
 | CPU (`--device none`) Gemma 4 E2B Track D | - | - | PASS | 2/2 |
 
 `test-sampling`, `test-reasoning-budget`, and `test-backend-sampler --test test_grammar_readback` passed.
+
+### Phase 2 cost-gated drafter and history arbitration (Slice 5, Item 4)
+
+Adapted the owner's `src/engine/decoding.h` / `src/engine/decoding.cc` drafter-plus-history arbitration and post-drafter suffix chaining from llmp `85c074541000ec604b7f994df94511bbf396eab6` under MIT (D-006). When `--spec-type` combines `history` with a learned drafter (`draft-dflash2`, `draft-mtp`, etc.), rotates the learned drafter ahead of `history`, evaluates cost-gated atomic wave preemption (`common_draft_cost::preempt`, including when the learned drafter pauses at width 0 and with uniform multi-slot trimming), runs post-drafter suffix chaining (`common_draft_cost::chain`) for block drafters and single-slot AR drafters (`block || active == 1`), splits acceptance attribution between learned and history tokens (`observe_draft`), and keeps `n_outputs_max_per_seq` scoped to block drafters while sizing draft `n_batch`/`n_ubatch` for history catch-up.
+
+Qualified in 4-block mirrored ABBA on GB10 A (`spark`), RTX 3080 Ti, and non-CUDA CPU (`--device none`, D-004):
+
+| Host and workload | Learned tok/s | +History tok/s | Ratio [95% CI] | Greedy match |
+| --- | ---: | ---: | --- | ---: |
+| GB10 A Qwen3.8 27B DFlash2 Track A C1 (no-thinking) | 31.26 | 44.88 | 1.436x [1.383, 1.490] | 40/40 |
+| GB10 A Qwen3.8 27B DFlash2 Track B C1 | 26.85 | 28.57 | 1.064x [0.969, 1.169] | - |
+| GB10 A Qwen3.8 27B DFlash2 Track B C4 | 42.39 | 42.62 | 1.005x [0.987, 1.024] | - |
+| GB10 A Gemma 4 26B MTP Track A C1 (no-thinking) | 76.68 | 116.00 | 1.513x [1.505, 1.521] | 40/40 |
+| GB10 A Gemma 4 26B MTP Track B C1 | 79.60 | 79.01 | 0.993x [0.988, 0.997] | - |
+| GB10 A Gemma 4 26B MTP Track B C4 | 130.77 | 132.06 | 1.010x [0.954, 1.069] | - |
+| RTX 3080 Ti Gemma 4 E2B MTP Track A C1 (no-thinking) | 377.11 | 576.94 | 1.530x [1.520, 1.540] | 40/40 |
+| RTX 3080 Ti Gemma 4 E2B MTP Track B C1 | 366.69 | 352.45 | 0.961x [0.949, 0.974] | - |
+| RTX 3080 Ti Gemma 4 E2B MTP Track B C4 | 579.11 | 575.33 | 0.994x [0.966, 1.021] | - |
+| RTX 3080 Ti MTP-only controls C1 / C4 (vs `f219a1533`) | - | - | 0.999x / 1.004x | 16/16 (C1) |
+| CPU (`--device none`) Gemma 4 E2B MTP Track A C1 | 20.2 | 21.7 | 1.068x [0.936, 1.219] | 8/8 |
+
+`test-speculative-schedule` and `test-history-draft` passed on both workstation and GB10 A. Note: on default-thinking AR MTP Track B C1, suffix chaining on short reasoning quotes causes a small opt-in dip (-0.74% GB10 A, -3.9% RTX E2B) while prose improves and Track A gains +51.3% to +53.0%; default `draft-mtp` (without `,history`) is unaffected (0.999x/1.004x).

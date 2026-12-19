@@ -28,7 +28,8 @@ class common_history_index {
 public:
     void sync(const llama_token * data, size_t size);
     common_history_match propose_match(const llama_token * data, size_t count,
-            size_t max_proposals, size_t min_n = 4, llama_token last = LLAMA_TOKEN_NULL) const;
+            size_t max_proposals, size_t min_n = 4, llama_token last = LLAMA_TOKEN_NULL,
+            const llama_token * suffix = nullptr, size_t n_suffix = 0) const;
 
 private:
     common_history_tables tables;
