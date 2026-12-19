@@ -364,6 +364,88 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
         return false;
     }
 
+    if (set_rows->type == GGML_TYPE_Q8_0 || set_rows->type == GGML_TYPE_Q4_0) {
+        const ggml_tensor * x   = rope->src[0];
+        const ggml_tensor * pos = rope->src[1];
+        const ggml_tensor * ff  = rope->src[2];
+        const ggml_tensor * ids = set_rows->src[1];
+        const size_t blk_bytes  = ggml_type_size(set_rows->type);
+        const int64_t qk        = ggml_blck_size(set_rows->type);
+        if (ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != WARP_SIZE || qk != WARP_SIZE) {
+            return false;
+        }
+        if (!((x->type == GGML_TYPE_F32 && rope->type == GGML_TYPE_F32) ||
+              (x->type == GGML_TYPE_BF16 && rope->type == GGML_TYPE_BF16)) ||
+            !ggml_cuda_is_aligned(x, ggml_type_size(x->type))) {
+            return false;
+        }
+        if (pos == nullptr || pos->type != GGML_TYPE_I32 || !ggml_is_contiguous(pos) ||
+            !ggml_cuda_is_aligned(pos, sizeof(int32_t))) {
+            return false;
+        }
+        if (ids == nullptr || (ids->type != GGML_TYPE_I64 && ids->type != GGML_TYPE_I32) ||
+            !ggml_is_vector(ids) || ids->ne[0] != view->ne[1] || ids->nb[0] != ggml_type_size(ids->type) ||
+            !ggml_cuda_is_aligned(ids, ggml_type_size(ids->type))) {
+            return false;
+        }
+        if (ff != nullptr && (ff->type != GGML_TYPE_F32 || !ggml_is_contiguous(ff) ||
+            !ggml_cuda_is_aligned(ff, sizeof(float)))) {
+            return false;
+        }
+        if (rope->view_src != nullptr || view->view_src != rope || view->view_offs != 0 ||
+            !ggml_is_contiguous(rope) || !ggml_is_contiguous(view) ||
+            view->ne[0] != rope->ne[0] * rope->ne[1] || view->ne[1] != rope->ne[2] ||
+            view->ne[2] != 1 || view->ne[3] != 1 || view->nb[1] != rope->nb[2]) {
+            return false;
+        }
+        if (rope->ne[0] <= 0 || rope->ne[0] % WARP_SIZE != 0 ||
+            rope->ne[1] <= 0 || rope->ne[2] <= 0 || rope->ne[3] != 1) {
+            return false;
+        }
+        if (x->nb[0] != ggml_type_size(x->type) || x->nb[1] % x->nb[0] != 0 || x->nb[2] % x->nb[0] != 0) {
+            return false;
+        }
+        if (set_rows->ne[0] != view->ne[0] || set_rows->ne[2] != 1 || set_rows->ne[3] != 1 ||
+            set_rows->nb[0] != blk_bytes || set_rows->nb[1] % blk_bytes != 0 ||
+            !ggml_cuda_is_aligned(set_rows, 2)) {
+            return false;
+        }
+        const int64_t bph = rope->ne[0] / WARP_SIZE;
+        if (rope->ne[0] > INT32_MAX || rope->ne[1] > INT32_MAX || rope->ne[2] > INT32_MAX ||
+            bph > INT32_MAX / rope->ne[1] || bph * rope->ne[1] > INT32_MAX / rope->ne[2]) {
+            return false;
+        }
+        const int n_dims = ((const int32_t *) rope->op_params)[1];
+        const int mode   = ((const int32_t *) rope->op_params)[2];
+        const int n_offs = ((const int32_t *) rope->op_params)[15];
+        if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX &&
+            mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
+            return false;
+        }
+        if (n_dims <= 0 || n_dims % 2 != 0 || n_offs < 0 || n_offs % 2 != 0 || int64_t(n_offs) + n_dims > rope->ne[0]) {
+            return false;
+        }
+        if (ff != nullptr && ff->ne[0] < n_dims / 2) {
+            return false;
+        }
+        const bool is_mrope = mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE;
+        if (is_mrope && rope->ne[2] > INT32_MAX / 4) {
+            return false;
+        }
+        if (pos->ne[0] < (is_mrope ? 4 * rope->ne[2] : rope->ne[2])) {
+            return false;
+        }
+        if (is_mrope) {
+            int sections[4];
+            memcpy(sections, (const int32_t *) rope->op_params + 11, sizeof(int) * 4);
+            const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+            if ((sections[0] <= 0 && sections[1] <= 0 && sections[2] <= 0) || sect_dims <= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     if (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_BF16) {
         return false;
     }
@@ -1139,9 +1221,11 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * view     = cgraph->nodes[node_idx + 3];
         const ggml_tensor * set_rows = cgraph->nodes[node_idx + 4];
 
+        const bool is_quant_sr = set_rows->type == GGML_TYPE_Q8_0 || set_rows->type == GGML_TYPE_Q4_0;
         if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}) &&
             ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope) &&
-            ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
+            ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows) &&
+            (!is_quant_sr || (set_rows->src[1]->type == GGML_TYPE_I64 && rms_norm->src[0]->ne[0] <= 4096))) {
             int out_nodes[] = { node_idx + 4 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }

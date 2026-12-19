@@ -2896,12 +2896,20 @@ struct test_rope_set_rows : public test_case {
     const bool yarn;
     const bool truncate;
     const ggml_type type_a; // type of the rope input
+    const bool has_ff;
+    const int n_offs;
     const int n_ctx{512};
 
     std::string vars() override {
         std::string s = VARS_TO_STR7(type, type_idx, ne_a, mode, n_dims, yarn, truncate);
         if (type_a != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_a);
+        }
+        if (has_ff) {
+            s += ",ff=1";
+        }
+        if (n_offs != 0) {
+            s += "," + VAR_TO_STR(n_offs);
         }
         return s;
     }
@@ -2912,6 +2920,15 @@ struct test_rope_set_rows : public test_case {
     }
 
     double max_nmse_err() override {
+        if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0) {
+            const double e = type == GGML_TYPE_Q8_0 ? 1.0/64.0 : 1.0/8.0;
+            if (type_a == GGML_TYPE_BF16) {
+                return e*e / (0.25 * 32.0);
+            }
+            // GPU fast-math trig and CPU SIMD vs reference rounding can flip quantization ties
+            const double denom = std::min(512.0, double(ne_a[0] * ne_a[1] * ne_a[2]));
+            return e*e / (0.25 * denom);
+        }
         if (type_a != GGML_TYPE_BF16) {
             return 1e-7;
         }
@@ -2927,8 +2944,8 @@ struct test_rope_set_rows : public test_case {
             std::array<int64_t, 4> ne_a,
             int mode,
             int n_dims = 128, bool yarn = false, bool truncate = true,
-            ggml_type type_a = GGML_TYPE_F32)
-        : type(type), type_idx(type_idx), ne_a(ne_a), mode(mode), n_dims(n_dims), yarn(yarn), truncate(truncate), type_a(type_a) {}
+            ggml_type type_a = GGML_TYPE_F32, bool has_ff = false, int n_offs = 0)
+        : type(type), type_idx(type_idx), ne_a(ne_a), mode(mode), n_dims(n_dims), yarn(yarn), truncate(truncate), type_a(type_a), has_ff(has_ff), n_offs(n_offs) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, type_a, ne_a[0], ne_a[1], ne_a[2], 1);
@@ -2951,7 +2968,10 @@ struct test_rope_set_rows : public test_case {
         const int n_ctx_orig = yarn ? 4096 : 0;
         const float freq_base = yarn ? 1000000.0f : 10000.0f;
         const float beta_fast = yarn ? 32.0f : 1.0f;
-        ggml_tensor * freq = nullptr;
+        ggml_tensor * freq = has_ff ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_dims / 2) : nullptr;
+        if (freq != nullptr) {
+            ggml_set_name(freq, "freq");
+        }
 
         ggml_tensor * rope = nullptr;
         if (is_mrope) {
@@ -2964,10 +2984,13 @@ struct test_rope_set_rows : public test_case {
                 int rope_sections[4] = {n_dims/3, n_dims/3, n_dims/3, 0};
                 rope = ggml_rope_multi(ctx, a, pos, freq, n_dims, rope_sections, mode, n_ctx_orig, freq_base, fs, ef, af, beta_fast, 1.0f);
             }
-        } else if (yarn) {
+        } else if (yarn || has_ff) {
             rope = ggml_rope_ext(ctx, a, pos, freq, n_dims, mode, n_ctx_orig, freq_base, fs, ef, af, beta_fast, 1.0f);
         } else {
             rope = ggml_rope(ctx, a, pos, n_dims, mode);
+        }
+        if (n_offs != 0) {
+            ((int32_t *) rope->op_params)[15] = n_offs;
         }
         ggml_rope_set_truncate(rope, truncate);
 
@@ -3347,6 +3370,12 @@ struct test_rms_norm_mul_rope : public test_case {
     }
 
     double max_nmse_err() override {
+        if (set_rows && (set_rows_type == GGML_TYPE_Q8_0 || set_rows_type == GGML_TYPE_Q4_0)) {
+            const double e = set_rows_type == GGML_TYPE_Q8_0 ? 1.0/64.0 : 1.0/8.0;
+            // GPU fast-math trig can flip multiple quantization ties across large tensors
+            const double denom = std::min(512.0, double(ne[0] * ne[1] * ne[2]));
+            return e*e / (0.25 * denom);
+        }
         if (type == GGML_TYPE_BF16) {
             // the fused kernel rounds to BF16 once, the CPU rounds after each op
             return 1e-4;
@@ -14728,6 +14757,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // quantized Q8_0 / Q4_0 KV cache stores (fused ROPE + VIEW + SET_ROWS)
+    for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {
+        for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+            for (int ne2 : { 1, 8, 64 }) {
+                test_cases.emplace_back(new test_rope_set_rows(type, GGML_TYPE_I64, { 128, 8, ne2, 1 }, mode));
+            }
+            test_cases.emplace_back(new test_rope_set_rows(type, GGML_TYPE_I32, { 128, 4, 8, 1 }, mode));
+            test_cases.emplace_back(new test_rope_set_rows(type, GGML_TYPE_I64, { 128, 4, 8, 1 }, mode, 128, false, true, GGML_TYPE_BF16));
+        }
+    }
+    for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE }) {
+        for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+            test_cases.emplace_back(new test_rope_set_rows(type, GGML_TYPE_I64, { 256, 4, 8, 1 }, mode, 64));
+        }
+    }
+    for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX }) {
+        for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+            for (bool truncate : { false, true }) {
+                test_cases.emplace_back(new test_rope_set_rows(type, GGML_TYPE_I64, { 128, 2, 3, 1 }, mode, 128, true, truncate));
+            }
+            test_cases.emplace_back(new test_rope_set_rows(type, GGML_TYPE_I64, { 128, 4, 8, 1 }, mode, 128, false, true, GGML_TYPE_F32, true, 0));
+            test_cases.emplace_back(new test_rope_set_rows(type, GGML_TYPE_I64, { 128, 4, 8, 1 }, mode, 64, false, true, GGML_TYPE_F32, false, 32));
+        }
+    }
+
     for (ggml_type type_input : {GGML_TYPE_F32}) {
         for (ggml_op_pool pool_type : {GGML_OP_POOL_AVG, GGML_OP_POOL_MAX}) {
             for (int k0 : {1, 3}) {
@@ -15603,7 +15657,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    for (ggml_type set_rows_type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+    for (ggml_type set_rows_type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
         test_cases.emplace_back(new test_rms_norm_mul_rope({ 256, 1, 1, 1 }, 1e-6f, false, true, false, GGML_ROPE_TYPE_NORMAL, false, false, set_rows_type));
         test_cases.emplace_back(new test_rms_norm_mul_rope({ 128, 4, 3, 1 }, 1e-6f, false, true, false, GGML_ROPE_TYPE_NORMAL, false, false, set_rows_type));
         for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
@@ -15618,7 +15672,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n_head : {2, 16}) {
             for (int64_t n_tokens : {1, 5}) {
                 test_cases.emplace_back(new test_rms_norm_mul_rope({256, n_head, n_tokens, 1}, 1e-6f, false, false, true, mode, true, true, GGML_TYPE_F32, false, true, GGML_TYPE_F32, 64));
-                for (ggml_type set_rows_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+                for (ggml_type set_rows_type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
                     test_cases.emplace_back(new test_rms_norm_mul_rope({256, n_head, n_tokens, 1}, 1e-6f, false, true, true, mode, true, true, set_rows_type, false, true, GGML_TYPE_F32, 64));
                 }
             }
