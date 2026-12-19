@@ -16041,6 +16041,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id_skip_all(GGML_TYPE_MXFP4, GGML_TYPE_F32, 12, 4, true, 256, 383, 256, 0, true, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 8, true, 1408, 127, 2816, 0, true, true));
 
+    // Native NVFP4 grouped MoE cases (broadcast, per-slot, BF16, duplicate/skipped ids, and fallback shapes).
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 12, 4, true, 512,  95, 256, 0, true, true, 2));
+    test_cases.emplace_back(new test_mul_mat_id_dup(GGML_TYPE_NVFP4, GGML_TYPE_F32, 12, 4, true, 512, 191, 512, 0, true));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 12, 4, false, 512, 127, 512, 0, true, true));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_BF16, 12, 4, true, 512, 127, 512, 0, true, true));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 12, 4, true, 255,  95, 256));
+
     // Keep Q8 activations, partial tiles and strided expert weights on the regular path.
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_F32, 12, 4, true, 256, 95, 256));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 12, 4, true, 256, 95, 288));

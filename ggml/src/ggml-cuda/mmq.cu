@@ -9,6 +9,7 @@
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
 #include "mmq-mxfp4-experts.cuh"
+#include "mmq-nvfp4-experts.cuh"
 #endif
 
 #include <cstdint>
@@ -1131,6 +1132,13 @@ static void ggml_cuda_mul_mat_q_impl(
     // Native MXFP4 gathers packed tokens with the forward map instead of scattering them to the slots.
     if ((dedup_bcast || (ne11 == n_expert_used && ne11 > 1)) && !fusion && use_native_fp4 && src0->type == GGML_TYPE_MXFP4 &&
             ggml_cuda_mxfp4::try_experts(ctx, src0, src1, ids, dst, J_best, ntj, ids_src1.get(), ids_dst.get(), tile_spec.get())) {
+        return;
+    }
+    if ((dedup_bcast || (ne11 == n_expert_used && ne11 > 1)) &&
+            (!fusion || (!fusion->gate && !fusion->x_bias && !fusion->gate_bias && !fusion->gate_scale)) &&
+            use_native_fp4 && src0->type == GGML_TYPE_NVFP4 &&
+            ggml_cuda_nvfp4_experts::try_experts(ctx, src0, src1, ids, dst, fusion ? fusion->x_scale : nullptr,
+                J_best, ntj, ids_src1.get(), ids_dst.get(), tile_spec.get())) {
         return;
     }
 #endif
