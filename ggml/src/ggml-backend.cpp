@@ -1228,6 +1228,15 @@ struct ggml_backend_sched {
     int * prev_node_backend_ids; // [graph_size]
     int * prev_leaf_backend_ids; // [graph_size]
 
+    // secondary cached plan sharing galloc buffers (used when n_copies == 1)
+    int * alt_node_backend_ids; // [graph_size]
+    int * alt_leaf_backend_ids; // [graph_size]
+    int   alt_n_nodes;
+    int   alt_n_leafs;
+    bool  alt_valid;
+    int   prev_n_nodes;
+    int   prev_n_leafs;
+
     // copy of the graph with modified inputs
     struct ggml_cgraph graph;
 
@@ -2163,27 +2172,50 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 }
 
-static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
-    bool backend_ids_changed = false;
+static bool ggml_backend_sched_backend_ids_differ(ggml_backend_sched_t sched, const int * ref_node_ids, const int * ref_leaf_ids) {
     for (int i = 0; i < sched->graph.n_nodes; i++) {
-        if (sched->node_backend_ids[i] != sched->prev_node_backend_ids[i] &&
-            sched->bufts[sched->node_backend_ids[i]] != sched->bufts[sched->prev_node_backend_ids[i]]) {
-            backend_ids_changed = true;
-            break;
+        if (sched->node_backend_ids[i] != ref_node_ids[i] &&
+            sched->bufts[sched->node_backend_ids[i]] != sched->bufts[ref_node_ids[i]]) {
+            return true;
         }
     }
-    if (!backend_ids_changed) {
-        for (int i = 0; i < sched->graph.n_leafs; i++) {
-            if (sched->leaf_backend_ids[i] != sched->prev_leaf_backend_ids[i] &&
-                sched->bufts[sched->leaf_backend_ids[i]] != sched->bufts[sched->prev_leaf_backend_ids[i]]) {
-                backend_ids_changed = true;
-                break;
-            }
+    for (int i = 0; i < sched->graph.n_leafs; i++) {
+        if (sched->leaf_backend_ids[i] != ref_leaf_ids[i] &&
+            sched->bufts[sched->leaf_backend_ids[i]] != sched->bufts[ref_leaf_ids[i]]) {
+            return true;
         }
     }
+    return false;
+}
+
+static void ggml_backend_sched_swap_alt(ggml_backend_sched_t sched) {
+    std::swap(sched->prev_node_backend_ids, sched->alt_node_backend_ids);
+    std::swap(sched->prev_leaf_backend_ids, sched->alt_leaf_backend_ids);
+    std::swap(sched->prev_n_nodes,          sched->alt_n_nodes);
+    std::swap(sched->prev_n_leafs,          sched->alt_n_leafs);
+    ggml_gallocr_swap_plan(sched->galloc);
+}
+
+static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+    const bool counts_changed = sched->graph.n_nodes != sched->prev_n_nodes || sched->graph.n_leafs != sched->prev_n_leafs;
+    const bool backend_ids_changed = !counts_changed &&
+        ggml_backend_sched_backend_ids_differ(sched, sched->prev_node_backend_ids, sched->prev_leaf_backend_ids);
 
     // allocate graph
-    if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+    if (counts_changed || backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+        if (sched->n_copies == 1 && sched->alt_valid &&
+                sched->graph.n_nodes == sched->alt_n_nodes && sched->graph.n_leafs == sched->alt_n_leafs &&
+                !ggml_backend_sched_backend_ids_differ(sched, sched->alt_node_backend_ids, sched->alt_leaf_backend_ids)) {
+            ggml_backend_sched_swap_alt(sched);
+            if (ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+                return true;
+            }
+            ggml_backend_sched_swap_alt(sched);
+        }
+
+        sched->alt_valid = false;
+        ggml_gallocr_clear_alt_plan(sched->galloc);
+
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
 #endif
@@ -2216,6 +2248,8 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
         }
+        sched->prev_n_nodes = sched->graph.n_nodes;
+        sched->prev_n_leafs = sched->graph.n_leafs;
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
@@ -2481,7 +2515,11 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
 
     const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
     const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
-    int ** ids[] = { &sched->node_backend_ids, &sched->leaf_backend_ids, &sched->prev_node_backend_ids, &sched->prev_leaf_backend_ids };
+    int ** ids[] = {
+        &sched->node_backend_ids, &sched->leaf_backend_ids,
+        &sched->prev_node_backend_ids, &sched->prev_leaf_backend_ids,
+        &sched->alt_node_backend_ids, &sched->alt_leaf_backend_ids,
+    };
     for (int ** p : ids) {
         *p = (int *) realloc(*p, nodes_size * sizeof(int));
         GGML_ASSERT(*p != NULL);
@@ -2596,6 +2634,8 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->leaf_backend_ids);
     free(sched->prev_node_backend_ids);
     free(sched->prev_leaf_backend_ids);
+    free(sched->alt_node_backend_ids);
+    free(sched->alt_leaf_backend_ids);
     free(sched->context_buffer);
     free(sched->graph.nodes);
     free(sched->graph.leafs);
@@ -2626,7 +2666,11 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
 
     ggml_backend_sched_split_graph(sched, measure_graph);
 
+    sched->alt_valid = false;
+    ggml_gallocr_clear_alt_plan(sched->galloc);
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+    sched->prev_n_nodes = sched->graph.n_nodes;
+    sched->prev_n_leafs = sched->graph.n_leafs;
 }
 
 bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
@@ -2637,13 +2681,61 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
 
     ggml_backend_sched_split_graph(sched, measure_graph);
 
+    sched->alt_valid = false;
+    ggml_gallocr_clear_alt_plan(sched->galloc);
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
         return false;
     }
+    sched->prev_n_nodes = sched->graph.n_nodes;
+    sched->prev_n_leafs = sched->graph.n_leafs;
 
     ggml_backend_sched_reset(sched);
 
     return true;
+}
+
+bool ggml_backend_sched_reserve_alt(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
+    GGML_ASSERT(sched);
+    if (sched->n_copies > 1) {
+        ggml_backend_sched_reset(sched);
+        return true;
+    }
+
+    ggml_backend_sched_fit_graph(sched, measure_graph);
+
+    ggml_backend_sched_synchronize(sched);
+
+    const int saved_graph_size = sched->graph_size;
+    ggml_backend_sched_split_graph(sched, measure_graph);
+
+    const bool matches_primary =
+            sched->graph.n_nodes == sched->prev_n_nodes &&
+            sched->graph.n_leafs == sched->prev_n_leafs &&
+            !ggml_backend_sched_backend_ids_differ(sched, sched->prev_node_backend_ids, sched->prev_leaf_backend_ids);
+    bool ok = true;
+    if (!matches_primary) {
+        memcpy(sched->alt_node_backend_ids, sched->node_backend_ids, sched->graph.n_nodes * sizeof(int));
+        memcpy(sched->alt_leaf_backend_ids, sched->leaf_backend_ids, sched->graph.n_leafs * sizeof(int));
+        sched->alt_n_nodes = sched->graph.n_nodes;
+        sched->alt_n_leafs = sched->graph.n_leafs;
+
+        ggml_gallocr_swap_plan(sched->galloc);
+        ok = ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->alt_node_backend_ids, sched->alt_leaf_backend_ids);
+        ggml_gallocr_swap_plan(sched->galloc);
+        if (!ok) {
+            ggml_gallocr_clear_alt_plan(sched->galloc);
+        }
+        sched->alt_valid = ok;
+    }
+
+    // restore primary backend ids and graph size so the next split compares against primary
+    std::swap(sched->node_backend_ids, sched->prev_node_backend_ids);
+    std::swap(sched->leaf_backend_ids, sched->prev_leaf_backend_ids);
+    sched->graph_size = saved_graph_size;
+
+    ggml_backend_sched_reset(sched);
+
+    return ok;
 }
 
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {

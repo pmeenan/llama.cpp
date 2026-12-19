@@ -189,7 +189,7 @@ static bool try_mmq_q6_K_async(const mmq_args & args, cudaStream_t stream) {
     }
     const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
     const int64_t tiles = ((args.nrows_x + 127)/128)*((args.ncols_dst + 127)/128);
-    if (!ampere_mma_available(dev.cc) || !cp_async_available(dev.cc) || dev.smpbo < smem || tiles > INT_MAX) {
+    if (dev.type != GGML_BACKEND_DEVICE_TYPE_IGPU || !ampere_mma_available(dev.cc) || !cp_async_available(dev.cc) || dev.smpbo < smem || tiles > INT_MAX) {
         return false;
     }
     CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_q6_K_async, smem);
@@ -431,7 +431,7 @@ static bool try_mmq_q4_K_async(const mmq_args & args, cudaStream_t stream) {
     }
     const auto & device = ggml_cuda_info().devices[ggml_cuda_get_device()];
     const int64_t ntiles = (args.nrows_x/rows)*((args.ncols_dst + mmq_q4_K_tile - 1)/mmq_q4_K_tile);
-    if (!ampere_mma_available(device.cc) || !cp_async_available(device.cc) || device.smpbo < smem || ntiles > INT_MAX) {
+    if (device.type != GGML_BACKEND_DEVICE_TYPE_IGPU || !ampere_mma_available(device.cc) || !cp_async_available(device.cc) || device.smpbo < smem || ntiles > INT_MAX) {
         return false;
     }
 

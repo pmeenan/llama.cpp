@@ -946,6 +946,23 @@ void llama_context::sched_reserve() {
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
+
+        // reserve zero-output final_state_only graph sharing the same compute buffers
+        const bool has_final_state_only =
+                model.arch == LLM_ARCH_DEEPSEEK2 ||
+                model.arch == LLM_ARCH_DEEPSEEK4 ||
+                model.arch == LLM_ARCH_DEEPSEEK41 ||
+                model.arch == LLM_ARCH_GEMMA4 ||
+                model.arch == LLM_ARCH_QWEN35 ||
+                model.arch == LLM_ARCH_QWEN35MOE ||
+                model.arch == LLM_ARCH_QWEN4EXP;
+        if (has_final_state_only && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                !model.no_alloc() && !cparams.pipeline_parallel && n_tokens > 1 &&
+                !cparams.embeddings && !cparams.embeddings_nextn && !cparams.training) {
+            if (!graph_reserve(n_tokens, n_seqs, 0, mctx.get(), false, nullptr, /*alt=*/true)) {
+                throw std::runtime_error("failed to reserve state-only pp buffers");
+            }
+        }
     }
 
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -3125,9 +3142,9 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes, bool alt) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
+    GGML_ASSERT(n_outputs >= 1 || alt);
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
@@ -3167,7 +3184,9 @@ ggml_cgraph * llama_context::graph_reserve(
         hadamard_verified = true;
     }
 
-    this->n_input_tensors = llama_graph_n_input_tensors(gf);
+    if (!alt) {
+        this->n_input_tensors = llama_graph_n_input_tensors(gf);
+    }
     this->n_outputs = save_n_outputs;
 
     // let devices preprocess the graph (e.g. remote devices prefetch supports_op results)
@@ -3186,6 +3205,10 @@ ggml_cgraph * llama_context::graph_reserve(
             ggml_backend_sched_reserve_size(sched.get(), gf, sizes);
         } else {
             ggml_backend_sched_split_graph(sched.get(), gf);
+        }
+    } else if (alt) {
+        if (!ggml_backend_sched_reserve_alt(sched.get(), gf)) {
+            return nullptr;
         }
     } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {
         GGML_ASSERT(!sizes);

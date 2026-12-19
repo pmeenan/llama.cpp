@@ -1570,13 +1570,17 @@ bool ggml_cuda_should_fold_mmvq_scale(const ggml_tensor * dst) {
            !ggml_cuda_tensors_overlap(scale, dst);
 }
 
-static int ggml_cuda_match_mul_mat_pair(const ggml_cgraph * cgraph, int i) {
+static int ggml_cuda_match_mul_mat_pair(const ggml_cgraph * cgraph, int i, bool check_batch_size = true) {
     const ggml_tensor * a = cgraph->nodes[i];
-    if (a->op != GGML_OP_MUL_MAT || a->src[1]->ne[1] < 2 || a->src[1]->ne[1] > MMVQ_MAX_BATCH_SIZE) {
+    if (a->op != GGML_OP_MUL_MAT || (check_batch_size && (a->src[1]->ne[1] < 2 || a->src[1]->ne[1] > MMVQ_MAX_BATCH_SIZE))) {
         return 0;
     }
     int j = i + 1;
-    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+    // ignore ggml_is_empty when computing alloc deps so n_outputs == 0 keeps the same dep node count
+    while (j < cgraph->n_nodes && (check_batch_size ? ggml_cuda_is_view_or_noop(cgraph->nodes[j])
+                                                    : (cgraph->nodes[j]->op == GGML_OP_RESHAPE || cgraph->nodes[j]->op == GGML_OP_TRANSPOSE ||
+                                                       cgraph->nodes[j]->op == GGML_OP_VIEW || cgraph->nodes[j]->op == GGML_OP_PERMUTE ||
+                                                       cgraph->nodes[j]->op == GGML_OP_NONE))) {
         ++j;
     }
     if (j == cgraph->n_nodes) {
@@ -5556,13 +5560,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             add_alloc_deps(i, i + n);
         }
 
-        if (int n = ggml_cuda_match_mul_mat_pair(cgraph, i)) {
+        if (int n = ggml_cuda_match_mul_mat_pair(cgraph, i, /*check_batch_size=*/false)) {
             add_alloc_deps(i, i + n);
         }
         ggml_tensor * add = cgraph->nodes[i];
         if (add->op == GGML_OP_ADD && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->src[0] == add &&
                 cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 2]->op == GGML_OP_MUL &&
-                add->type == GGML_TYPE_F32 && add->ne[1]*add->ne[2]*add->ne[3] <= MMVQ_MAX_BATCH_SIZE &&
+                add->type == GGML_TYPE_F32 &&
                 ggml_are_same_shape(add->src[0], add) && ggml_are_same_shape(add->src[1], add)) {
             add_alloc_deps(i, i + 2);
         }
@@ -5579,7 +5583,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             if (mmq || lowbit || (ok && up->op == GGML_OP_MUL_MAT && gate->op == GGML_OP_MUL_MAT &&
                     (up->src[0]->type == GGML_TYPE_Q4_K || up->src[0]->type == GGML_TYPE_Q5_K ||
                      up->src[0]->type == GGML_TYPE_Q6_K) &&
-                    up->src[1]->ne[1] <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_should_fuse_mul_mat(up, gate, glu))) {
+                    ggml_cuda_should_fuse_mul_mat(up, gate, glu))) {
                 const bool down = (mmq || lowbit) && i + 3 < cgraph->n_nodes &&
                         cgraph->nodes[i + 3]->op == (lowbit ? GGML_OP_MUL_MAT_ID : GGML_OP_MUL_MAT) &&
                         cgraph->nodes[i + 3]->src[1] == glu && ggml_node_has_n_uses(cgraph, i + 2, 1);
