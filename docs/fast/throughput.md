@@ -879,3 +879,48 @@ Single-HEAD two-block mirrored ABBA closing matrix comparing upstream `master` (
 | RTX Gemma 4 31B IQ2_XXS | Prefix C1 | 16,395.8 | **13,132.4** | 37,828.7 | 1.249x | 2.880x | 28/32 exact |
 | CPU (`--device none`) E2B | History (`A1`, no-thinking) | 30,208.7 | **22,444.4** | - | 1.345x | - | 20/20 exact |
 | CPU (`--device none`) E2B | Prefix C2 (`shared_branches_conc`) | 22,130.5 | **2,537.8** | - | 8.734x | - | 8/8 exact, 2/2 branch reuse |
+
+## Phase 2.5 closing summary (GB10 A, GB10 B, RTX 3080 Ti, RTX 4080 SUPER)
+
+Phase 2.5 closed at `3d5f542a0` (16 Pass 1 slices + 3 Pass 2 fixes). All 12/12 `llama-perplexity` NLL checks across GB10 A (`4/4` at `7f277490d`), GB10 B (`2/2` at `3d5f542a0`), and RTX 3080 Ti (`6/6` at `f1e21933a`) passed the D-019 gate (`<= +0.001` nats/tok).
+
+### GB10 A (`spark`, `sm_121a`, quiet `--gpu` 2-block ABBA vs Phase 2.5 base `516e169c5`)
+
+| Model | Workload | `516e169c5` (t/s) | `fast` (t/s) | Delta | Notes |
+| --- | --- | ---: | ---: | ---: | --- |
+| `gemma-4-12b-it-qat-q4_0` | `pp512 / pp2048 / pp4096` | `2474.0 / 2315.5 / 2160.4` | **`2700.0 / 2617.6 / 2597.7`** | **+9.1% / +13.0% / +20.2%** | `pp4096` at `3d5f542a0` (`tg128` flat `-0.05%`; NLL `-0.015259` on high-PPL raw wikitext-2 `774.9 -> 763.2`, improved on 20/20 chunks) |
+| `Qwen_Qwen3-8B-Q4_0` | `pp512 / pp2048 / pp4096` | `3890.3 / 3690.6 / 3376.7` | **`4351.4 / 4197.2 / 4046.5`** | **+11.9% / +13.7% / +19.8%** | `7f277490d` (`tg128` flat, NLL `-0.000201`) |
+| `gemma-4-26B-A4B-it-MXFP4_MOE` | `pp512 / pp2048 / tg128` | `3895.3 / 3812.9 / 62.41` | `3902.0 / 3773.1 / 62.85` | `+0.17% / -1.04% / +0.71%` | `3d5f542a0` (NLL `+0.000000`; `pp2048` 3rd-topology `prune_shared` follow-up noted) |
+| `gemma-4-E2B-it-Q4_K_M` | NLL (20 chunks, `ub=512`) | `144.2282` PPL | `144.2282` PPL | `+0.000000` NLL | `7f277490d` (exact match, 4th GB10 A NLL check) |
+| `Kokoro` TTS | 4 prompts | baseline | **1.181x** | **+18.1% avg** | Up to **+25.7%** (`garden`), 4/4 byte-exact WAV hashes (`955a2472d`) |
+
+### GB10 B (`spark-b`, `sm_121a`, quiet `--gpu` 2-block ABBA at `3d5f542a0` vs `516e169c5`)
+
+| Model | Workload | `516e169c5` (t/s) | `3d5f542a0` (t/s) | Delta | NLL delta (10 chunks) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `Qwen3.8-Flash-Next-UD-IQ3_XXS` | `pp4096 (ub=4096)` | `1771.17` | **`1866.16`** | **+5.36%** | `+0.000000` (10/10 exact) |
+| `Qwen3.8-Flash-Next-UD-IQ3_XXS` | `tg64 C1 / C4 (ub=512)` | `35.45 / 98.11` | **`36.08 / 99.96`** | **+1.79% / +1.89%** | |
+| `Qwen4-35B-A3B-UD-Q4_K_XL` | `pp4096 (ub=4096)` | `3491.46` | **`3690.77`** | **+5.71%** | `+0.000000` (10/10 exact) |
+| `Qwen4-35B-A3B-UD-Q4_K_XL` | `tg64 C1 / C4 (ub=512)` | `60.54 / 166.57` | **`62.12 / 169.64`** | **+2.62% / +1.84%** | |
+
+### RTX 3080 Ti (`sm_86`, 2-block ABBA vs upstream `master` `a10292098` & NLL sweep)
+
+| Model | Workload | `master` (t/s) | `fast` (t/s) | Delta | NLL delta (20 chunks, `f1e21933a`) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `gemma-4-E2B-it-Q4_K_M` | `pp512 / pp1024 / pp2048 / pp4096` | `27709 / 30421 / 31477 / 31079` | **`28569 / 32065 / 34416 / 34237`** | **+3.1% / +5.4% / +9.3% / +10.2%** | `+0.000263` (speed at `266acda4c`, `GGML_SCHED_DEBUG_REALLOC=2` 0 reallocs) |
+| `gemma-4-E2B-it-Q4_K_M` | `tg128 C1 / C4` (`llama-server` vs `b0878493e`) | `263.3 / 671.8` (`246.9 / 572.1`) | **`285.6 / 829.1`** (**`264.3 / 588.6`**) | **+8.5% / +23.4%** (**+7.1% / +2.9%**) | |
+| `gemma-4-26B-A4B-it-UD-IQ2_M` | `pp2048 / tg128 C1 / C4` | `5653.1 / 170.4 / 388.1` | **`5951.8 / 174.4 / 402.3`** | **+5.3% / +2.4% / +3.7%** | (speed at `e63602158`) |
+| `llama31-8b-nvfp4` | `pp2048 / tg128` | `4394.1 / 132.7` | **`4790.4 / 136.7`** | **+9.0% / +3.0%** | `-0.000030` (speed at `e63602158`) |
+| `Inkling-2-Mini-GSQ-RCO-IQ3_S` | `pp1024 / tg64` | `2541.8 / 107.6` | **`2616.2 / 108.8`** | **+2.9% / +1.1%** | `-0.000295` (speed at `e63602158`) |
+| `Nemotron-Nano-9B-v2-Q4_K_M` | `pp2048 / tg64` | `4217.8 / 113.4` | **`4291.5 / 115.0`** | **+1.7% / +1.4%** | `+0.000354` (speed at `266acda4c`) |
+| `LFM2.5-8B-A1B-Q4_K_M` | `pp1024 / tg64` | `15758.0 / 445.3` | **`15908.0 / 477.4`** | **+1.0% / +7.2%** | `-0.000251` (speed at `e63602158`) |
+| `Qwen_Qwen3-8B-Q4_0` | `pp4096 / tg64` (`akvgroup` `q8_0` KV) | `5443.8 / 136.6` | **`5475.7 / 136.5`** | **+0.6% / -0.1%** | `+0.000413` (speed at `e63602158`) |
+
+### RTX 4080 SUPER (`wsl`, `sm_89`, per-slice 2-3 block ABBA vs slice parent)
+
+| Model | Workload | Delta | Notes |
+| --- | --- | ---: | --- |
+| `Inkling-2-Mini-GSQ-RCO-IQ3_S` | `pp1024 / pp4096 / pp8192` | **+3.95% / +3.30% / +2.64%** | `inkgate + inkbias` (`cap2k` vs `ee0699691`), NLL `-0.000649` |
+| `Inkling-2-Mini-GSQ-RCO-IQ3_S` | `tg C2 / C4` | **+1.37% / +1.80%** | `vrouted` vs `c2d4a35f4` |
+| `gemma-4-E2B-it-Q4_K_M` | `tg C1` (`depth=4096`) | **+2.33%** | `v4k` vs `ee0699691` |
+| `Qwen_Qwen3-8B-Q4_0` | `FLASH_ATTN_EXT` `gqa=4/8` | **-23.0% to -34.5% latency** | `fa2-gqa` (`0fed7bd50` vs `f1e21933a`) |
