@@ -202,6 +202,128 @@ cudaStream_t stream) {
     ggml_cuda_kernel_launch(cpy_scalar_contiguous<src_t, dst_t>, launch_params, cx, cdst, ne);
 }
 
+// Vectorized F32 <-> F16/BF16 casts adapted from llmp (src/kernels/ggml/ops.cu at 25810e61a, MIT on port).
+template <typename dst2_t>
+static __global__ void cpy_f32_to_16_contig_vec4(const float4 * __restrict__ src, dst2_t * __restrict__ dst, const int64_t n4) {
+    ggml_cuda_pdl_sync();
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += stride) {
+        const float4 v = src[i];
+        dst[i * 2 + 0] = ggml_cuda_cast<dst2_t>(make_float2(v.x, v.y));
+        dst[i * 2 + 1] = ggml_cuda_cast<dst2_t>(make_float2(v.z, v.w));
+    }
+}
+
+template <typename src2_t>
+static __global__ void cpy_16_to_f32_contig_vec4(const src2_t * __restrict__ src, float4 * __restrict__ dst, const int64_t n4) {
+    ggml_cuda_pdl_sync();
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4; i += stride) {
+        float2 a;
+        float2 b;
+        if constexpr (std::is_same_v<src2_t, half2>) {
+            a = __half22float2(src[i * 2 + 0]);
+            b = __half22float2(src[i * 2 + 1]);
+        } else {
+            a = ggml_cuda_cast<float2>(src[i * 2 + 0]);
+            b = ggml_cuda_cast<float2>(src[i * 2 + 1]);
+        }
+        dst[i] = make_float4(a.x, a.y, b.x, b.y);
+    }
+}
+
+template <typename dst2_t>
+static __global__ void cpy_4d_dim0_f32_to_16_vec4(
+        const char * __restrict__ src, dst2_t * __restrict__ dst,
+        const int64_t ne0_vec, const int64_t ne1, const int64_t ne2,
+        const size_t nb1, const size_t nb2, const size_t nb3) {
+    ggml_cuda_pdl_sync();
+    const int64_t i1 = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (i1 >= ne1) {
+        return;
+    }
+    const int64_t i23 = blockIdx.z;
+    const int64_t i2  = i23 % ne2;
+    const int64_t i3  = i23 / ne2;
+    const float4 * row = reinterpret_cast<const float4 *>(src + static_cast<size_t>(i1) * nb1 +
+                                                               static_cast<size_t>(i2) * nb2 +
+                                                               static_cast<size_t>(i3) * nb3);
+    dst2_t * out = dst + (ne0_vec * 2) * (i1 + ne1 * i23);
+    for (int64_t i0 = threadIdx.x; i0 < ne0_vec; i0 += blockDim.x) {
+        const float4 v = row[i0];
+        out[i0 * 2 + 0] = ggml_cuda_cast<dst2_t>(make_float2(v.x, v.y));
+        out[i0 * 2 + 1] = ggml_cuda_cast<dst2_t>(make_float2(v.z, v.w));
+    }
+}
+
+template <typename dst2_t>
+static bool try_cpy_f32_to_16_vec4(const ggml_tensor * src0, ggml_tensor * src1, bool contiguous_srcs, cudaStream_t stream) {
+    const int64_t ne = ggml_nelements(src0);
+    if (contiguous_srcs) {
+        if ((ne & 3) != 0 || (reinterpret_cast<uintptr_t>(src0->data) & 15U) != 0 ||
+                (reinterpret_cast<uintptr_t>(src1->data) & 7U) != 0) {
+            return false;
+        }
+        const int64_t n4 = ne >> 2;
+        if (n4 <= 0) {
+            return false;
+        }
+        const unsigned blocks = static_cast<unsigned>(std::min<int64_t>((n4 + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE, 65535));
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dim3(blocks), CUDA_CPY_BLOCK_SIZE, 0, stream);
+        ggml_cuda_kernel_launch(cpy_f32_to_16_contig_vec4<dst2_t>, launch_params,
+            static_cast<const float4 *>(src0->data), static_cast<dst2_t *>(src1->data), n4);
+        return true;
+    }
+
+    if (!ggml_are_same_shape(src0, src1) || !ggml_is_contiguous(src1) || src0->nb[0] != sizeof(float)) {
+        return false;
+    }
+    const int64_t ne0 = src0->ne[0];
+    const int64_t ne1 = src0->ne[1];
+    const int64_t ne2 = src0->ne[2];
+    const int64_t ne3 = src0->ne[3];
+    if (ne0 <= 0 || (ne0 & 3) != 0 || ne1 <= 0 || ne2 <= 0 || ne3 <= 0 ||
+            ne2 > 65535 || ne3 > 65535 || ne2 > 65535 / ne3 ||
+            (reinterpret_cast<uintptr_t>(src0->data) & 15U) != 0 ||
+            (reinterpret_cast<uintptr_t>(src1->data) & 7U) != 0 ||
+            (src0->nb[1] & 15U) != 0 || (src0->nb[2] & 15U) != 0 || (src0->nb[3] & 15U) != 0) {
+        return false;
+    }
+    const int64_t n23 = ne2 * ne3;
+    const int64_t ne0_vec = ne0 >> 2;
+    const unsigned bx = ne0_vec <= 16 ? 16U : 32U;
+    const unsigned by = CUDA_CPY_BLOCK_SIZE / bx;
+    const int64_t gy = (ne1 + static_cast<int64_t>(by) - 1) / static_cast<int64_t>(by);
+    // Avoid under-occupying the GPU on wide rows with very few total blocks.
+    if (gy <= 0 || gy > 65535 || (ne0_vec > 1024 && gy * n23 < 64)) {
+        return false;
+    }
+    const ggml_cuda_kernel_launch_params launch_params =
+        ggml_cuda_kernel_launch_params(dim3(1U, static_cast<unsigned>(gy), static_cast<unsigned>(n23)), dim3(bx, by), 0, stream);
+    ggml_cuda_kernel_launch(cpy_4d_dim0_f32_to_16_vec4<dst2_t>, launch_params,
+        static_cast<const char *>(src0->data), static_cast<dst2_t *>(src1->data),
+        ne0_vec, ne1, ne2, src0->nb[1], src0->nb[2], src0->nb[3]);
+    return true;
+}
+
+template <typename src2_t>
+static bool try_cpy_16_to_f32_contig_vec4(const ggml_tensor * src0, ggml_tensor * src1, cudaStream_t stream) {
+    const int64_t ne = ggml_nelements(src0);
+    if ((ne & 3) != 0 || (reinterpret_cast<uintptr_t>(src0->data) & 7U) != 0 ||
+            (reinterpret_cast<uintptr_t>(src1->data) & 15U) != 0) {
+        return false;
+    }
+    const int64_t n4 = ne >> 2;
+    if (n4 <= 0) {
+        return false;
+    }
+    const unsigned blocks = static_cast<unsigned>(std::min<int64_t>((n4 + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE, 65535));
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dim3(blocks), CUDA_CPY_BLOCK_SIZE, 0, stream);
+    ggml_cuda_kernel_launch(cpy_16_to_f32_contig_vec4<src2_t>, launch_params,
+        static_cast<const src2_t *>(src0->data), static_cast<float4 *>(src1->data), n4);
+    return true;
+}
+
 template<typename src_t, typename dst_t, bool transposed = false>
 static void ggml_cpy_scalar_cuda(
     const char * cx, char * cdst, const int64_t ne,
@@ -521,6 +643,9 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
         }
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_BF16) {
+        if (try_cpy_f32_to_16_vec4<nv_bfloat162>(src0, src1, contiguous_srcs, main_stream)) {
+            return;
+        }
         if (contiguous_srcs) {
             ggml_cpy_scalar_contiguous_cuda<float, nv_bfloat16>
                 (src0_ddc, src1_ddc, ne, main_stream);
@@ -529,6 +654,9 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
         }
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16) {
+        if (try_cpy_f32_to_16_vec4<half2>(src0, src1, contiguous_srcs, main_stream)) {
+            return;
+        }
         if (contiguous_srcs) {
             ggml_cpy_scalar_contiguous_cuda<float, half>
                 (src0_ddc, src1_ddc, ne, main_stream);
@@ -587,6 +715,9 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         }
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32) {
         if (contiguous_srcs) {
+            if (try_cpy_16_to_f32_contig_vec4<half2>(src0, src1, main_stream)) {
+                return;
+            }
             ggml_cpy_scalar_contiguous_cuda<half, float>
                 (src0_ddc, src1_ddc, ne, main_stream);
         } else {
@@ -611,6 +742,9 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         }
     } else if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32) {
         if (contiguous_srcs) {
+            if (try_cpy_16_to_f32_contig_vec4<nv_bfloat162>(src0, src1, main_stream)) {
+                return;
+            }
             ggml_cpy_scalar_contiguous_cuda<nv_bfloat16, float>
                 (src0_ddc, src1_ddc, ne, main_stream);
         } else {
