@@ -1410,7 +1410,7 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
 }
 
-using fattn_range_t = void (*)(ggml_backend_cuda_context &, ggml_tensor *, dim3, size_t, int, float2 *);
+using fattn_range_t = void (*)(ggml_backend_cuda_context &, ggml_tensor *, dim3, size_t, int, float2 *, bool);
 
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
@@ -1718,16 +1718,22 @@ void launch_fattn(
     }
 
     // The range kernels skip fully masked K/V blocks at both ends of a tile and keep the stream-K partition and K/V order.
-    // Split tiles add up to one tile of work per block, so require 4 tiles per block if stream-K splits tiles.
-    const bool scan_range = run_range && Q->type == GGML_TYPE_F32 && stream_k && !use_sparse && Q->ne[3] == 1 && gqa_ratio % ncols2 == 0 && K->ne[3] == 1 &&
-        Q->ne[1] >= 1024 && Q->ne[1] <= n_kv_cols && n_kv_cols % FATTN_KQ_STRIDE == 0 &&
+    // The scan costs one more launch, so short batches keep the stock kernel.
+    const bool range_ok = run_range && Q->type == GGML_TYPE_F32 && stream_k && !use_sparse && Q->ne[3] == 1 && gqa_ratio % ncols2 == 0 && K->ne[3] == 1 &&
+        Q->ne[1] >= 2*FATTN_KQ_STRIDE && Q->ne[1] <= n_kv_cols && n_kv_cols % FATTN_KQ_STRIDE == 0 &&
         !kv_rows && !sinks && !ggml_flash_attn_ext_has_bias(dst) && mask && mask->type == GGML_TYPE_F16 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
         mask->ne[0] == n_kv_cols && mask->ne[1] >= Q->ne[1] && ggml_is_contiguous(mask) && ggml_cuda_is_aligned(mask, 16) &&
         ggml_cuda_is_aligned(Q, 16) && ggml_cuda_is_aligned(K, 16) && ggml_cuda_is_aligned(V, 16) &&
         K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && ggml_are_same_shape(K, V) &&
         ggml_nbytes(Q) <= INT_MAX && ggml_nbytes(K) <= INT_MAX && ggml_nbytes(V) <= INT_MAX && ggml_nbytes(mask) <= INT_MAX &&
-        ntiles_dst >= max_blocks_per_sm*nsm && ntiles_dst <= INT_MAX/ntiles_KV && ntiles_dst/(int) blocks_num.x <= 65532 &&
+        ntiles_dst <= INT_MAX/ntiles_KV;
+
+    // Split tiles add up to one tile of work per block, so require 4 tiles per block if stream-K splits tiles.
+    const bool range_tiles = range_ok && Q->ne[1] >= 1024 && ntiles_dst >= max_blocks_per_sm*nsm && ntiles_dst/(int) blocks_num.x <= 65532 &&
         (ntiles_dst % blocks_num.x == 0 || ntiles_dst >= 4*(int) blocks_num.x);
+
+    // Keep the stock stream-K fallback for caches longer than the padded batch.
+    const bool scan_range = range_tiles || (range_ok && n_kv_cols - Q->ne[1] < FATTN_KQ_STRIDE);
 
     if (scan_mask && run_range && !scan_range) {
         launch_KV_max();
@@ -1758,7 +1764,7 @@ void launch_fattn(
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
     if (scan_range) {
-        run_range(ctx, dst, block_dim, range_smem, blocks_num.x, dst_tmp_meta.ptr);
+        run_range(ctx, dst, block_dim, range_smem, blocks_num.x, dst_tmp_meta.ptr, range_tiles);
     } else {
         ggml_cuda_kernel_launch(fattn_kernel, launch_params,
             (const float2 *) Q->data,

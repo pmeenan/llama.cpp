@@ -142,8 +142,81 @@ static __global__ void flash_attn_range(
 #endif
 }
 
+// Each CUDA block runs its stock stream-K pieces with the stock fixup slots and K/V order, skipping fully masked K/V blocks.
 template<int D, int ncols1, int ncols2, bool pipe>
-static void launch_fattn_range(ggml_backend_cuda_context & ctx, ggml_tensor * dst, dim3 threads, size_t smem, int blocks, float2 * meta) {
+__launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(D, D, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(D, D, ncols1*ncols2))
+static __global__ void flash_attn_range_stream(
+        const float2 * q, const half2 * k, const half2 * v, const half * mask, const int2 * bounds,
+        float2 * dst, float2 * meta, const float scale, const uint3 rows, const int heads, const int groups_per_kv,
+        const int iter_j, const int iter_k, const int work,
+        const int sq1, const int sq2, const int sk1, const int sk2, const int sv1, const int sv2) {
+#if defined(AMPERE_MMA_AVAILABLE)
+    constexpr int nwarps = ggml_cuda_fattn_mma_get_nthreads(D, D, ncols1*ncols2)/WARP_SIZE;
+    constexpr int batch = ggml_cuda_fattn_mma_get_nbatch_fa(D, D, ncols1*ncols2);
+    constexpr bool rotate = ggml_cuda_fattn_mma_get_nstages(D, D, ncols1, ncols2, false) > 1;
+    const int blocks = gridDim.x;
+    const auto cut = [&](int b) { return int(int64_t(b)*work/blocks); };
+
+    ggml_cuda_pdl_sync();
+    const int stop = cut(blockIdx.x + 1);
+    for (int kbc = cut(blockIdx.x); kbc < stop; kbc += iter_k - kbc % iter_k) {
+        const int tile = kbc/iter_k;
+        const int h    = tile/iter_j;
+        const int jt   = tile%iter_j;
+        const int pos  = tile*iter_k;
+        const int p0   = kbc - pos;
+        const int p1   = min(iter_k, stop - pos);
+
+        // Piece position p reads K/V block (rot + p) % iter_k, rot comes from the CUDA block that started the tile.
+        const int owner = ((int64_t(pos) + 1)*blocks - 1)/work;
+        const int rot   = rotate ? (pos - cut(owner)) % iter_k : 0;
+
+        // The visible blocks lo, lo+1, ... are at positions a, a+1, ... modulo iter_k.
+        const int2 range = bounds[jt];
+        const int n    = range.y - range.x;
+        const int a    = (range.x - rot + iter_k) % iter_k;
+        const int tail = iter_k - a;
+        const auto seen = [&](const int p) {
+            return min(max(p - a, 0), min(n, tail)) + max(0, min(n, p + tail) - tail);
+        };
+        const int skip = seen(p0);
+        int len  = seen(p1) - skip;
+        int base = range.x;
+        int size = n;
+        int kb0  = n > tail ? (tail + skip) % n : skip;
+        if (!len) {
+            // Process one masked block to write an empty partial result.
+            base = (rot + p0) % iter_k;
+            size = len = 1;
+            kb0  = 0;
+        }
+
+        const int offset = base*batch;
+        const int hq = h*ncols2;
+        const int hk = h/groups_per_kv;
+        const auto run = [&](auto needs_fixup, auto is_fixup) {
+            flash_attn_ext_f16_process_tile<D, D, ncols1, ncols2, nwarps, false, false, false,
+                decltype(needs_fixup)::value, decltype(is_fixup)::value, half2, half2, pipe>(
+                q + sq2*hq, k + sk2*hk + sk1*offset, v + sv2*hk + sv1*offset, mask + offset, nullptr, nullptr,
+                dst + hq*(D/2), meta, scale, 1.0f, 0.0f, rows, heads, ncols2, size*batch,
+                sq1, sq2, sk1, sv1, iter_k*batch, jt, 0, kb0, kb0 + len, size);
+        };
+        if (p1 != iter_k) {
+            run(std::false_type{}, std::true_type{});
+        } else if (p0 != 0) {
+            run(std::true_type{}, std::false_type{});
+        } else {
+            run(std::false_type{}, std::false_type{});
+        }
+    }
+#else
+    GGML_UNUSED_VARS(q, k, v, mask, bounds, dst, meta, scale, rows, heads, groups_per_kv, iter_j, iter_k, work, sq1, sq2, sk1, sk2, sv1, sv2);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template<int D, int ncols1, int ncols2, bool pipe>
+static void launch_fattn_range(ggml_backend_cuda_context & ctx, ggml_tensor * dst, dim3 threads, size_t smem, int blocks, float2 * meta, bool tile_grid) {
     const ggml_tensor * q    = dst->src[0];
     const ggml_tensor * k    = dst->src[1];
     const ggml_tensor * v    = dst->src[2];
@@ -159,6 +232,18 @@ static void launch_fattn_range(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const ggml_cuda_kernel_launch_params scan(dim3(iter_j), dim3(WARP_SIZE, 2*groups), 0, ctx.stream());
     ggml_cuda_kernel_launch(flash_attn_range_scan<ncols1, batch, groups>, scan, static_cast<const uint4 *>(mask->data),
         bounds.get(), int(k->ne[1]), int(q->ne[1]));
+
+    if (!tile_grid) {
+        CUDA_SET_SHARED_MEMORY_LIMIT((flash_attn_range_stream<D, ncols1, ncols2, pipe>), smem);
+        const ggml_cuda_kernel_launch_params params(dim3(blocks), threads, smem, ctx.stream());
+        ggml_cuda_kernel_launch(flash_attn_range_stream<D, ncols1, ncols2, pipe>, params,
+            static_cast<const float2 *>(q->data), static_cast<const half2 *>(k->data),
+            static_cast<const half2 *>(v->data), static_cast<const half *>(mask->data), bounds.get(), static_cast<float2 *>(dst->data),
+            meta, ggml_get_op_params_f32(dst, 0), init_fastdiv_values(q->ne[1]), int(q->ne[2]), groups_per_kv, iter_j, iter_k, tiles*iter_k,
+            int(q->nb[1]/sizeof(float2)), int(q->nb[2]/sizeof(float2)), int(k->nb[1]/sizeof(half2)), int(k->nb[2]/sizeof(half2)),
+            int(v->nb[1]/sizeof(half2)), int(v->nb[2]/sizeof(half2)));
+        return;
+    }
 
     const int parts = tiles % blocks == 0 ? 0 : 2;
     const dim3 grid(blocks, (tiles + blocks - 1)/blocks + parts);
