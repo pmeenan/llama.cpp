@@ -462,6 +462,105 @@ static void test(void) {
         }
     }
 
+    {
+        printf("test-arg-parser: test fast-branch history and backend-sampling defaults\n\n");
+        const std::vector<enum common_speculative_type> hist = { COMMON_SPECULATIVE_TYPE_HISTORY };
+        const std::vector<enum common_speculative_type> none = { COMMON_SPECULATIVE_TYPE_NONE };
+        const std::vector<enum common_speculative_type> ngc  = { COMMON_SPECULATIVE_TYPE_NGRAM_CACHE };
+        const std::vector<enum common_speculative_type> both = { COMMON_SPECULATIVE_TYPE_HISTORY, COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+
+        {
+            common_params p;
+            std::vector<std::string> args = {"llama-server", "-m", "model.gguf"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.types == hist);
+            assert(p.sampling.backend_sampling == llama_supports_gpu_offload());
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"llama-server", "-m", "model.gguf", "--spec-type", "none", "--no-backend-sampling"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.types == none);
+            assert(p.sampling.backend_sampling == false);
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"llama-server", "-m", "model.gguf", "--spec-type", "ngram-cache"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.types == ngc);
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"llama-server", "-m", "model.gguf", "--spec-type", "history", "--spec-type", "draft-mtp"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.types == both);
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"llama-server", "-m", "model.gguf", "-ngl", "0"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.types == hist);
+            assert(p.sampling.backend_sampling == false);
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"llama-server", "-m", "model.gguf", "-ngl", "0", "-bs"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.sampling.backend_sampling == true);
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"llama-server", "-m", "model.gguf", "--device", "none"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.sampling.backend_sampling == false);
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"llama-server", "-m", "model.gguf", "--embedding"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.types == none);
+            assert(p.sampling.backend_sampling == false);
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"llama-server", "-m", "model.gguf", "--reranking"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.types == none);
+            assert(p.sampling.backend_sampling == false);
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"llama-server", "-m", "model.gguf", "--split-mode", "tensor"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.sampling.backend_sampling == false);
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"llama-server", "-m", "model.gguf", "-md", "draft.gguf"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.types == none);
+        }
+        {
+            common_params p;
+            std::vector<std::string> args = {"llama-server", "-m", "model.gguf", "--spec-default"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.speculative.types == std::vector<enum common_speculative_type>{COMMON_SPECULATIVE_TYPE_NGRAM_MOD});
+        }
+#ifndef _WIN32
+        {
+            setenv("LLAMA_ARG_BACKEND_SAMPLING", "0", true);
+            setenv("LLAMA_ARG_SPEC_TYPE", "ngram-cache", true);
+            common_params p;
+            std::vector<std::string> args = {"llama-server", "-m", "model.gguf", "--spec-type", "none"};
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(p.sampling.backend_sampling == false);
+            assert(p.speculative.types == none);
+            unsetenv("LLAMA_ARG_BACKEND_SAMPLING");
+            unsetenv("LLAMA_ARG_SPEC_TYPE");
+        }
+#endif
+    }
+
     printf("test-arg-parser: all tests OK\n\n");
 }
 

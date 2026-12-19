@@ -341,7 +341,36 @@ std::string common_get_default_local_path(const std::string & url) {
 }
 
 static bool spec_types_is_default(const common_params & params) {
-    return params.speculative.types == std::vector<enum common_speculative_type>{COMMON_SPECULATIVE_TYPE_NONE};
+    if (params.speculative.types_set) {
+        return false;
+    }
+    return params.speculative.types == std::vector<enum common_speculative_type>{COMMON_SPECULATIVE_TYPE_NONE} ||
+           params.speculative.types == std::vector<enum common_speculative_type>{COMMON_SPECULATIVE_TYPE_HISTORY};
+}
+
+static bool common_params_can_backend_sample(const common_params & params) {
+    if (!llama_supports_gpu_offload() || params.n_gpu_layers == 0) {
+        return false;
+    }
+    if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        return false;
+    }
+    if (!params.devices.empty()) {
+        bool has_gpu = false;
+        for (ggml_backend_dev_t dev : params.devices) {
+            if (dev) {
+                const auto dev_type = ggml_backend_dev_type(dev);
+                if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    has_gpu = true;
+                    break;
+                }
+            }
+        }
+        if (!has_gpu) {
+            return false;
+        }
+    }
+    return true;
 }
 
 common_models_handler common_models_handler_init(const common_params & params, llama_example curr_ex) {
@@ -852,7 +881,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             if (arg_to_options.find(arg) == arg_to_options.end()) {
                 throw std::invalid_argument(string_format("error: invalid argument: %s", arg.c_str()));
             }
-            if (!seen_args.insert(arg).second) {
+            const bool first_seen = seen_args.insert(arg).second;
+            if (first_seen && arg == "--spec-type") {
+                params.speculative.types_set = false;
+            }
+            if (!first_seen) {
                 const bool skip = (arg == "--spec-type");
 
                 if (!skip) {
@@ -993,6 +1026,19 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // if the preserve_reasoning kwarg was not specified explicitly, enable it by default
     if (!params.default_template_kwargs.count("preserve_reasoning")) {
         params.default_template_kwargs["preserve_reasoning"] = "true";
+    }
+
+    if (!params.sampling.backend_sampling_set && !params.embedding) {
+        params.sampling.backend_sampling = common_params_can_backend_sample(params);
+    }
+
+    const bool default_history_ex =
+        ctx_arg.ex == LLAMA_EXAMPLE_SERVER ||
+        ctx_arg.ex == LLAMA_EXAMPLE_CLI ||
+        ctx_arg.ex == LLAMA_EXAMPLE_SPECULATIVE;
+    if (default_history_ex && spec_types_is_default(params) && !params.embedding &&
+        params.speculative.draft.mparams.empty()) {
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_HISTORY };
     }
 
     return true;
@@ -2304,9 +2350,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_sampling());
     add_opt(common_arg(
         {"-bs", "--backend-sampling"},
-        "enable backend sampling (experimental) (default: disabled)",
-        [](common_params & params) {
-            params.sampling.backend_sampling = true;
+        {"--no-backend-sampling"},
+        "enable backend sampling when supported by the output device (default: auto)",
+        [](common_params & params, bool value) {
+            params.sampling.backend_sampling     = value;
+            params.sampling.backend_sampling_set = true;
         }
     ).set_sampling().set_env("LLAMA_ARG_BACKEND_SAMPLING"));
     add_opt(common_arg(
@@ -4381,11 +4429,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-type"}, common_speculative_all_types_str(),
         string_format("comma-separated list of types of speculative decoding to use (default: %s)\n",
-            common_speculative_type_name_str(params.speculative.types).c_str()),
+            (ex == LLAMA_EXAMPLE_SERVER || ex == LLAMA_EXAMPLE_CLI || ex == LLAMA_EXAMPLE_SPECULATIVE)
+                ? "history"
+                : common_speculative_type_name_str(params.speculative.types).c_str()),
         [](common_params & params, const std::string & value) {
             const auto types_str = string_split<std::string>(value, ',');
             auto types = common_speculative_types_from_names(types_str);
-            params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
+            if (!params.speculative.types_set) {
+                params.speculative.types     = std::move(types);
+                params.speculative.types_set = true;
+            } else {
+                params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
+            }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(
@@ -4882,6 +4937,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-default"},
         string_format("enable default speculative decoding config"),
         [](common_params & params) {
+            if (!params.speculative.types_set) {
+                params.speculative.types.clear();
+                params.speculative.types_set = true;
+            }
             params.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
             params.speculative.ngram_mod.n_match = 24;
             params.speculative.ngram_mod.n_min = 48;

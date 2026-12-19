@@ -308,7 +308,8 @@ struct common_params_sampling {
     std::string               reasoning_budget_message;        // message injected before end tag when budget exhausted
     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
 
-    bool backend_sampling = false;
+    bool backend_sampling     = false;
+    bool backend_sampling_set = false;
 
     // print the parameters into a string
     std::string print() const;
@@ -401,6 +402,7 @@ struct common_params_speculative_ngram_cache {
 
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
+    bool types_set = false;
 
     double synth_len = -1.0;
     std::vector<double> synth_rates;

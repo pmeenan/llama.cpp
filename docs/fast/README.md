@@ -15,10 +15,11 @@ Almost all code is written by AI agents working from the project documentation, 
 
 ## Status
 
-**Phase 1, CUDA.** Vector attention [skips fully masked keys](vector-attention.md). See the [baseline and gates](measurements.md) and the [port ledger](port-ledger.md) for results and remaining work.
+**Phases 1, 2, and 2.5 complete.** CUDA kernel/attention coverage, portable cache/speculation features, and broad CUDA gap closure are landed on `fast`. See [optimizations.md](optimizations.md) for the user-facing summary of wins, or [throughput.md](throughput.md) and [port-ledger.md](port-ledger.md) for the full measurements. Ready for Phase 3 (other backends).
 
 ## Start here
 
+- [optimizations.md](optimizations.md) - user-facing overview of the bigger performance wins and changes
 - [AGENTS.md](../../AGENTS.md) - the fork's rulebook (the block at the top), then upstream's contribution rules
 - [vision.md](vision.md) - why, for whom, success criteria, non-goals
 - [features.md](features.md) - the scope ledger: confirmed, proposed, open questions
