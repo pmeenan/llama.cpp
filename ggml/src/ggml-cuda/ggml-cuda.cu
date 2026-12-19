@@ -1006,6 +1006,19 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+#ifdef USE_CUDA_GRAPH
+    if (rbranch_state.fork_event != nullptr || rbranch_state.join_event != nullptr) {
+        ggml_cuda_set_device(device);
+        if (rbranch_state.fork_event != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(rbranch_state.fork_event));
+            rbranch_state.fork_event = nullptr;
+        }
+        if (rbranch_state.join_event != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(rbranch_state.join_event));
+            rbranch_state.join_event = nullptr;
+        }
+    }
+#endif // USE_CUDA_GRAPH
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -3534,6 +3547,240 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+#ifdef USE_CUDA_GRAPH
+static const ggml_tensor * ggml_cuda_rbranch_resolve_view(const ggml_tensor * t) {
+    while (t != nullptr && t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+static bool ggml_cuda_rbranch_is_weight(const ggml_tensor * t) {
+    return t != nullptr && (t->op == GGML_OP_NONE || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0);
+}
+
+static bool ggml_cuda_rbranch_overlaps(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || !a->data || !b->data) {
+        return false;
+    }
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const size_t na = ggml_nbytes(a);
+    const size_t nb = ggml_nbytes(b);
+    return a0 < b0 ? (b0 - a0) < na : (a0 - b0) < nb;
+}
+
+static void ggml_cuda_find_rbranches(const ggml_cgraph * cgraph, std::vector<ggml_cuda_rbranch_region> & out) {
+    out.clear();
+    if (cgraph->n_nodes < 12) {
+        return;
+    }
+    auto is_compute = [&](int idx) -> bool {
+        if (idx < 0 || idx >= cgraph->n_nodes) {
+            return false;
+        }
+        const ggml_tensor * t = cgraph->nodes[idx];
+        return t != nullptr && !ggml_cuda_is_view_or_noop(t) && (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    };
+    auto next_compute = [&](int idx, int limit) -> int {
+        for (int k = idx; k < limit; ++k) {
+            if (is_compute(k)) {
+                return k;
+            }
+        }
+        return -1;
+    };
+
+    std::unordered_map<const ggml_tensor *, int> node_pos;
+    node_pos.reserve(cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i] != nullptr) {
+            node_pos[cgraph->nodes[i]] = i;
+        }
+    }
+
+    auto pos_of = [&](const ggml_tensor * t) -> int {
+        auto it = node_pos.find(t);
+        return it == node_pos.end() ? -1 : it->second;
+    };
+
+    std::vector<int> last_use(cgraph->n_nodes, -1);
+    for (int k = 0; k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * t = cgraph->nodes[k];
+        if (!t) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = t->src[s];
+            while (src != nullptr) {
+                const int sp = pos_of(src);
+                if (sp >= 0 && k > last_use[sp]) {
+                    last_use[sp] = k;
+                }
+                if (src->view_src != nullptr) {
+                    src = src->view_src;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    int last_end = -1;
+    for (int s_start = 0; s_start < cgraph->n_nodes; ++s_start) {
+        if (s_start <= last_end || !is_compute(s_start)) {
+            continue;
+        }
+        const ggml_tensor * m0 = cgraph->nodes[s_start];
+        if (m0->op != GGML_OP_MUL_MAT || m0->view_src != nullptr || !ggml_cuda_rbranch_is_weight(m0->src[0]) || !m0->src[1]) {
+            continue;
+        }
+        const ggml_tensor * x = m0->src[1];
+        if (x->ne[1] < 1 || x->ne[2] != 1 || x->ne[3] != 1) {
+            continue;
+        }
+
+        const int m1_idx = next_compute(s_start + 1, cgraph->n_nodes);
+        if (m1_idx < 0) {
+            continue;
+        }
+        const ggml_tensor * m1 = cgraph->nodes[m1_idx];
+        if (m1->op != GGML_OP_MUL_MAT || m1->view_src != nullptr || !ggml_cuda_rbranch_is_weight(m1->src[0]) || m1->src[1] != x) {
+            continue;
+        }
+
+        const int g_idx = next_compute(m1_idx + 1, cgraph->n_nodes);
+        if (g_idx < 0) {
+            continue;
+        }
+        const ggml_tensor * g = cgraph->nodes[g_idx];
+        if (g->op != GGML_OP_GLU || g->view_src != nullptr || !((g->src[0] == m0 && g->src[1] == m1) || (g->src[0] == m1 && g->src[1] == m0))) {
+            continue;
+        }
+
+        const int md_idx = next_compute(g_idx + 1, cgraph->n_nodes);
+        if (md_idx < 0) {
+            continue;
+        }
+        const ggml_tensor * md = cgraph->nodes[md_idx];
+        if (md->op != GGML_OP_MUL_MAT || md->view_src != nullptr || !ggml_cuda_rbranch_is_weight(md->src[0]) || md->src[1] != g) {
+            continue;
+        }
+
+        const int mg_idx = next_compute(md_idx + 1, cgraph->n_nodes);
+        if (mg_idx < 0) {
+            continue;
+        }
+        const ggml_tensor * mg = cgraph->nodes[mg_idx];
+        if (mg->op != GGML_OP_MUL_MAT || mg->view_src != nullptr || !ggml_cuda_rbranch_is_weight(mg->src[0]) || mg->src[1] != x || mg->ne[0] != 1) {
+            continue;
+        }
+
+        const int s_end = mg_idx;
+        const int j_start = next_compute(s_end + 1, cgraph->n_nodes);
+        if (j_start < 0) {
+            continue;
+        }
+
+        // match weighted reduction + SIGMOID(mg) + MUL(md, sig) + ADD(moe_out, mul)
+        int sig_idx = -1;
+        for (int k = j_start; k < std::min(cgraph->n_nodes, j_start + 64); ++k) {
+            const ggml_tensor * t = cgraph->nodes[k];
+            if (!t) {
+                continue;
+            }
+            if (t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_SIGMOID && t->src[0] == mg) {
+                sig_idx = k;
+                break;
+            }
+        }
+        if (sig_idx < 0) {
+            continue;
+        }
+        const int mul_idx = next_compute(sig_idx + 1, cgraph->n_nodes);
+        if (mul_idx < 0) {
+            continue;
+        }
+        const ggml_tensor * mul = cgraph->nodes[mul_idx];
+        if (mul->op != GGML_OP_MUL || !((mul->src[0] == md && mul->src[1] == cgraph->nodes[sig_idx]) || (mul->src[0] == cgraph->nodes[sig_idx] && mul->src[1] == md))) {
+            continue;
+        }
+        const int add_idx = next_compute(mul_idx + 1, cgraph->n_nodes);
+        if (add_idx < 0) {
+            continue;
+        }
+        const ggml_tensor * add = cgraph->nodes[add_idx];
+        if (add->op != GGML_OP_ADD || (add->src[0] != mul && add->src[1] != mul)) {
+            continue;
+        }
+        const int j_end = add_idx;
+
+        // find router MUL_MAT(gate_inp, x) before s_start with at least one MUL_MAT_ID between them
+        int r_start = -1;
+        bool saw_mmid = false;
+        for (int k = s_start - 1; k > last_end && k >= s_start - 96; --k) {
+            const ggml_tensor * t = cgraph->nodes[k];
+            if (!t) {
+                continue;
+            }
+            if (t->op == GGML_OP_MUL_MAT_ID) {
+                saw_mmid = true;
+            }
+            if (is_compute(k) && t->op == GGML_OP_MUL_MAT && ggml_cuda_rbranch_is_weight(t->src[0]) && t->src[1] == x && saw_mmid) {
+                r_start = k;
+                break;
+            }
+        }
+        if (r_start < 0 || !saw_mmid) {
+            continue;
+        }
+
+        // verify independence and no escaping consumers
+        bool ok = true;
+        auto in_range = [](int pos, int lo, int hi) { return pos >= lo && pos <= hi; };
+        if (in_range(pos_of(x), r_start, s_end)) {
+            ok = false;
+        }
+        for (int k = s_start; k <= s_end && ok; ++k) {
+            const ggml_tensor * t = cgraph->nodes[k];
+            if (!t) {
+                continue;
+            }
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                const ggml_tensor * src = t->src[s];
+                while (src != nullptr) {
+                    if (in_range(pos_of(src), r_start, s_start - 1)) {
+                        ok = false;
+                        break;
+                    }
+                    if (src->view_src != nullptr) {
+                        src = src->view_src;
+                    } else if (ggml_cuda_is_view_or_noop(src)) {
+                        src = src->src[0];
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        for (int k = r_start; k <= s_end && ok; ++k) {
+            if (last_use[k] > j_end) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+
+        out.push_back({r_start, s_start, s_end, j_start, j_end,
+            cgraph->nodes[r_start], cgraph->nodes[s_start], cgraph->nodes[s_end], cgraph->nodes[j_start], x});
+        last_end = j_end;
+        s_start = j_end;
+    }
+}
+#endif // USE_CUDA_GRAPH
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -3541,6 +3788,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
 
     ggml_cuda_stream_context & stream_ctx = cuda_ctx->stream_context();
+#ifdef USE_CUDA_GRAPH
+    constexpr int k_rbranch_max_tokens = 16;
+    ggml_cuda_rbranch_state & rbranch_state = cuda_ctx->rbranch_state;
+    const std::vector<ggml_cuda_rbranch_region> * rbranch_regions = nullptr;
+    if (graph_key != nullptr && stream_ctx.concurrent_events.empty()) {
+        if (auto it = rbranch_state.by_key.find(graph_key); it != rbranch_state.by_key.end() && !it->second.empty()) {
+            rbranch_regions = &it->second;
+        }
+    }
+    size_t rbranch_idx = 0;
+    bool is_rbranch_active = false;
+    ggml_cuda_rbranch_region active_rbranch{};
+#endif // USE_CUDA_GRAPH
     bool                         is_concurrent_event_active = false;
     ggml_cuda_concurrent_event * concurrent_event           = nullptr;
     bool                         should_launch_concurrent_events = false;
@@ -3645,7 +3905,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active &&
+                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !is_rbranch_active &&
                         !ggml_cuda_internal_async_open(*cuda_ctx) && carry.factored_attn < 0) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
@@ -3692,6 +3952,93 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+#ifdef USE_CUDA_GRAPH
+                if (is_rbranch_active && i == active_rbranch.s_start) {
+                    prev_i = active_rbranch.s_end;
+                    i = active_rbranch.s_end;
+                    continue;
+                }
+                if (is_rbranch_active && i == active_rbranch.j_start) {
+                    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), rbranch_state.join_event, 0));
+                    is_rbranch_active = false;
+                }
+                if (!is_rbranch_active && !is_concurrent_event_active && rbranch_regions != nullptr) {
+                    while (rbranch_idx < rbranch_regions->size() && (*rbranch_regions)[rbranch_idx].r_start < i) {
+                        ++rbranch_idx;
+                    }
+                    if (rbranch_idx < rbranch_regions->size() && i == (*rbranch_regions)[rbranch_idx].r_start) {
+                        const ggml_cuda_rbranch_region & reg = (*rbranch_regions)[rbranch_idx++];
+                        if (reg.r_start >= 0 && reg.r_start < reg.s_start && reg.s_start <= reg.s_end &&
+                                reg.s_end < reg.j_start && reg.j_start < cgraph->n_nodes &&
+                                cgraph->nodes[reg.r_start] == reg.r_node &&
+                                cgraph->nodes[reg.s_start] == reg.s_start_node &&
+                                cgraph->nodes[reg.s_end]   == reg.s_end_node &&
+                                cgraph->nodes[reg.j_start] == reg.j_start_node &&
+                                reg.input != nullptr && reg.input->ne[1] >= 1 && reg.input->ne[1] <= k_rbranch_max_tokens &&
+                                rbranch_state.fork_event != nullptr && rbranch_state.join_event != nullptr &&
+                                carry.expert_node < 0 && carry.hc_residual_node < 0 && carry.factored_attn < 0 &&
+                                !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                            bool overlap = false;
+                            for (int r = reg.r_start; r < reg.s_start && !overlap; ++r) {
+                                const ggml_tensor * rn = cgraph->nodes[r];
+                                if (!rn || ggml_cuda_is_view_or_noop(rn)) {
+                                    continue;
+                                }
+                                for (int s = reg.s_start; s <= reg.s_end && !overlap; ++s) {
+                                    const ggml_tensor * sn = cgraph->nodes[s];
+                                    if (!sn || ggml_cuda_is_view_or_noop(sn)) {
+                                        continue;
+                                    }
+                                    if (ggml_cuda_rbranch_overlaps(rn, sn)) {
+                                        overlap = true;
+                                        break;
+                                    }
+                                    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                                        const ggml_tensor * rsrc = ggml_cuda_rbranch_resolve_view(rn->src[j]);
+                                        if (rsrc != nullptr && !ggml_cuda_rbranch_is_weight(rsrc) && ggml_cuda_rbranch_overlaps(rsrc, sn)) {
+                                            overlap = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!overlap && ggml_cuda_rbranch_overlaps(rn, reg.input)) {
+                                    overlap = true;
+                                }
+                            }
+                            if (!overlap) {
+                                GGML_ASSERT(cuda_ctx->curr_stream_no == 0);
+                                cudaStream_t main_s = cuda_ctx->stream();
+                                cudaStream_t side_s = cuda_ctx->stream(cuda_ctx->device, 1);
+                                CUDA_CHECK(cudaEventRecord(rbranch_state.fork_event, main_s));
+                                CUDA_CHECK(cudaStreamWaitEvent(side_s, rbranch_state.fork_event, 0));
+                                cuda_ctx->curr_stream_no = 1;
+                                ggml_cgraph shared_prefix = *cgraph;
+                                shared_prefix.n_nodes = reg.s_end + 1;
+                                ggml_cuda_fusion_carry shared_carry;
+                                for (int s = reg.s_start; s <= reg.s_end; ++s) {
+                                    ggml_tensor * snode = cgraph->nodes[s];
+                                    if (ggml_cuda_is_view_or_noop(snode) || (snode->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                                        continue;
+                                    }
+                                    int s_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, &shared_prefix, s, shared_carry);
+                                    GGML_ASSERT(s + s_skip <= reg.s_end);
+                                    if (s_skip != 0) {
+                                        s += s_skip;
+                                        continue;
+                                    }
+                                    bool sok = ggml_cuda_compute_forward(*cuda_ctx, snode);
+                                    GGML_ASSERT(sok);
+                                }
+                                GGML_ASSERT(shared_carry.expert_node < 0 && shared_carry.hc_residual_node < 0 && shared_carry.factored_attn < 0);
+                                CUDA_CHECK(cudaEventRecord(rbranch_state.join_event, side_s));
+                                cuda_ctx->curr_stream_no = 0;
+                                is_rbranch_active = true;
+                                active_rbranch = reg;
+                            }
+                        }
+                    }
+                }
+#endif // USE_CUDA_GRAPH
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
                 if (carry.hc_residual_node == i && node->op == GGML_OP_DSV4_HC_PRE) {
@@ -3700,6 +4047,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+#ifdef USE_CUDA_GRAPH
+                ggml_cgraph eval_prefix = *cgraph;
+                ggml_cgraph * eval_cgraph = cgraph;
+                if (is_rbranch_active) {
+                    eval_prefix.n_nodes = active_rbranch.s_start;
+                    eval_cgraph = &eval_prefix;
+                }
+#else
+                ggml_cgraph * eval_cgraph = cgraph;
+#endif // USE_CUDA_GRAPH
 #if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                 if (i == carry.factored_attn) {
                     ggml_cuda_flash_attn_ext_factored(*cuda_ctx, node);
@@ -3707,14 +4064,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
                 if (node->op == GGML_OP_PAD && !ggml_cuda_fusion_disabled() && carry.factored_attn < 0) {
-                    carry.factored_attn = ggml_cuda_find_factored_attn(cuda_ctx, cgraph, i, nullptr);
+                    carry.factored_attn = ggml_cuda_find_factored_attn(cuda_ctx, eval_cgraph, i, nullptr);
                     if (carry.factored_attn >= 0) {
                         i += 2;
                         continue;
                     }
                 }
 #endif
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i, carry);
+                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, eval_cgraph, i, carry);
                 GGML_ASSERT(carry.expert_node < 0 || carry.expert_node > i + nodes_to_skip);
                 GGML_ASSERT(carry.hc_residual_node < 0 || carry.hc_residual_node > i + nodes_to_skip);
                 GGML_ASSERT(carry.factored_attn < 0 || carry.factored_attn > i + nodes_to_skip);
@@ -3725,6 +4082,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip != 0) {
+#ifdef USE_CUDA_GRAPH
+                    GGML_ASSERT(!is_rbranch_active || i + nodes_to_skip < active_rbranch.s_start);
+#endif // USE_CUDA_GRAPH
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -3763,6 +4123,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             GGML_ASSERT(carry.expert_node < 0 && carry.hc_residual_node < 0 && carry.factored_attn < 0);
+#ifdef USE_CUDA_GRAPH
+            if (is_rbranch_active) {
+                CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), rbranch_state.join_event, 0));
+                is_rbranch_active = false;
+            }
+#endif // USE_CUDA_GRAPH
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
 
@@ -3937,6 +4303,49 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 #endif
 
     if (!enable_graph_optimization) {
+#ifdef USE_CUDA_GRAPH
+        if (graph_key != nullptr) {
+            std::vector<ggml_cuda_rbranch_region> regions;
+            ggml_cuda_find_rbranches(cgraph, regions);
+            ggml_cuda_rbranch_state & st = cuda_ctx->rbranch_state;
+            if (!regions.empty()) {
+                ggml_cuda_set_device(cuda_ctx->device);
+                if (st.fork_event == nullptr) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&st.fork_event, cudaEventDisableTiming));
+                }
+                if (st.join_event == nullptr) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&st.join_event, cudaEventDisableTiming));
+                }
+                (void) cuda_ctx->stream(cuda_ctx->device, 1);
+                const int saved_s = cuda_ctx->curr_stream_no;
+                cuda_ctx->curr_stream_no = 1;
+                (void) cuda_ctx->pool();
+                (void) cuda_ctx->cublas_handle();
+                cuda_ctx->curr_stream_no = saved_s;
+                for (const auto & reg : regions) {
+                    for (int k = reg.r_start; k < reg.s_start; ++k) {
+                        ggml_tensor * rnode = cgraph->nodes[k];
+                        if (!rnode) {
+                            continue;
+                        }
+                        if (!ggml_cuda_is_view_or_noop(rnode)) {
+                            params->add_alloc_dep(params->user_data, rnode, cgraph->nodes[reg.s_end]);
+                        }
+                        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                            const ggml_tensor * src = ggml_cuda_rbranch_resolve_view(rnode->src[j]);
+                            if (src != nullptr && !(src->op == GGML_OP_NONE && src->view_src == nullptr) &&
+                                    (src->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+                                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(src), cgraph->nodes[reg.s_end]);
+                            }
+                        }
+                    }
+                }
+                st.by_key[graph_key] = std::move(regions);
+            } else {
+                st.by_key.erase(graph_key);
+            }
+        }
+#endif // USE_CUDA_GRAPH
         return;
     }
 

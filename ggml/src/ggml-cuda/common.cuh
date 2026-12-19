@@ -1475,6 +1475,27 @@ struct ggml_cuda_stream_context;
 // defined in internal-ops.cuh
 struct ggml_cuda_internal_async;
 
+#ifdef USE_CUDA_GRAPH
+struct ggml_cuda_rbranch_region {
+    int r_start = -1;
+    int s_start = -1;
+    int s_end = -1;
+    int j_start = -1;
+    int j_end = -1;
+    const ggml_tensor * r_node = nullptr;
+    const ggml_tensor * s_start_node = nullptr;
+    const ggml_tensor * s_end_node = nullptr;
+    const ggml_tensor * j_start_node = nullptr;
+    const ggml_tensor * input = nullptr;
+};
+
+struct ggml_cuda_rbranch_state {
+    std::unordered_map<const void *, std::vector<ggml_cuda_rbranch_region>> by_key;
+    cudaEvent_t fork_event = nullptr;
+    cudaEvent_t join_event = nullptr;
+};
+#endif // USE_CUDA_GRAPH
+
 // [TAG_CONVERT_SCRATCH]
 // A producer node can also write its output converted to another type, for the matmuls that read it (q8_1 rows for MMVQ or transposed q8_1 packs for MMQ).
 // graph_optimize reserves the scratch with add_scratch. producer->extra points to the scratch, scratch->extra points back to the producer.
@@ -1546,6 +1567,8 @@ struct ggml_backend_cuda_context {
 
     // Check if any CUDA graph has an instance for this context
     bool any_cuda_graph_has_instance() const;
+
+    ggml_cuda_rbranch_state rbranch_state;
 #endif // USE_CUDA_GRAPH
 
     explicit ggml_backend_cuda_context(int device);
