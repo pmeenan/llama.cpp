@@ -1205,10 +1205,15 @@ private:
     std::unique_ptr<common_checkpoint_pool> checkpoint_pool;
 
     bool sleeping = false;
+    bool relay_active = false;
 
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        if (relay_active && ctx_tgt) {
+            llama_synchronize(ctx_tgt);
+            relay_active = false;
+        }
         checkpoint_pool.reset();
         spec.reset();
         spec_init.reset();
@@ -3170,6 +3175,14 @@ private:
             return false;
         }
 
+        // drain an in-flight relayed decode step before any task that can inspect or mutate slots
+        if (!is_yielding && relay_active &&
+                task.type != SERVER_TASK_TYPE_METRICS &&
+                task.type != SERVER_TASK_TYPE_SLOT_GET &&
+                task.type != SERVER_TASK_TYPE_NEXT_RESPONSE) {
+            flush_relay();
+        }
+
         switch (task.type) {
             case SERVER_TASK_TYPE_COMPLETION:
             case SERVER_TASK_TYPE_INFILL:
@@ -3608,6 +3621,10 @@ private:
     }
 
     void abort_all_slots(const std::string & reason) {
+        if (relay_active && ctx_tgt) {
+            llama_synchronize(ctx_tgt);
+            relay_active = false;
+        }
         for (auto & slot : slots) {
             if (slot.is_processing()) {
                 send_error(slot, reason, ERROR_TYPE_SERVER);
@@ -3711,6 +3728,23 @@ private:
         return false;
     }
 
+    void flush_relay(bool allow_relay = false) {
+        if (!relay_active) {
+            return;
+        }
+        const int32_t n_tokens = batch.view.size();
+        llama_synchronize(ctx_tgt);
+        relay_active = false;
+        metrics_post_decode(0, n_tokens, true);
+        try {
+            scoped_timer t(t_post_decode, n_post_decode);
+            post_decode(n_tokens, 0, allow_relay);
+        } catch (const std::exception & e) {
+            SRV_ERR("post_decode() failed: %s\n", e.what());
+            abort_all_slots("post_decode() failed: " + std::string(e.what()));
+        }
+    }
+
     void update_slots() {
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
@@ -3724,6 +3758,14 @@ private:
             SRV_INF("avg t_sampl       = %f ms\n", (double) t_sampl / n_sampl / 1000.0);
         }
 #endif
+
+        if (relay_active) {
+            server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
+            task.id = queue_tasks.get_new_id();
+            queue_tasks.post(std::move(task));
+            flush_relay(true);
+            return;
+        }
 
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
@@ -3834,11 +3876,14 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
-                post_decode(n_tokens, off);
+                post_decode(n_tokens, off, true);
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
+            }
+            if (relay_active) {
+                break;
             }
         }
     }
@@ -5035,7 +5080,7 @@ private:
         return true;
     }
 
-    void post_decode(int32_t n_batch_tokens, int32_t off) {
+    void post_decode(int32_t n_batch_tokens, int32_t off, bool allow_relay = false) {
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
@@ -5055,6 +5100,143 @@ private:
             return params_base.special ||
                 slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
         };
+
+        // fast-path relay: sample all active generating slots and submit the next decode step
+        // before running detokenization, stop checks, and SSE emission on the CPU
+        if (allow_relay && !spec && off == 0 && n_batch_tokens == batch.size() &&
+                batch.size() > 0 && !batch.has_embd() && batch.slot_batched != nullptr &&
+                batch.size() <= (int32_t) llama_n_batch(ctx_tgt)) {
+            std::vector<server_slot *> relay_slots;
+            relay_slots.reserve(slots.size());
+            bool can_relay = true;
+            int64_t total_kv_tokens = 0;
+
+            for (auto & slot : slots) {
+                if (!slot.is_processing()) {
+                    // idle slots may still hold cached KV tokens in unified KV mode
+                    if (params_base.kv_unified) {
+                        total_kv_tokens += slot.prompt.n_tokens();
+                    }
+                    continue;
+                }
+                if (slot.audio_wait ||
+                        slot.state != SLOT_STATE_GENERATING ||
+                        !slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                        !slot.task->need_sampling() || !slot.smpl ||
+                        slot.task->is_parent() || slot.task->is_child() ||
+                        slot.task->params.sampling.n_probs > 0 ||
+                        !slot.task->params.antiprompt.empty() ||
+                        slot.task->params.n_indent > 0 ||
+                        slot.task->params.t_max_predict_ms > 0 ||
+                        !slot.inp_embd.empty() || slot.audio_stream ||
+                        slot.prompt_copy_pending ||
+                        !is_inside_view(slot.i_batch) ||
+                        slot.prompt.n_tokens() + 3 >= slot.n_ctx) {
+                    can_relay = false;
+                    break;
+                }
+                if (params_base.kv_unified) {
+                    total_kv_tokens += slot.prompt.n_tokens();
+                }
+                relay_slots.push_back(&slot);
+            }
+
+            if (can_relay && (!llama_supports_gpu_offload() || params_base.n_gpu_layers == 0)) {
+                can_relay = false;
+            }
+
+            if (can_relay && params_base.kv_unified &&
+                    total_kv_tokens + (int64_t) relay_slots.size() + 2 >= n_ctx) {
+                can_relay = false;
+            }
+
+            if (can_relay && !relay_slots.empty()) {
+                struct relayed_token {
+                    server_slot * slot;
+                    llama_token   id;
+                };
+                std::vector<relayed_token> sampled;
+                sampled.reserve(relay_slots.size());
+                bool all_continue = true;
+
+                for (server_slot * slot : relay_slots) {
+                    const int tok_idx = slot->i_batch;
+                    llama_token id;
+                    {
+                        scoped_timer timer(t_sampl, n_sampl);
+                        id = common_sampler_sample(slot->smpl.get(), slot->ctx_tgt, tok_idx);
+                    }
+                    slot->i_batch = -1;
+                    common_sampler_accept(slot->smpl.get(), id, true);
+
+                    const int64_t t_now = ggml_time_us();
+                    slot->stats.n_gen += 1;
+                    if (slot->stats.n_gen == 1) {
+                        slot->stats.update_prompt_last();
+                        slot->t_print_last = t_now;
+                        slot->n_gen_last = 0;
+                    }
+                    slot->stats.update_gen_last();
+                    slot->sampled = id;
+
+                    if (llama_vocab_is_eog(vocab, id) || !slot->has_budget()) {
+                        all_continue = false;
+                    }
+                    sampled.push_back({ slot, id });
+                }
+
+                if (all_continue) {
+                    server_slot * slot_batched = batch.slot_batched;
+                    batch.clear();
+                    batch.slot_batched = slot_batched;
+                    for (server_slot * slot : relay_slots) {
+                        slot->handle_last_sampled_token(batch);
+                        if (slot->task->params.sampling.backend_sampling) {
+                            const bool needs_logits = common_sampler_needs_raw_logits(slot->smpl.get(), 1, false);
+                            llama_set_seq_needs_logits(ctx_tgt, slot->id, needs_logits);
+                        }
+                    }
+                    batch.render(0, batch.size());
+                    metrics_pre_decode();
+                    const int ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                    if (ret == 0) {
+                        relay_active = true;
+                    } else if (ret == 1 || ret == 2) {
+                        // Recoverable prepare/abort failure: roll back step t+1 so step t still delivers cleanly and update_slots() retries normally.
+                        for (server_slot * slot : relay_slots) {
+                            if (slot->prompt.tokens.size() > 0) {
+                                slot->prompt.tokens.keep_first(slot->prompt.tokens.size() - 1);
+                            }
+                            slot->i_batch = -1;
+                        }
+                        batch.clear();
+                        batch.slot_batched = slot_batched;
+                    } else {
+                        throw std::runtime_error(string_format("relayed decode failed, ret = %d", ret));
+                    }
+                }
+
+                for (const auto & item : sampled) {
+                    server_slot & slot = *item.slot;
+                    completion_token_output result;
+                    result.tok          = item.id;
+                    result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
+                    result.prob         = 1.0f;
+
+                    if (!process_token(result, slot)) {
+                        if (relay_active) {
+                            GGML_ABORT("relayed slot stopped unexpectedly");
+                        }
+                        slot.print_timings();
+                        send_final_response(slot);
+                        slot.release();
+                        continue;
+                    }
+                    slot.print_timings_tg();
+                }
+                return;
+            }
+        }
 
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
