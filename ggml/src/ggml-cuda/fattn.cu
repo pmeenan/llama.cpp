@@ -802,9 +802,15 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
 #if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             const ggml_tensor * Q = dst->src[0];
-            const int min_rows = Q->ne[1] >= 128 ? fattn_band_min_rows(ggml_cuda_info().devices[ctx.device].cc, Q->ne[0], Q->ne[2]/K->ne[2]) : 0;
-            if (min_rows && Q->ne[1] >= min_rows && ggml_cuda_flash_attn_prefill(ctx, dst)) {
-                return;
+            if (Q->ne[1] >= 128) {
+                const auto & dev = ggml_cuda_info().devices[ctx.device];
+                const int64_t gqa = Q->ne[2] / K->ne[2];
+                // The MMA path groups GQA heads without padding when gqa is a power of 2; prefill does not group, so it loses there on discrete GPUs.
+                const bool skip_prefill = dev.type != GGML_BACKEND_DEVICE_TYPE_IGPU && gqa > 1 && (gqa & (gqa - 1)) == 0;
+                const int min_rows = skip_prefill ? 0 : fattn_band_min_rows(dev.cc, Q->ne[0], gqa);
+                if (min_rows && Q->ne[1] >= min_rows && ggml_cuda_flash_attn_prefill(ctx, dst)) {
+                    return;
+                }
             }
 #endif
             ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
