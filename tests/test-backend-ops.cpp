@@ -6740,6 +6740,7 @@ struct test_ssm_conv_state : public test_case {
     const int64_t C, Ts, S;
     const bool    replay;
     const bool    keep; // replay: store the new columns behind the window, else only the last window
+    const bool    bias;
 
     static constexpr int64_t n_conv = 3;
     static constexpr int64_t n_hist = n_conv + 4;
@@ -6755,11 +6756,11 @@ struct test_ssm_conv_state : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR5(C, Ts, S, replay, keep);
+        return VARS_TO_STR6(C, Ts, S, replay, keep, bias);
     }
 
-    test_ssm_conv_state(int64_t C = 1024, int64_t Ts = 4, int64_t S = 1, bool replay = true, bool keep = true)
-        : C(C), Ts(Ts), S(S), replay(replay), keep(keep) {}
+    test_ssm_conv_state(int64_t C = 1024, int64_t Ts = 4, int64_t S = 1, bool replay = true, bool keep = true, bool bias = false)
+        : C(C), Ts(Ts), S(S), replay(replay), keep(keep), bias(bias) {}
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
@@ -6819,7 +6820,12 @@ struct test_ssm_conv_state : public test_case {
         }
         verify.push_back(st);
 
-        ggml_tensor * out = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_x, w));
+        ggml_tensor * conv = ggml_ssm_conv(ctx, conv_x, w);
+        if (bias) {
+            ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, C);
+            conv = ggml_add(ctx, conv, b);
+        }
+        ggml_tensor * out = ggml_silu(ctx, conv);
         ggml_set_name(out, "out");
         verify.push_back(out);
         return out;
@@ -18690,7 +18696,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    // conv state + store + ssm_conv + silu fusion; with 40 tokens it is not fused
+    // conv state + store + ssm_conv + [bias] + silu fusion; replay fuses >32 tokens when n_dst <= n_t
     for (bool keep : { true, false }) {
         test_cases.emplace_back(new test_ssm_conv_state(1024,  1, 1, true, keep));
         test_cases.emplace_back(new test_ssm_conv_state(1024,  4, 1, true, keep));
@@ -18699,9 +18705,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ssm_conv_state(10240, 4, 1, true, true));
     test_cases.emplace_back(new test_ssm_conv_state(1024, 32, 2, true, false));
     test_cases.emplace_back(new test_ssm_conv_state(1024, 40, 1, true, false));
-    for (int64_t Ts : { 1, 2, 8, 32, 40 }) {
+    test_cases.emplace_back(new test_ssm_conv_state(1024, 128, 1, true, false, true));
+    for (int64_t Ts : { 1, 2, 8, 32, 40, 128 }) {
         test_cases.emplace_back(new test_ssm_conv_state(1024, Ts, 1, false, false));
     }
+    test_cases.emplace_back(new test_ssm_conv_state(1024, 128, 1, false, false, true));
     test_cases.emplace_back(new test_ssm_conv_state(10240, 1, 1, false, false));
     test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, false, false));
 

@@ -2386,22 +2386,35 @@ static int ggml_cuda_try_fuse_mul_mat_permute_cont(ggml_backend_cuda_context * c
 }
 
 // conv history of a recurrent layer (build_conv_state_replay):
-// GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
+// GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> [ADD(bias)] -> SILU
 static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static constexpr ggml_op ops[] = {
         GGML_OP_GET_ROWS, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_CPY,
         GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY,
     };
-    constexpr int n = sizeof(ops)/sizeof(ops[0]);
+    constexpr int n_base = sizeof(ops)/sizeof(ops[0]);
 
-    if (i + n > cgraph->n_nodes) {
+    if (i + n_base > cgraph->n_nodes) {
         return 0;
     }
-    for (int k = 0; k < n; ++k) {
+    for (int k = 0; k < n_base - 1; ++k) {
         if (cgraph->nodes[i + k]->op != ops[k]) {
             return 0;
         }
     }
+    const bool has_bias = cgraph->nodes[i + n_base - 1]->op == GGML_OP_ADD;
+    const int  n        = has_bias ? n_base + 1 : n_base;
+    if (i + n > cgraph->n_nodes || cgraph->nodes[i + n - 1]->op != GGML_OP_UNARY) {
+        return 0;
+    }
+    if (!cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_internal_async_open(*cuda_ctx)) {
+        return 0;
+    }
+#endif
 
     ggml_tensor ** nd = cgraph->nodes + i;
 
@@ -2410,16 +2423,30 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
     const ggml_tensor * tail  = nd[2];
     const ggml_tensor * store = nd[4];
     const ggml_tensor * conv  = nd[8];
-    ggml_tensor *       silu  = nd[9];
+    const ggml_tensor * add   = has_bias ? nd[9] : nullptr;
+    ggml_tensor *       silu  = nd[n - 1];
 
     const ggml_tensor * hist = win->src[0];
     const ggml_tensor * cols = win->src[1];
     const ggml_tensor * x    = cat->src[1];
     const ggml_tensor * w    = conv->src[1];
+    const ggml_tensor * bias = nullptr;
+    if (has_bias) {
+        if (add->src[0] == conv) {
+            bias = add->src[1];
+        } else if (add->src[1] == conv) {
+            bias = add->src[0];
+        } else {
+            return 0;
+        }
+        if (bias == conv || bias == cat) {
+            return 0;
+        }
+    }
 
     if (cat->src[0] != win || ggml_get_op_params_i32(cat, 0) != 1 || tail->src[0] != cat || tail->view_src != cat ||
         nd[5]->src[0] != tail || nd[5]->src[1] != store || nd[6]->src[0] != cat || nd[7]->src[0] != nd[6] ||
-        conv->src[0] != nd[7] || silu->src[0] != conv || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        conv->src[0] != nd[7] || silu->src[0] != (has_bias ? add : conv) || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
         return 0;
     }
 
@@ -2434,8 +2461,12 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
             return 0;
         }
     }
+    if (has_bias && (add->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
+                     ggml_nelements(bias) != C || bias->ne[0] != C)) {
+        return 0;
+    }
     // the kernel takes d_conv 4 and one thread per channel in blocks of 128
-    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
+    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || (n_t > 32 && n_dst > n_t) || cat->ne[3] != 1 ||
         hist->ne[0] != C || hist->ne[2] != S || cols->ne[0] != n_conv || cols->ne[1] != S || cols->nb[0] != sizeof(int32_t) ||
         x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) || !ggml_is_contiguous(silu) ||
         silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
@@ -2448,11 +2479,20 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
     }
 
     // the store views are views of the history outside the group
-    const int     idxs[]    = { i, i + 1, i + 2, i + 5, i + 6, i + 7, i + 8, i + 9 };
-    const ggml_op ops_ext[] = { ops[0], ops[1], ops[2], ops[5], ops[6], ops[7], ops[8], ops[9] };
-    const int     outs[]    = { i + 5, i + 9 };
-    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 8, ops_ext, outs, 2)) {
-        return 0;
+    if (has_bias) {
+        const int     idxs[]    = { i, i + 1, i + 2, i + 5, i + 6, i + 7, i + 8, i + 9, i + 10 };
+        const ggml_op ops_ext[] = { ops[0], ops[1], ops[2], ops[5], ops[6], ops[7], ops[8], GGML_OP_ADD, ops[9] };
+        const int     outs[]    = { i + 5, i + 10 };
+        if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 9, ops_ext, outs, 2)) {
+            return 0;
+        }
+    } else {
+        const int     idxs[]    = { i, i + 1, i + 2, i + 5, i + 6, i + 7, i + 8, i + 9 };
+        const ggml_op ops_ext[] = { ops[0], ops[1], ops[2], ops[5], ops[6], ops[7], ops[8], ops[9] };
+        const int     outs[]    = { i + 5, i + 9 };
+        if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 8, ops_ext, outs, 2)) {
+            return 0;
+        }
     }
 
     // a thread reads the window of its channel before it stores, so the store may be the history itself
@@ -2463,6 +2503,9 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
         if (ggml_cuda_tensors_overlap(silu, src) || (src != hist && ggml_cuda_tensors_overlap(store, src))) {
             return 0;
         }
+    }
+    if (has_bias && (ggml_cuda_tensors_overlap(silu, bias) || ggml_cuda_tensors_overlap(store, bias))) {
+        return 0;
     }
 
     ggml_cuda_ssm_conv_state args = {};
@@ -2475,6 +2518,7 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
     args.x        = (const float *) x->data;
     args.x_st     = x->nb[1]/sizeof(float);
     args.x_ss     = x->nb[2]/sizeof(float);
+    args.bias     = has_bias ? (const float *) bias->data : nullptr;
     args.store    = (float *) store->data;
     args.store_sc = 1;
     args.store_sj = store->nb[1]/sizeof(float);
@@ -2486,21 +2530,34 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
 }
 
 // conv state of a recurrent layer without rollback (build_conv_state):
-// CONCAT(state, x^T) -> the store (VIEW, VIEW, CPY) -> SSM_CONV -> SILU
+// CONCAT(state, x^T) -> the store (VIEW, VIEW, CPY) -> SSM_CONV -> [ADD(bias)] -> SILU
 static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static constexpr ggml_op ops[] = {
         GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_UNARY,
     };
-    constexpr int n = sizeof(ops)/sizeof(ops[0]);
+    constexpr int n_base = sizeof(ops)/sizeof(ops[0]);
 
-    if (i + n > cgraph->n_nodes) {
+    if (i + n_base > cgraph->n_nodes) {
         return 0;
     }
-    for (int k = 0; k < n; ++k) {
+    for (int k = 0; k < n_base - 1; ++k) {
         if (cgraph->nodes[i + k]->op != ops[k]) {
             return 0;
         }
     }
+    const bool has_bias = cgraph->nodes[i + n_base - 1]->op == GGML_OP_ADD;
+    const int  n        = has_bias ? n_base + 1 : n_base;
+    if (i + n > cgraph->n_nodes || cgraph->nodes[i + n - 1]->op != GGML_OP_UNARY) {
+        return 0;
+    }
+    if (!cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_internal_async_open(*cuda_ctx)) {
+        return 0;
+    }
+#endif
 
     ggml_tensor ** nd = cgraph->nodes + i;
 
@@ -2508,14 +2565,28 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     const ggml_tensor * tail  = nd[1];
     const ggml_tensor * store = nd[2];
     const ggml_tensor * conv  = nd[4];
-    ggml_tensor *       silu  = nd[5];
+    const ggml_tensor * add   = has_bias ? nd[5] : nullptr;
+    ggml_tensor *       silu  = nd[n - 1];
 
     const ggml_tensor * state = cat->src[0];
     const ggml_tensor * xt    = cat->src[1];
     const ggml_tensor * w     = conv->src[1];
+    const ggml_tensor * bias  = nullptr;
+    if (has_bias) {
+        if (add->src[0] == conv) {
+            bias = add->src[1];
+        } else if (add->src[1] == conv) {
+            bias = add->src[0];
+        } else {
+            return 0;
+        }
+        if (bias == conv || bias == cat) {
+            return 0;
+        }
+    }
 
     if (ggml_get_op_params_i32(cat, 0) != 0 || xt->op != GGML_OP_TRANSPOSE || tail->src[0] != cat || tail->view_src != cat ||
-        nd[3]->src[0] != tail || nd[3]->src[1] != store || conv->src[0] != cat || silu->src[0] != conv ||
+        nd[3]->src[0] != tail || nd[3]->src[1] != store || conv->src[0] != cat || silu->src[0] != (has_bias ? add : conv) ||
         ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
         return 0;
     }
@@ -2532,8 +2603,12 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
             return 0;
         }
     }
+    if (has_bias && (add->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
+                     ggml_nelements(bias) != C || bias->ne[0] != C)) {
+        return 0;
+    }
     // the kernel takes d_conv 4 and one thread per channel in blocks of 128
-    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
+    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || cat->ne[3] != 1 ||
         state->ne[1] != C || state->ne[2] != S || x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) ||
         !ggml_is_contiguous(silu) || silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
         return 0;
@@ -2545,11 +2620,20 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     }
 
     // the cell is a view of the state outside the group
-    const int     idxs[]    = { i, i + 1, i + 3, i + 4, i + 5 };
-    const ggml_op ops_ext[] = { ops[0], ops[1], ops[3], ops[4], ops[5] };
-    const int     outs[]    = { i + 3, i + 5 };
-    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 5, ops_ext, outs, 2)) {
-        return 0;
+    if (has_bias) {
+        const int     idxs[]    = { i, i + 1, i + 3, i + 4, i + 5, i + 6 };
+        const ggml_op ops_ext[] = { ops[0], ops[1], ops[3], ops[4], GGML_OP_ADD, ops[5] };
+        const int     outs[]    = { i + 3, i + 6 };
+        if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 6, ops_ext, outs, 2)) {
+            return 0;
+        }
+    } else {
+        const int     idxs[]    = { i, i + 1, i + 3, i + 4, i + 5 };
+        const ggml_op ops_ext[] = { ops[0], ops[1], ops[3], ops[4], ops[5] };
+        const int     outs[]    = { i + 3, i + 5 };
+        if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 5, ops_ext, outs, 2)) {
+            return 0;
+        }
     }
 
     // a thread reads the window of its channel before it stores, so the store may be the state itself
@@ -2561,6 +2645,9 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
             return 0;
         }
     }
+    if (has_bias && (ggml_cuda_tensors_overlap(silu, bias) || ggml_cuda_tensors_overlap(store, bias))) {
+        return 0;
+    }
 
     ggml_cuda_ssm_conv_state args = {};
     args.state    = (const float *) state->data;
@@ -2570,6 +2657,7 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     args.x        = (const float *) x->data;
     args.x_st     = x->nb[1]/sizeof(float);
     args.x_ss     = x->nb[2]/sizeof(float);
+    args.bias     = has_bias ? (const float *) bias->data : nullptr;
     args.store    = (float *) store->data;
     args.store_sc = n_conv;
     args.store_sj = 1;
@@ -2577,6 +2665,113 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     args.n_dst    = n_conv;
 
     ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
+    return n - 1;
+}
+
+// LFM2 gated short-conv without rollback (build_lfm_shortconv):
+// MUL(b, x) -> TRANSPOSE -> CONCAT(state, bx^T) -> the store (VIEW, VIEW, CPY) -> SSM_CONV -> MUL(c, conv)
+static int ggml_cuda_try_fuse_ssm_conv_gated_state(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op ops[] = {
+        GGML_OP_MUL, GGML_OP_TRANSPOSE, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_MUL,
+    };
+    constexpr int n = sizeof(ops)/sizeof(ops[0]);
+
+    if (i + n > cgraph->n_nodes) {
+        return 0;
+    }
+    for (int k = 0; k < n; ++k) {
+        if (cgraph->nodes[i + k]->op != ops[k]) {
+            return 0;
+        }
+    }
+    if (!cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_internal_async_open(*cuda_ctx)) {
+        return 0;
+    }
+#endif
+
+    ggml_tensor ** nd = cgraph->nodes + i;
+
+    const ggml_tensor * bx_mul = nd[0];
+    const ggml_tensor * bx_t   = nd[1];
+    const ggml_tensor * cat    = nd[2];
+    const ggml_tensor * tail   = nd[3];
+    const ggml_tensor * store  = nd[4];
+    const ggml_tensor * cpy    = nd[5];
+    const ggml_tensor * conv   = nd[6];
+    ggml_tensor *       y      = nd[7];
+
+    const ggml_tensor * b     = bx_mul->src[0];
+    const ggml_tensor * x     = bx_mul->src[1];
+    const ggml_tensor * state = cat->src[0];
+    const ggml_tensor * w     = conv->src[1];
+    const ggml_tensor * c     = (y->src[0] == conv) ? y->src[1] : ((y->src[1] == conv) ? y->src[0] : nullptr);
+
+    if (c == nullptr || c == conv || c == bx_mul || c == cat || bx_t->src[0] != bx_mul || cat->src[1] != bx_t || ggml_get_op_params_i32(cat, 0) != 0 ||
+        tail->src[0] != cat || tail->view_src != cat || cpy->src[0] != tail || cpy->src[1] != store || conv->src[0] != cat) {
+        return 0;
+    }
+
+    const int64_t n_conv = state->ne[0];
+    const int64_t C      = cat->ne[1];
+    const int64_t S      = cat->ne[2];
+    const int64_t n_t    = bx_mul->ne[1];
+
+    for (const ggml_tensor * t : { b, c, x, state, cat, tail, store, w, conv, (const ggml_tensor *) y }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+            return 0;
+        }
+    }
+    if (n_conv != 2 || w->ne[0] != 3 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || cat->ne[3] != 1 || y->ne[3] != 1 ||
+        state->ne[1] != C || state->ne[2] != S || !ggml_are_same_shape(b, bx_mul) || !ggml_are_same_shape(x, bx_mul) ||
+        !ggml_are_same_shape(c, y) || bx_mul->ne[0] != C || bx_mul->ne[2] != S || !ggml_is_contiguous(cat) ||
+        !ggml_is_contiguous(y) || y->ne[0] != C || y->ne[1] != n_t || y->ne[2] != S) {
+        return 0;
+    }
+    if (tail->ne[0] != n_conv || tail->ne[1] != C || tail->ne[2] != S || tail->nb[1] != cat->nb[1] || tail->nb[2] != cat->nb[2] ||
+        tail->view_offs != (size_t) n_t*sizeof(float) || store->ne[0] != n_conv*C || store->ne[1] != S || store->ne[2] != 1 || store->ne[3] != 1) {
+        return 0;
+    }
+
+    const int     idxs[]    = { i, i + 1, i + 2, i + 3, i + 5, i + 6, i + 7 };
+    const ggml_op ops_ext[] = { ops[0], ops[1], ops[2], ops[3], ops[5], ops[6], ops[7] };
+    const int     outs[]    = { i + 5, i + 7 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 7, ops_ext, outs, 2)) {
+        return 0;
+    }
+
+    if (state->data != store->data || state->nb[1] != n_conv*sizeof(float) || state->nb[2] != store->nb[1]) {
+        return 0;
+    }
+    for (const ggml_tensor * src : { state, b, c, x, w }) {
+        if (ggml_cuda_tensors_overlap(y, src) || (src != state && ggml_cuda_tensors_overlap(store, src))) {
+            return 0;
+        }
+    }
+
+    ggml_cuda_ssm_conv_gated_state args = {};
+    args.state    = (const float *) state->data;
+    args.state_sc = n_conv;
+    args.state_sj = 1;
+    args.state_ss = state->nb[2]/sizeof(float);
+    args.b        = (const float *) b->data;
+    args.b_st     = b->nb[1]/sizeof(float);
+    args.b_ss     = b->nb[2]/sizeof(float);
+    args.c        = (const float *) c->data;
+    args.c_st     = c->nb[1]/sizeof(float);
+    args.c_ss     = c->nb[2]/sizeof(float);
+    args.x        = (const float *) x->data;
+    args.x_st     = x->nb[1]/sizeof(float);
+    args.x_ss     = x->nb[2]/sizeof(float);
+    args.store    = (float *) store->data;
+    args.store_sc = n_conv;
+    args.store_sj = 1;
+    args.store_ss = store->nb[1]/sizeof(float);
+
+    ggml_cuda_op_ssm_conv_gated_state(*cuda_ctx, args, w, y);
     return n - 1;
 }
 
@@ -2636,34 +2831,67 @@ static bool ggml_cuda_gather_nodes(ggml_cgraph * cgraph, const std::vector<int> 
     return true;
 }
 
-// gather the nodes of ggml_cuda_try_fuse_ssm_conv_hist or ggml_cuda_try_fuse_ssm_conv_state that end at the SILU at
-// silu_idx, and keep x until the SILU
+// gather the nodes of ggml_cuda_try_fuse_ssm_conv_hist, ggml_cuda_try_fuse_ssm_conv_state, or
+// ggml_cuda_try_fuse_ssm_conv_gated_state that end at out_idx, and keep inputs live until out_idx
 // no batch size checks here, graph_optimize must give the same node order for every ubatch size
-static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, ggml_backend_graph_optimize_params * params) {
-    if (silu_idx < 5) {
+static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int out_idx, ggml_backend_graph_optimize_params * params) {
+    if (out_idx < 5) {
         return;
     }
-    ggml_tensor *       silu = cgraph->nodes[silu_idx];
-    const ggml_tensor * conv = cgraph->nodes[silu_idx - 1];
-    if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != conv || conv->op != GGML_OP_SSM_CONV) {
+    ggml_tensor *       out  = cgraph->nodes[out_idx];
+    const ggml_tensor * conv = nullptr;
+    const ggml_tensor * bias = nullptr;
+    const ggml_tensor * c_in = nullptr;
+    int                 conv_idx = out_idx - 1;
+    if (out->op == GGML_OP_UNARY && ggml_get_unary_op(out) == GGML_UNARY_OP_SILU) {
+        if (cgraph->nodes[out_idx - 1]->op == GGML_OP_ADD && out->src[0] == cgraph->nodes[out_idx - 1]) {
+            const ggml_tensor * add = cgraph->nodes[out_idx - 1];
+            conv_idx = out_idx - 2;
+            conv = cgraph->nodes[conv_idx];
+            if (conv->op != GGML_OP_SSM_CONV) {
+                return;
+            }
+            bias = (add->src[0] == conv) ? add->src[1] : ((add->src[1] == conv) ? add->src[0] : nullptr);
+            if (bias == nullptr) {
+                return;
+            }
+        } else {
+            conv = cgraph->nodes[conv_idx];
+            if (out->src[0] != conv || conv->op != GGML_OP_SSM_CONV) {
+                return;
+            }
+        }
+    } else if (out->op == GGML_OP_MUL) {
+        conv = cgraph->nodes[conv_idx];
+        if (conv->op != GGML_OP_SSM_CONV) {
+            return;
+        }
+        c_in = (out->src[0] == conv) ? out->src[1] : ((out->src[1] == conv) ? out->src[0] : nullptr);
+        if (c_in == nullptr) {
+            return;
+        }
+    } else {
         return;
     }
 
     // with rollback the conv reads CONT(TRANSPOSE(cat)), without it the concat
     const ggml_tensor * cat = conv->src[0];
-    int                 end = silu_idx - 1;
-    if (cat->op == GGML_OP_CONT && cat->src[0]->op == GGML_OP_TRANSPOSE && cgraph->nodes[silu_idx - 2] == cat &&
-        cgraph->nodes[silu_idx - 3] == cat->src[0]) {
+    int                 end = conv_idx;
+    if (conv_idx >= 2 && cat->op == GGML_OP_CONT && cat->src[0]->op == GGML_OP_TRANSPOSE &&
+        cgraph->nodes[conv_idx - 1] == cat && cgraph->nodes[conv_idx - 2] == cat->src[0]) {
         cat = cat->src[0]->src[0];
-        end = silu_idx - 3;
+        end = conv_idx - 2;
     }
     if (cat->op != GGML_OP_CONCAT) {
         return;
     }
-    const bool          hist = end == silu_idx - 3;
+    const bool          hist = end == conv_idx - 2;
     const ggml_tensor * win  = cat->src[0];
     const ggml_tensor * x    = hist ? cat->src[1] : cat->src[1]->src[0];
     if (hist ? win->op != GGML_OP_GET_ROWS : cat->src[1]->op != GGML_OP_TRANSPOSE) {
+        return;
+    }
+    if (c_in != nullptr && (hist || x->op != GGML_OP_MUL)) {
         return;
     }
 
@@ -2701,7 +2929,23 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, 
     }
 
     if (ggml_cuda_gather_nodes(cgraph, moved, end, ggml_cuda_view_root(cpy->src[1]))) {
-        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x), silu);
+        if (c_in != nullptr) {
+            const int cat_now = end - 4;
+            const int bx_idx  = ggml_cuda_node_idx(cgraph, x, lo, cat_now);
+            const int bxt_idx = bx_idx >= 0 ? ggml_cuda_node_idx(cgraph, cat->src[1], bx_idx + 1, cat_now) : -1;
+            if (bx_idx >= 0 && bxt_idx >= 0) {
+                if (ggml_cuda_gather_nodes(cgraph, { bx_idx, bxt_idx }, cat_now, nullptr)) {
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x->src[0]), out);
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x->src[1]), out);
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(c_in), out);
+                }
+            }
+        } else {
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x), out);
+            if (bias != nullptr) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(bias), out);
+            }
+        }
     }
 }
 
@@ -4250,6 +4494,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_MUL_MAT_ID && blackwell_mma_available(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
         if (int n = ggml_cuda_try_fuse_mxfp4_geglu(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_MUL) {
+        if (int n = ggml_cuda_try_fuse_ssm_conv_gated_state(cuda_ctx, cgraph, i)) {
             return n;
         }
     }

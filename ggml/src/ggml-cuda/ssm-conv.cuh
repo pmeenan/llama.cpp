@@ -2,7 +2,7 @@
 
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node = nullptr, ggml_tensor * silu_dst = nullptr);
 
-// ssm_conv + silu on [window | x] without the concat: the d_conv - 1 window columns are read from the recurrent
+// ssm_conv + optional bias + silu on [window | x] without the concat: the d_conv - 1 window columns are read from the recurrent
 // state, x in place, and the last n_dst columns of [window | x] are stored back. strides in elements
 struct ggml_cuda_ssm_conv_state {
     const float *   state;    // element (channel, column, seq) is at channel*state_sc + column*state_sj + seq*state_ss
@@ -14,6 +14,7 @@ struct ggml_cuda_ssm_conv_state {
     const float *   x;        // [channels, n_t] per seq
     int64_t         x_st;
     int64_t         x_ss;
+    const float *   bias;     // optional [channels], null for zero bias
     float *         store;    // as state
     int64_t         store_sc;
     int64_t         store_sj;
@@ -22,3 +23,27 @@ struct ggml_cuda_ssm_conv_state {
 };
 
 void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst);
+
+// LFM2 gated short-conv on [window | b*x] without concat/transpose/intermediate mul:
+// y = c * conv1d([window | b*x], w) and stores the last d_conv - 1 values of [window | b*x]. strides in elements
+struct ggml_cuda_ssm_conv_gated_state {
+    const float *   state;
+    int64_t         state_sc;
+    int64_t         state_sj;
+    int64_t         state_ss;
+    const float *   b;
+    int64_t         b_st;
+    int64_t         b_ss;
+    const float *   c;
+    int64_t         c_st;
+    int64_t         c_ss;
+    const float *   x;
+    int64_t         x_st;
+    int64_t         x_ss;
+    float *         store;
+    int64_t         store_sc;
+    int64_t         store_sj;
+    int64_t         store_ss;
+};
+
+void ggml_cuda_op_ssm_conv_gated_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_gated_state & args, const ggml_tensor * conv_w, ggml_tensor * dst);

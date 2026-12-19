@@ -201,13 +201,15 @@ __global__ void __launch_bounds__(d_state, 1)
         state[j] = s0_warp[WARP_SIZE * j + lane];
     }
 
+    const float A_val = A_warp[0];
     for (int64_t i = 0; i < n_tok; i++) {
         // NOTE: dt_soft_plus, dA and x_dt have the same value for a warp here.
         // Recalculation is intentional; sharing via shuffles/smem proved slower due to sync overhead.
-        const float dt_soft_plus = (dt_warp[i * stride_dt] <= 20.0f ? log1pf(expf(dt_warp[i * stride_dt])) : dt_warp[i * stride_dt]);
+        const float dt_val = dt_warp[i * stride_dt];
+        const float dt_soft_plus = (dt_val <= 20.0f ? log1pf(expf(dt_val)) : dt_val);
 
         state_sum = 0.0f;
-        const float dA   = expf(dt_soft_plus * A_warp[0]);
+        const float dA   = expf(dt_soft_plus * A_val);
         const float x_dt = x_warp[i * stride_x] * dt_soft_plus;
 #pragma unroll
         for (int j = 0; j < c_factor; j++) {
@@ -240,6 +242,113 @@ __global__ void __launch_bounds__(d_state, 1)
     for (int j = 0; j < c_factor; j++) {
         s_warp[WARP_SIZE * j + lane] = state[j];
     }
+}
+
+static __device__ __forceinline__ float4 ssm_scan_ldcs_f4(const float4 * p) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return __ldcs(p);
+#else
+    return *p;
+#endif
+}
+
+static __device__ __forceinline__ void ssm_scan_stcs_f4(float4 * p, const float4 v) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    __stcs(p, v);
+#else
+    *p = v;
+#endif
+}
+
+// Vectorized F32 Mamba-2 scan for d_state == 128 when state, B and C are 16-byte aligned.
+__global__ void __launch_bounds__(128)
+    ssm_scan_f32_group_vec4_128(
+        const float * src0_ptr, const float * src1_ptr, const float * src2_ptr,
+        const float * src3_ptr, const float * src4_ptr, const float * src5_ptr,
+        const int32_t * src6_ptr, float * dst_ptr,
+        const int src0_nb2, const int src0_nb3, const int src1_nb2, const int src1_nb3,
+        const int src2_nb1, const int src2_nb2, const int src3_nb1,
+        const int src4_nb2, const int src4_nb3, const int src5_nb2, const int src5_nb3,
+        char * s_base, const int64_t s_slot_bytes, const int64_t n_head, const int64_t d_head,
+        const int64_t n_group, const int64_t n_tok, const int64_t K) {
+    const float   * GGML_CUDA_RESTRICT src0 = src0_ptr;
+    const float   * GGML_CUDA_RESTRICT src1 = src1_ptr;
+    const float   * GGML_CUDA_RESTRICT src2 = src2_ptr;
+    const float   * GGML_CUDA_RESTRICT src3 = src3_ptr;
+    const float   * GGML_CUDA_RESTRICT src4 = src4_ptr;
+    const float   * GGML_CUDA_RESTRICT src5 = src5_ptr;
+    const int32_t * GGML_CUDA_RESTRICT src6 = src6_ptr;
+    float         * GGML_CUDA_RESTRICT dst  = dst_ptr;
+
+    constexpr int d_state = 128;
+    constexpr int c_factor = d_state / WARP_SIZE;
+
+    const int warp     = threadIdx.x / WARP_SIZE;
+    const int lane     = threadIdx.x % WARP_SIZE;
+    const int warp_idx = blockIdx.x * c_factor + warp;
+
+    ggml_cuda_pdl_sync();
+
+    if (warp_idx >= n_head * d_head) {
+        return;
+    }
+
+    const int head_idx  = warp_idx / d_head;
+    const int head_off  = (warp_idx % d_head) * sizeof(float);
+    const int seq_idx   = blockIdx.y;
+    const int group_off = (head_idx / (n_head / n_group)) * d_state * sizeof(float);
+
+    const float * s0_warp = (const float *) ((const char *) src0 + src6[seq_idx] * src0_nb3 + head_idx * src0_nb2 + head_off * d_state);
+    const float * x_warp  = (const float *) ((const char *) src1 + (seq_idx * src1_nb3) + (warp_idx * sizeof(float)));
+    const float * dt_warp = (const float *) ((const char *) src2 + (seq_idx * src2_nb2) + head_idx * sizeof(float));
+    const float * A_warp  = (const float *) ((const char *) src3 + head_idx * src3_nb1);
+    const float * B_warp  = (const float *) ((const char *) src4 + (seq_idx * src4_nb3) + group_off);
+    const float * C_warp  = (const float *) ((const char *) src5 + (seq_idx * src5_nb3) + group_off);
+    float *       y_warp  = dst + (seq_idx * n_tok * n_head * d_head) + warp_idx;
+    float *       s_warp  = (float *) (s_base + seq_idx * src0_nb3 + head_idx * src0_nb2 + head_off * d_state);
+
+    const int stride_x  = src1_nb2 / sizeof(float);
+    const int stride_dt = src2_nb1 / sizeof(float);
+    const int stride_B  = src4_nb2 / sizeof(float);
+    const int stride_C  = src5_nb2 / sizeof(float);
+    const int stride_y  = n_head * d_head;
+
+    float4 state = ssm_scan_ldcs_f4(reinterpret_cast<const float4 *>(s0_warp) + lane);
+    const float A_val = A_warp[0];
+
+    for (int64_t i = 0; i < n_tok; i++) {
+        float dA   = 0.0f;
+        float x_dt = 0.0f;
+        if (lane == 0) {
+            const float dt_val = dt_warp[i * stride_dt];
+            const float dt_soft_plus = (dt_val <= 20.0f ? log1pf(expf(dt_val)) : dt_val);
+            dA   = expf(dt_soft_plus * A_val);
+            x_dt = x_warp[i * stride_x] * dt_soft_plus;
+        }
+        dA   = ggml_cuda_shfl(dA, 0, WARP_SIZE);
+        x_dt = ggml_cuda_shfl(x_dt, 0, WARP_SIZE);
+
+        const float4 B_val = reinterpret_cast<const float4 *>(B_warp + i * stride_B)[lane];
+        const float4 C_val = reinterpret_cast<const float4 *>(C_warp + i * stride_C)[lane];
+        state.x = fmaf(B_val.x, x_dt, state.x * dA);
+        state.y = fmaf(B_val.y, x_dt, state.y * dA);
+        state.z = fmaf(B_val.z, x_dt, state.z * dA);
+        state.w = fmaf(B_val.w, x_dt, state.w * dA);
+
+        float state_sum = fmaf(state.x, C_val.x, fmaf(state.y, C_val.y, fmaf(state.z, C_val.z, state.w * C_val.w)));
+        state_sum = warp_reduce_sum<WARP_SIZE, true>(state_sum);
+        if (lane == 0) {
+            y_warp[i * stride_y] = state_sum;
+        }
+
+        const int64_t slot = n_tok - 1 - i;
+        if (K > 1 && slot > 0 && slot < K) {
+            float * s_snapshot_warp = (float *) ((char *) s_warp + slot * s_slot_bytes);
+            ssm_scan_stcs_f4(reinterpret_cast<float4 *>(s_snapshot_warp) + lane, state);
+        }
+    }
+
+    ssm_scan_stcs_f4(reinterpret_cast<float4 *>(s_warp) + lane, state);
 }
 
 static void ssm_scan_f32_cuda(const float * src0, const float * src1, const float * src2, const float * src3,
@@ -282,10 +391,21 @@ static void ssm_scan_f32_cuda(const float * src0, const float * src1, const floa
 
             const dim3 blocks((n_head * head_dim + (num_warps - 1)) / num_warps, n_seq, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
-            ggml_cuda_kernel_launch(ssm_scan_f32_group<128/WARP_SIZE, 128>, launch_params,
-                    src0, src1, src2, src3, src4, src5, src6, dst,
-                    src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
-                    src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K);
+            const uintptr_t align_ptrs = (uintptr_t) src0 | (uintptr_t) s_base | (uintptr_t) src4 | (uintptr_t) src5;
+            const bool vec4_ok = ((align_ptrs & 15) == 0) &&
+                ((src0_nb2 | src0_nb3 | src4_nb2 | src4_nb3 | src5_nb2 | src5_nb3) & 15) == 0 &&
+                (K <= 1 || (s_slot_bytes & 15) == 0);
+            if (vec4_ok) {
+                ggml_cuda_kernel_launch(ssm_scan_f32_group_vec4_128, launch_params,
+                        src0, src1, src2, src3, src4, src5, src6, dst,
+                        src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
+                        src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K);
+            } else {
+                ggml_cuda_kernel_launch(ssm_scan_f32_group<128/WARP_SIZE, 128>, launch_params,
+                        src0, src1, src2, src3, src4, src5, src6, dst,
+                        src0_nb2, src0_nb3, src1_nb2, src1_nb3, src2_nb1, src2_nb2, src3_nb1,
+                        src4_nb2, src4_nb3, src5_nb2, src5_nb3, s_base, s_slot_bytes, n_head, head_dim, n_group, n_tok, K);
+            }
         } else if (d_state == 256) { // Falcon-H1
             constexpr int threads   = 256;
             constexpr int num_warps = threads/WARP_SIZE;
